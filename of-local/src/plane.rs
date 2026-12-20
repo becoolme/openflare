@@ -150,16 +150,74 @@ pub fn config_path() -> Result<PathBuf, String> {
         .join("config.json"))
 }
 
+fn shell_quote_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@' | b'=' | b',' | b'%'
+                )
+        })
+    {
+        return raw;
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 fn check_private_file(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(format!(
-            "credential file {} has mode {:03o}; chmod 600 it before use",
+            "credential file {} has mode {:04o}; run `chmod 600 {}` and retry",
             path.display(),
-            mode
+            mode,
+            shell_quote_path(path)
         ));
+    }
+    Ok(())
+}
+
+fn config_dir_error(dir: &Path, err: std::io::Error) -> String {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir() {
+            let mode = meta.permissions().mode() & 0o777;
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
+            let owned = meta.uid() == unsafe { libc::geteuid() };
+            if owned && mode != 0o700 {
+                return format!(
+                    "config directory {} has mode {:04o}; run `chmod 700 {}` and retry",
+                    dir.display(),
+                    mode,
+                    shell_quote_path(dir)
+                );
+            }
+        }
+    }
+    format!("prepare {}: {err}", dir.display())
+}
+
+fn ensure_config_dir(dir: &Path) -> Result<(), String> {
+    of_securefs::ensure_secure_dir(dir).map_err(|err| config_dir_error(dir, err))
+}
+
+/// Prepare the credential store before an interactive login starts. The
+/// browser flow mints a real API key before it writes the profile, so a
+/// local permissions problem must be reported before registration instead
+/// of after approval.
+pub fn prepare_config_store(path: &Path) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_string())?;
+    ensure_config_dir(dir)?;
+    match std::fs::metadata(path) {
+        Ok(_) => check_private_file(path)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
     }
     Ok(())
 }
@@ -177,7 +235,7 @@ pub fn lock_config(path: &Path) -> Result<PlaneConfigLock, String> {
     let dir = path
         .parent()
         .ok_or_else(|| "config path has no parent".to_string())?;
-    of_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    ensure_config_dir(dir)?;
     let lock_path = dir.join(".config.lock");
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -242,7 +300,7 @@ pub fn save_config(path: &Path, cfg: &PlaneConfig) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "config path has no parent".to_string())?;
-    of_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    ensure_config_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
     of_securefs::atomic_write(path, &bytes, 0o600)
         .map_err(|e| format!("write {}: {e}", path.display()))
@@ -1854,121 +1912,12 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaneWorkflowDeclaration {
-    pub name: String,
-    pub binding: String,
-    pub class_name: String,
-    pub script_name: Option<String>,
-    pub limits_steps: Option<u32>,
-}
+mod workflows;
 
-pub fn valid_plane_workflow_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Validate the normalized `[[workflows]]` array for the control-plane
-/// resource API. The plane owns authoritative capability/cycle checks; this
-/// local mirror exists so malformed config fails before any worker/resource
-/// mutation.
-pub fn plane_workflow_declarations(
-    value: Option<&serde_json::Value>,
-) -> Result<Vec<PlaneWorkflowDeclaration>, String> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let entries = value
-        .as_array()
-        .ok_or("workflows must be an array of declaration objects")?;
-    if entries.len() > 32 {
-        return Err("control-plane deploy accepts at most 32 workflows per worker".into());
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    let mut names = std::collections::BTreeSet::new();
-    let mut bindings = std::collections::BTreeSet::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let object = entry
-            .as_object()
-            .ok_or_else(|| format!("workflows[{index}] must be an object"))?;
-        for key in object.keys() {
-            if !matches!(
-                key.as_str(),
-                "name" | "binding" | "className" | "scriptName" | "limitsSteps"
-            ) {
-                return Err(format!("workflows[{index}] has unknown field '{key}'"));
-            }
-        }
-        let name = object
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].name must be a string"))?;
-        if !valid_plane_workflow_name(name) {
-            return Err(format!(
-                "workflows[{index}].name must match [A-Za-z0-9_-]{{1,64}}"
-            ));
-        }
-        let binding = object
-            .get("binding")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].binding must be a string"))?;
-        validate_binding_name(binding).map_err(|e| format!("workflows[{index}].binding: {e}"))?;
-        let class_name = object
-            .get("className")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].className must be a string"))?;
-        validate_binding_name(class_name)
-            .map_err(|e| format!("workflows[{index}].className: {e}"))?;
-        let script_name = match object.get("scriptName") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(value)) => Some(value.clone()),
-            _ => return Err(format!("workflows[{index}].scriptName must be a string")),
-        };
-        if let Some(script) = &script_name {
-            if !valid_plane_worker_name(script) {
-                return Err(format!(
-                    "workflows[{index}].scriptName is not a valid control-plane worker name"
-                ));
-            }
-        }
-        let limits_steps = match object.get("limitsSteps") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => {
-                let steps = value
-                    .as_u64()
-                    .ok_or_else(|| format!("workflows[{index}].limitsSteps must be an integer"))?;
-                if !(1..=100_000).contains(&steps) {
-                    return Err(format!(
-                        "workflows[{index}].limitsSteps must be within 1..=100000"
-                    ));
-                }
-                Some(u32::try_from(steps).expect("bounded by validation"))
-            }
-        };
-        if !names.insert(name.to_string()) {
-            return Err(format!("workflow name '{name}' is declared more than once"));
-        }
-        if !bindings.insert(binding.to_string()) {
-            return Err(format!(
-                "workflow binding '{binding}' is declared more than once"
-            ));
-        }
-        out.push(PlaneWorkflowDeclaration {
-            name: name.to_string(),
-            binding: binding.to_string(),
-            class_name: class_name.to_string(),
-            script_name,
-            limits_steps,
-        });
-    }
-    Ok(out)
-}
+pub use workflows::{
+    plane_workflow_declarations, upsert_plane_workflows, valid_plane_workflow_name,
+    PlaneWorkflowDeclaration,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaneDoClassDeclaration {
@@ -2319,37 +2268,6 @@ pub async fn translate_plane_durable_objects(
         bindings,
         classes: declarations,
     })
-}
-
-/// Upsert workflow declarations through the plane's worker-scoped resource
-/// API. Deploy deliberately never deletes rows absent from the config:
-/// workflows own instance state, so removal is an explicit operator action.
-pub async fn upsert_plane_workflows(
-    client: &PlaneClient,
-    cell: &str,
-    team: &str,
-    worker: &str,
-    declarations: &[PlaneWorkflowDeclaration],
-) -> Result<usize, String> {
-    let worker_segment = id_segment(worker)?;
-    let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
-    for declaration in declarations {
-        let mut body = serde_json::json!({
-            "name": declaration.name,
-            "className": declaration.class_name,
-            "binding": declaration.binding,
-        });
-        if let Some(steps) = declaration.limits_steps {
-            body["limitsSteps"] = serde_json::json!(steps);
-        }
-        if let Some(script) = &declaration.script_name {
-            if script != worker {
-                body["scriptName"] = serde_json::json!(script);
-            }
-        }
-        client.post(&base, body).await?;
-    }
-    Ok(declarations.len())
 }
 
 fn valid_plane_secrets_store_identifier(value: &str) -> bool {
@@ -7612,32 +7530,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn workflow_declaration_validation_is_fail_closed() {
-        assert!(plane_workflow_declarations(None).unwrap().is_empty());
-        let valid = serde_json::json!([
-            {"name":"order-flow","binding":"WF","className":"OrderFlow","limitsSteps":10}
-        ]);
-        let parsed = plane_workflow_declarations(Some(&valid)).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].limits_steps, Some(10));
-        for value in [
-            serde_json::json!([{"name":"bad space","binding":"WF","className":"OrderFlow"}]),
-            serde_json::json!([{"name":"wf","binding":"1WF","className":"OrderFlow"}]),
-            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","limitsSteps":0}]),
-            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","extra":true}]),
-            serde_json::json!([
-                {"name":"a","binding":"WF","className":"A"},
-                {"name":"a","binding":"WF2","className":"A"}
-            ]),
-        ] {
-            assert!(
-                plane_workflow_declarations(Some(&value)).is_err(),
-                "{value}"
-            );
-        }
-    }
-
     #[tokio::test]
     async fn secrets_store_translation_validates_shape_without_io() {
         let profile = PlaneProfile {
@@ -7938,6 +7830,59 @@ mod tests {
         let (name, profile) = resolve_profile(&loaded, None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn prepare_config_store_creates_missing_dirs_and_accepts_private_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = of_securefs::ShortRoot::new("of-plane-prepare").unwrap();
+
+        for (name, precreate) in [("missing", false), ("private", true)] {
+            let dir = root.join(name);
+            if precreate {
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            prepare_config_store(&dir.join("config.json")).unwrap();
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{name}");
+        }
+    }
+
+    #[test]
+    fn insecure_config_store_errors_name_mode_and_chmod_remediation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = of_securefs::ShortRoot::new("of-plane-insecure").unwrap();
+        let dir = root.join("loose");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("config.json");
+
+        for err in [
+            prepare_config_store(&path).unwrap_err(),
+            lock_config(&path).err().unwrap(),
+            save_config(&path, &PlaneConfig::default()).unwrap_err(),
+        ] {
+            assert!(err.contains(&dir.display().to_string()), "{err}");
+            assert!(err.contains("mode 0755"), "{err}");
+            assert!(
+                err.contains(&format!("chmod 700 {}", dir.display())),
+                "{err}"
+            );
+        }
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = prepare_config_store(&path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("mode 0644"), "{err}");
+        assert!(
+            err.contains(&format!("chmod 600 {}", path.display())),
+            "{err}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        prepare_config_store(&path).unwrap();
     }
 
     fn two_profile_config() -> PlaneConfig {

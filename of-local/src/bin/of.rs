@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::deploy_drift::{deploy_vars, warn_worker_shape_drift};
 use of_local::hidden_input::prompt_hidden_line;
 use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
@@ -32,6 +33,10 @@ use std::process::ExitCode;
 
 #[path = "of/strict_args.rs"]
 mod strict_args;
+
+#[cfg(test)]
+#[path = "of/usage_tests.rs"]
+mod usage_tests;
 use strict_args::{edit_distance, has_option, normalize_cli_args, validate_strict_args};
 
 // Dev-only opt-out for the of-sql fs-persistence durability guard
@@ -62,10 +67,10 @@ USAGE:
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
            [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
-  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
+  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [--yes] [--strict] [<worker_dir>]
   of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
-           [--cell <id>] [--team <id>] [--json] [same options] [<worker_dir>]   (control plane)
+           [--cell <id>] [--team <id>] [--json] [--yes] [--strict] [same options] [<worker_dir>]   (control plane)
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
@@ -224,7 +229,7 @@ USAGE:
   of workflows --root <dir> <name|workerId> [--json]      (print declared workflows JSON)
   of workflows list --worker <name> [--profile <name>] [--json]
   of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
-                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+                   [--limits-steps <n>] [--script-name <worker>] [--admission-mode reject|queue] [--queue-depth-limit <n>] [--profile <name>]
   of workflows delete <workflow> --worker <name> [--profile <name>]
   of workflows stats <workflow> --worker <name> [--profile <name>] [--json]
   of workflows instances <workflow> [--profile <name>] [--json]
@@ -745,6 +750,7 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
             && args
                 .first()
                 .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+            && args.first().map(String::as_str) != Some("deploy")
         {
             return Err("--yes only applies to destructive commands".into());
         }
@@ -1032,6 +1038,25 @@ fn unknown_command(cmd: &str) -> String {
 }
 
 fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    // The data plane is binding-only. Keep these commands out of the
+    // supported command catalog, but explain why they cannot run.
+    if parent == "vectorize"
+        && matches!(
+            token,
+            "insert"
+                | "upsert"
+                | "query"
+                | "get-by-ids"
+                | "delete-vectors"
+                | "create-metadata-index"
+                | "delete-metadata-index"
+                | "list-metadata-index"
+        )
+    {
+        return format!(
+            "of vectorize {token} is not available: the control plane has no Vectorize data-plane API yet; use a Worker Vectorize binding"
+        );
+    }
     let near = valid
         .iter()
         .map(|candidate| (edit_distance(token, candidate), *candidate))
@@ -2077,7 +2102,7 @@ fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), Stri
     let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         config_sandbox: sandbox,
         ..Default::default()
@@ -2174,7 +2199,7 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         config_sandbox: sandbox,
         ..Default::default()
@@ -3146,6 +3171,14 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         console.as_deref(),
     );
     let url = of_local::plane::validate_plane_url(&raw_url)?;
+    let config_path = plane_config_path()?;
+    if browser {
+        // The browser exchange mints a real API key before the profile is
+        // written. Reject an insecure credential store before registration
+        // or the browser prompt, so approval is never spent on a login that
+        // cannot be saved locally.
+        of_local::plane::prepare_config_store(&config_path)?;
+    }
     let token = if browser {
         eprintln!("Plane API: {url} (from {url_source})");
         // Fail fast on a wrong --url before the user approves anything;
@@ -3200,12 +3233,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         if browser {
             // The browser flow already minted a key. Keep it: save the
             // profile without a cell so the approval is not thrown away.
-            let path = plane_config_path()?;
-            let _lock = of_local::plane::lock_config(&path)?;
-            let mut cfg = load_plane_config()?;
+            let _lock = of_local::plane::lock_config(&config_path)?;
+            let mut cfg = of_local::plane::load_config(&config_path)?;
             of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
             cfg.current_profile = Some(profile_name.to_string());
-            of_local::plane::save_config(&path, &cfg)?;
+            of_local::plane::save_config(&config_path, &cfg)?;
             return Err(format!(
                 "{msg}. Signed in and saved profile '{profile_name}' without a cell; \
                  create a cell on the plane, then run `of login --browser --cell <id>` again"
@@ -3262,12 +3294,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     };
     profile.team_id = Some(team.clone());
 
-    let path = plane_config_path()?;
-    let _lock = of_local::plane::lock_config(&path)?;
-    let mut cfg = load_plane_config()?;
+    let _lock = of_local::plane::lock_config(&config_path)?;
+    let mut cfg = of_local::plane::load_config(&config_path)?;
     of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
     cfg.current_profile = Some(profile_name.to_string());
-    of_local::plane::save_config(&path, &cfg)?;
+    of_local::plane::save_config(&config_path, &cfg)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -3281,7 +3312,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
                 _ => None,
             },
             "credentialShape": of_local::plane::credential_shape(&profile.token).as_str(),
-            "config": path,
+            "config": config_path,
         }))
         .unwrap_or_default()
     );
@@ -7923,6 +7954,13 @@ async fn cmd_deploy_plane_inner(
     )
     .map_err(|e| e.to_string())?;
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    let keep_vars = g.meta.keep_vars_enabled();
+    let vars_gate = deploy_vars::VarsGate {
+        keep_vars,
+        strict: args.iter().any(|a| a == "--strict"),
+        assume_yes: has_option(args, "--yes"),
+        interactive: !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    };
     if meta.get("containers").and_then(|c| c.get(0)).is_some() {
         return Err("control-plane deploy does not support worker container declarations".into());
     }
@@ -8169,6 +8207,7 @@ async fn cmd_deploy_plane_inner(
     let mut worker_exists = false;
     let mut worker_has_active_version = false;
     let mut existing_hostname_rows: Vec<serde_json::Value> = Vec::new();
+    let mut vars_snapshot: Option<deploy_vars::RemoteVarsSnapshot> = None;
     match client.get(&worker_path).await {
         Ok(existing) => {
             worker_exists = true;
@@ -8258,6 +8297,14 @@ async fn cmd_deploy_plane_inner(
                     }
                 }
             }
+            warn_worker_shape_drift(&name, &existing, &meta, &env_names, &vars, &secret_uploads);
+            vars_snapshot = Some(deploy_vars::pre_deploy_vars_gate(
+                &existing,
+                &name,
+                &vars,
+                &required_secret_keys,
+                vars_gate,
+            )?);
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
@@ -8399,6 +8446,11 @@ async fn cmd_deploy_plane_inner(
         "activate": true,
         "publish": true,
     });
+    if let Some(warning) =
+        of_local::source_map::set_version_body_source_map(&mut body, g.source_map.as_deref())?
+    {
+        eprintln!("of: warning: {warning}");
+    }
     if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
         body["tag"] = serde_json::json!(tag);
     }
@@ -8426,12 +8478,7 @@ async fn cmd_deploy_plane_inner(
             body["assetsBasePath"] = serde_json::json!(base_path);
         }
     }
-    // deploy-source treats an absent `vars` key as "inherit current rows".
-    // Use that safer behavior for a worker whose config declares no vars;
-    // once vars are declared the config is authoritative for the whole set.
-    if !vars.is_empty() {
-        body["vars"] = serde_json::Value::Object(vars);
-    }
+    deploy_vars::apply_body_vars(&mut body, &vars, keep_vars, vars_snapshot.as_ref());
     // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
     // create a worker the lookup above did not find; a redeploy goes straight
     // to deploy-source, which uploads and activates a new version.
@@ -8528,14 +8575,19 @@ async fn cmd_deploy_plane_inner(
             );
         }
     }
-    let deployed = deploy_step!(
-        client
-            .post(
-                &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
-                body,
-            )
-            .await
-    );
+    let deploy_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source");
+    let deployed = deploy_vars::post_deploy_source(
+        &client,
+        &deploy_path,
+        &worker_path,
+        &name,
+        body,
+        &vars,
+        &required_secret_keys,
+        vars_gate,
+    )
+    .await
+    .map_err(|error| provisioning.append_error_context(error))?;
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()
@@ -8615,13 +8667,13 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         is_preview: preview,
         config_sandbox: sandbox,
         ..Default::default()
     };
-    let secrets = collect_secrets(args)?;
+    let secrets = deploy_vars::collect_secrets(args)?;
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if preview && !secrets.is_empty() {
         // Secret values are tenant-level, not versioned: applying them
@@ -8690,7 +8742,7 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
             flagship_apps: g.flagship_apps.clone(),
         };
         let wire = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        let (status, text) = http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
+        let (status, text) = deploy_vars::http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
         if status != 200 {
             return Err(format!(
                 "deploy rejected ({status}): {}",
@@ -8754,102 +8806,6 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     })?;
     println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
     Ok(())
-}
-
-/// Repeated `--var KEY:VALUE` — non-secret vars only; values MAY
-/// contain `:` (first colon splits). Secret values must never travel
-/// argv — they come via `--secrets-file` or stdin.
-fn collect_vars(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--var" {
-            let kv = args.get(i + 1).ok_or("--var requires KEY:VALUE")?;
-            let Some((k, v)) = kv.split_once(':') else {
-                return Err("--var requires KEY:VALUE".into());
-            };
-            if k.is_empty() {
-                return Err("--var key must not be empty".into());
-            }
-            out.insert(k.to_string(), v.to_string());
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-/// `--secrets-file <path>` (`-` = stdin), `.dev.vars` format —
-/// `KEY=VALUE` lines, `#` comments. Secret VALUES are read from the
-/// file/stream only and flow into the upload body or `put_secret`;
-/// they never appear in errors, logs, or argv.
-fn collect_secrets(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(path) = arg(args, "--secrets-file") else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    let text = if path == "-" {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| format!("read secrets stdin: {e}"))?;
-        s
-    } else {
-        std::fs::read_to_string(path).map_err(|e| format!("read secrets file: {e}"))?
-    };
-    of_local::devvars::parse(&text).map_err(|e| e.to_string())
-}
-
-/// Minimal sync HTTP POST (JSON) for the remote mgmt API — mirrors
-/// `unix_http`: bounded connect/rw timeouts, one request, one
-/// response. `http://` only — remote deployments should reach the
-/// listener over an SSH tunnel or TLS-terminating proxy.
-fn http_post_json(
-    base_url: &str,
-    path: &str,
-    token: &[u8],
-    body: &[u8],
-) -> Result<(u16, String), String> {
-    use std::io::{Read, Write};
-    let authority = base_url
-        .strip_prefix("http://")
-        .ok_or("deploy --url supports http:// only (use an SSH tunnel or TLS proxy for remote targets)")?
-        .trim_end_matches('/');
-    let authority = authority.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("--url must be http://host:port".into());
-    }
-    let sock_addr = std::net::ToSocketAddrs::to_socket_addrs(authority)
-        .map_err(|e| format!("resolve {authority}: {e}"))?
-        .next()
-        .ok_or("url resolves to nothing")?;
-    let mut stream =
-        std::net::TcpStream::connect_timeout(&sock_addr, std::time::Duration::from_secs(10))
-            .map_err(|e| format!("connect {authority}: {e}"))?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .and_then(|_| stream.set_write_timeout(Some(std::time::Duration::from_secs(60))))
-        .map_err(|e| e.to_string())?;
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        String::from_utf8_lossy(token),
-        body.len()
-    );
-    stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .map_err(|e| format!("send: {e}"))?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    Ok((status, body_out.to_string()))
 }
 
 async fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -9596,158 +9552,6 @@ async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn unknown_command_is_short_and_suggests() {
-        let e = unknown_command("dve");
-        assert!(e.contains("did you mean `of dev`?"), "{e}");
-        assert!(!e.contains("USAGE"));
-        assert!(!unknown_command("zzzzzz").contains("did you mean"));
-        assert_eq!(edit_distance("deplyo", "deploy"), 2);
-        assert!(usage_commands().contains(&"dev"));
-    }
-
-    #[test]
-    fn every_catalogued_fixed_command_path_passes_subcommand_validation() {
-        for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
-            assert!(
-                validate_subcommand_tokens(&path).is_ok(),
-                "{} unexpectedly rejected",
-                path.join(" ")
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_subcommand_names_token_and_lists_position_alternatives() {
-        let err = validate_subcommand_tokens(&argv(&["kv", "namspace", "list"])).unwrap_err();
-        assert!(err.contains("unknown kv subcommand 'namspace'"), "{err}");
-        assert!(err.contains("did you mean 'namespace'?"), "{err}");
-        assert!(
-            err.contains("valid kv subcommands: namespace, key, bulk"),
-            "{err}"
-        );
-
-        let nested =
-            validate_subcommand_tokens(&argv(&["queues", "consumer", "htp", "add", "queue"]))
-                .unwrap_err();
-        assert!(
-            nested.contains("unknown queues consumer subcommand 'htp'"),
-            "{nested}"
-        );
-        assert!(nested.contains("did you mean 'http'?"), "{nested}");
-        assert!(
-            nested.contains("valid queues consumer subcommands: http"),
-            "{nested}"
-        );
-
-        let far = validate_subcommand_tokens(&argv(&["kv", "zzzzzz", "list"])).unwrap_err();
-        assert!(!far.contains("did you mean"), "{far}");
-        assert!(far.contains("valid kv subcommands:"), "{far}");
-    }
-
-    #[test]
-    fn subcommand_validation_keeps_aliases_and_dynamic_operands() {
-        let valid: &[&[&str]] = &[
-            &["kv", "namespaces", "ls"],
-            &["kv", "namespace", "rm", "cache"],
-            &["r2", "buckets", "ls"],
-            &["hostnames", "ls", "--root", "root", "worker"],
-            &["hostnames", "rm", "--root", "root", "worker", "example.com"],
-            &["secret", "ls", "--root", "root"],
-            &["secret", "rm", "--root", "root", "ref"],
-            &["workflows", "create", "workflow", "--worker", "worker"],
-            &["versions", "ls", "--worker", "worker"],
-            &["versions", "--root", "root", "worker"],
-            &["workflows", "--root", "root", "worker"],
-            &["containers", "builds", "web"],
-            &["containers", "build-env", "--secret", "set", "web", "KEY"],
-        ];
-        for args in valid {
-            assert!(
-                validate_subcommand_tokens(&argv(args)).is_ok(),
-                "{} unexpectedly rejected",
-                args.join(" ")
-            );
-        }
-
-        let versions =
-            validate_subcommand_tokens(&argv(&["versions", "lst", "worker", "--root", "root"]))
-                .unwrap_err();
-        assert!(versions.contains("did you mean 'list'?"), "{versions}");
-
-        let builds =
-            validate_subcommand_tokens(&argv(&["containers", "builds", "log", "web", "build-id"]))
-                .unwrap_err();
-        assert!(
-            builds.contains("unknown containers builds subcommand 'log'"),
-            "{builds}"
-        );
-        assert!(builds.contains("did you mean 'logs'?"), "{builds}");
-    }
-
-    #[test]
-    fn subcommand_scanner_respects_interspersed_options_and_defers_unknown_options() {
-        let interspersed =
-            validate_subcommand_tokens(&argv(&["kv", "--profile", "default", "namspace", "list"]))
-                .unwrap_err();
-        assert!(
-            interspersed.contains("unknown kv subcommand 'namspace'"),
-            "{interspersed}"
-        );
-
-        let bare =
-            validate_subcommand_tokens(&argv(&["kv", "--json", "namspace", "list"])).unwrap_err();
-        assert!(bare.contains("unknown kv subcommand 'namspace'"), "{bare}");
-
-        assert!(validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok());
-        assert!(
-            validate_subcommand_tokens(&argv(&["kv", "--json=true", "namspace", "list"])).is_ok()
-        );
-        assert!(validate_subcommand_tokens(&argv(&[
-            "kv",
-            "--profile",
-            "--json",
-            "namspace",
-            "list",
-        ]))
-        .is_ok());
-        assert!(validate_subcommand_tokens(&argv(&[
-            "containers",
-            "build-env",
-            "--secret",
-            "set",
-            "web",
-            "KEY",
-        ]))
-        .is_ok());
-    }
-
-    #[test]
-    fn command_usage_is_scoped() {
-        let u = command_usage("dev").unwrap();
-        assert!(u.contains("--facade-dist"), "continuation lines kept");
-        assert!(!u.contains("of deploy"));
-        let kv = command_usage("kv").unwrap();
-        assert!(kv.contains("--wait-ms"), "kv options kept");
-        assert!(command_usage("nope").is_none());
-    }
-
-    #[test]
-    fn usage_banner_spells_out_every_option() {
-        // The generated catalog only knows flags named in the banner. A group
-        // written as `[args]` or behind an "(all ... accept ...)" note hides
-        // its real options from the docs drift check, so require every line
-        // to be explicit.
-        assert!(
-            !USAGE.contains("[args]"),
-            "replace [args] with the command's real flags"
-        );
-        assert!(
-            !USAGE.contains("commands accept"),
-            "list shared flags on every command line instead of a note"
-        );
-    }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()

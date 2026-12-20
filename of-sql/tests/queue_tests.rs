@@ -9,7 +9,7 @@ use of_sql::paths::ResourceKind::{self, Queue};
 use of_sql::persist::{PersistConfig, Persister};
 use of_sql::queue::{
     IncomingMsg, QueueBackend, QueueError, QueueId, SqliteQueueBackend, BATCH_MAX_BYTES,
-    BATCH_MAX_MSGS, CLAIM_MAX, DELAY_MAX_SECS, MESSAGE_RETENTION_MS, MSG_MAX_BYTES,
+    BATCH_MAX_MSGS, CLAIM_MAX, DELAY_MAX_SECS, MESSAGE_RETENTION_DEFAULT_MS, MSG_MAX_BYTES,
 };
 use of_sql::service::{ServiceAuth, AUTH_HEADER};
 use of_sql::wire::{self, AppState};
@@ -1006,7 +1006,7 @@ async fn message_retention_purges_after_four_days() {
             .inserted,
         1
     );
-    let before = NOW + MESSAGE_RETENTION_MS - 1;
+    let before = NOW + MESSAGE_RETENTION_DEFAULT_MS - 1;
     let c = be
         .claim(&q, "t", 300_000, 10, None, 60_000, before)
         .await
@@ -1027,7 +1027,7 @@ async fn message_retention_purges_after_four_days() {
             .inserted,
         1
     );
-    let cutoff = NOW + MESSAGE_RETENTION_MS;
+    let cutoff = NOW + MESSAGE_RETENTION_DEFAULT_MS;
     let m = be.metrics(&q, cutoff).await.unwrap();
     assert_eq!(
         m.backlog_count, 0,
@@ -1065,9 +1065,9 @@ async fn dead_letter_retention_purges_after_four_days() {
         .await
         .unwrap();
 
-    let before = NOW + MESSAGE_RETENTION_MS - 1;
+    let before = NOW + MESSAGE_RETENTION_DEFAULT_MS - 1;
     assert_eq!(be.metrics(&q, before).await.unwrap().dead_count, 1);
-    let cutoff = NOW + MESSAGE_RETENTION_MS;
+    let cutoff = NOW + MESSAGE_RETENTION_DEFAULT_MS;
     assert_eq!(be.metrics(&q, cutoff).await.unwrap().dead_count, 0);
 }
 

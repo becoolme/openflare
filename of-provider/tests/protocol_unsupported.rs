@@ -54,6 +54,7 @@ fn svc() -> Arc<TenantService> {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     })
 }
 
@@ -122,6 +123,7 @@ async fn assets_backend_reports_storage_unavailable() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let app = tenant_router(svc);
     // unauthenticated → 400 before the store check

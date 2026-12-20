@@ -421,6 +421,38 @@ async fn r2_put_head_get_range_list_and_isolation() {
     assert!(p.head(&a, "dir/../obj").await.unwrap().is_none());
 }
 
+/// A symlink planted at an object's digest path inside the bucket must
+/// not be followed to a valid object outside the backend layout.
+#[tokio::test]
+async fn r2_object_symlink_is_not_followed() {
+    use sha2::Digest;
+    let dir = root();
+    let r2_root = dir.path().join("r2");
+    let p = FsR2Provider::new(r2_root.clone(), 8 * 1024).unwrap();
+    let c = r2_ctx(TENANT, "bucket-1");
+    p.put(&c, "obj", b"body", &R2PutOptions::default())
+        .await
+        .unwrap();
+    let bdir = r2_root
+        .join(of_securefs::segment_encode(TENANT))
+        .join(of_securefs::segment_encode("bucket-1"));
+    let entry = bdir.join(hex::encode(sha2::Sha256::digest(b"obj")));
+    let escaped = dir.path().join("escaped-object");
+    std::fs::rename(&entry, &escaped).unwrap();
+    std::os::unix::fs::symlink(&escaped, &entry).unwrap();
+
+    let err = p.get(&c, "obj", None, None, None).await.unwrap_err();
+    assert!(
+        matches!(err, ProviderError::R2ProviderUnavailable(_)),
+        "{err:?}"
+    );
+    let err = p.head(&c, "obj").await.unwrap_err();
+    assert!(
+        matches!(err, ProviderError::R2ProviderUnavailable(_)),
+        "{err:?}"
+    );
+}
+
 /// #649: `list(limit=1)` must return after the first entry instead of
 /// reading every object header in the bucket. Corrupt every header past
 /// the first key: the previous full-bucket scan failed on the first

@@ -398,6 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // on these bits so an older cell never rejects the whole snapshot.
         service_props: true,
         queue_delivery_delay: true,
+        queue_message_retention: d1_capability,
         // `workerLoader` bindings render with this generation (the
         // workerd pin carries the fork's `maxWorkers` field) --
         // unconditionally on.
@@ -496,6 +497,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|exec| exec.runner_ready()),
         container_exec: container_exec_exec.is_some(),
+        // Weighted version routing (`trafficSplit`) renders and is served
+        // by this of-host generation -- unconditionally on.
+        version_traffic_splits: true,
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,

@@ -10,7 +10,7 @@ listed here.
 | `upstream_connect` | 502 | could not connect / handshake with the worker process |
 | `upstream_timeout` | 504 | worker did not respond within the request timeout |
 | `upstream_error` | 502 | I/O or protocol error while proxying to the worker |
-| `worker_unavailable` | 503 | no socket for this worker in the current generation |
+| `worker_unavailable` | 503 | no socket for this worker in the current generation, or a serialized-switch hold rejection (the message names `reason=timeout` or `reason=capacity`) |
 | `tenant_unavailable` | 503 | tenant exists but is temporarily not serving |
 | `tenant_circuit_open` | 503 | tenant circuit breaker is open |
 | `tenant_wake_timeout` | 503 | scale-to-zero: wake exceeded its deadline (sends `Retry-After`) |

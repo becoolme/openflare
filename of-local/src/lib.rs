@@ -35,7 +35,6 @@
 //! signed envelope → oplog. A crash anywhere leaves either the old
 //! published revision (envelope unwritten) or an orphan artifact —
 //! never a half-state desired document.
-
 pub mod artifact;
 mod bundle;
 mod bundle_spec;
@@ -43,6 +42,7 @@ pub mod check;
 pub mod cli;
 pub mod cli_catalog;
 pub mod custombuild;
+pub mod deploy_drift;
 mod desired;
 pub mod dev;
 pub mod devvars;
@@ -58,6 +58,7 @@ pub mod mgmt;
 pub mod mgmt_tcp;
 pub mod minimatch;
 mod module_path;
+pub(crate) mod mtls_bindings;
 mod oplog;
 pub mod plane;
 pub mod plane_tail;
@@ -75,13 +76,12 @@ pub use project_cfg::{
     resolve_d1_migrations_config, resolve_d1_migrations_config_for_create, ConfigSandbox,
     D1MigrationsConfig, MetaSource, WRANGLER_CANDIDATES,
 };
-pub use worker_pkg::WorkerToml;
 pub mod serve;
 pub mod sockroot;
+pub mod source_map;
 mod state;
 pub use retention::{PreviewRetention, PruneReason, PrunedVersion, RetentionUpdate};
-pub use state::preview_instance_id;
-pub use state::VersionStatus;
+pub use state::{preview_instance_id, VersionStatus};
 pub mod runtime_pack;
 pub mod templates;
 pub mod terminal_text;
@@ -92,7 +92,7 @@ pub mod workerd_fetch;
 
 pub use worker_pkg::{
     derive_do_unique_key, derive_do_unique_key_fresh, pack, pack_with_ctx, pack_with_resolver,
-    DeployOverrides, DoPackCtx, PackedWorker,
+    DeployOverrides, DoPackCtx, PackedWorker, WorkerToml,
 };
 
 use snapshot_protocol::compute_desired::BindingDesired;

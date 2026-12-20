@@ -347,6 +347,7 @@ async fn trigger(
             state.hold.budget,
             state.hold.max_reqs,
             state.hold.max_bytes,
+            crate::supervisor::HoldExtend::Never,
             |rt| rt.cron_endpoint_slot(&body.worker_id),
         )
         .await

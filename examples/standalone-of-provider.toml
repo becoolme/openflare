@@ -43,6 +43,17 @@ credentialsFile = "__OF_ROOT__/secrets/pg-credentials.json"
 # non-public address; every tenant-chosen endpoint is public-only.
 # tenantGatewayEndpoint = "http://pg-gateway.ns.svc:8080"
 
+# mTLS certificate bindings ([[mtls_certificates]]) -- the provider looks up,
+# by certificateId in this file, {certificatePem, privateKeyPem} (+ optional
+# rotation-fence revision), in the format
+# {tenants: {<tenantId>: {<certificateId>: {...}}}}.
+# File is 0600; missing/over-permissive/malformed -> the mTLS bindings that
+# reference it fail closed (MTLS_CERTIFICATE_UNAVAILABLE), other bindings are
+# unaffected. Standalone rotation is a plain file edit (hot reload); omit
+# `revision` in hand-written files.
+[mtls]
+certificatesFile = "__OF_ROOT__/secrets/mtls-certificates.json"
+
 # MIG-15 r3: Hyperdrive pg-wire proxy + per-process session pool. Optional:
 # without [pgProxy] no Hyperdrive listener exists; without [hyperdrive.pool]
 # every session dials its own backend connection. The listener must be

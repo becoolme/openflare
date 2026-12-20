@@ -996,15 +996,15 @@ fn render_produces_expected_structure() {
     let denied = out
         .matches("globalOutbound = (name = \"of-no-network\", entrypoint = \"DenyAll\")")
         .count();
-    // 11 facades (kv/r2/assets/pg/d1/queue/k2/ratelimit/email/images/vectorize)
-    // + facade-cron-w-alpha-1 + facade-cron-w-alpha-2
+    // 12 facades (kv/r2/assets/pg/d1/queue/k2/ratelimit/email/images/
+    // vectorize/mtls) + facade-cron-w-alpha-1 + facade-cron-w-alpha-2
     // (CR1/MANUAL-RUN: cron dispatchers are unconditional and deny-routed —
     // they reach tenant workers only through TARGET service bindings,
     // never the network) + of-no-network itself + facade-kitesurf-front
     // (payload router — bindings only) + facade-browser (service
     // bindings only). facade-kitesurf itself is the
     // one `publicOnly` system worker and emits no globalOutbound.
-    assert_eq!(denied, 17, "all non-egress system workers are deny-routed");
+    assert_eq!(denied, 18, "all non-egress system workers are deny-routed");
     // No worker emits any other globalOutbound spelling (tenants + denied +
     // of-egress + publicOnly facade-kitesurf).
     assert_eq!(
@@ -2392,8 +2392,8 @@ fn system_workers_render_platform_cpu_budgets() {
     let out = render_tenant_config(&input(&tenant, &bs, &params))
         .unwrap()
         .text;
-    // Tier counts from the real manifest. This fixture renders 13 of
-    // the 15 manifest workers — facade-qconsumer and facade-router are
+    // Tier counts from the real manifest. This fixture renders 14 of
+    // the 16 manifest workers — facade-qconsumer and facade-router are
     // emitted conditionally (queue consumers / assets mounts) and do
     // not appear here.
     assert_eq!(
@@ -2405,8 +2405,8 @@ fn system_workers_render_platform_cpu_budgets() {
     assert_eq!(
         out.matches("limits = (cpuMs = 2000, memoryMb = 192, subRequests = 64),")
             .count(),
-        1,
-        "of-egress"
+        2,
+        "of-egress + facade-mtls (streaming relay, same envelope)"
     );
     assert_eq!(
         out.matches("limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),")

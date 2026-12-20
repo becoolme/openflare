@@ -108,6 +108,11 @@ fn declare_all(r: &Registry) {
         "of_host_traffic_analytics_dropped_windows_total",
         "Traffic analytics minute windows dropped before collection because their slot was reused.",
     );
+    // ---- edge rules ----
+    r.declare_counter(
+        "of_host_edge_rate_limit_untracked_total",
+        "Requests a rate-limit rule let through without counting them, because the bucket table was full of cooling buckets.",
+    );
     // ---- per-worker ----
     r.declare_counter(
         "of_worker_requests_total",
@@ -174,6 +179,10 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_worker_cron_invocations_total",
         "Cron trigger deliveries by outcome.",
+    );
+    r.declare_counter(
+        "of_worker_cold_starts_total",
+        "Worker generation launches with no warm generation for that worker.",
     );
     // ---- per-tenant (one process may serve several workers) ----
     r.declare_gauge(

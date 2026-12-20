@@ -1029,7 +1029,7 @@ pub mod admin {
         // unwind alike — so a sequential retry can re-drive; on
         // success the claim is completed first and stays a no-op.
         let _claim = {
-            let mut seen = st.seen.lock().unwrap();
+            let mut seen = st.seen.lock().unwrap_or_else(|e| e.into_inner());
             if !claim_seen(&mut seen, &idem) {
                 return (
                     StatusCode::OK,
@@ -1118,7 +1118,10 @@ pub mod admin {
                 // The in-flight claim becomes the completed marker
                 // — replays stay no-ops (`SeenClaim`'s drop keeps
                 // completed keys).
-                complete_seen(&mut st.seen.lock().unwrap(), &idem);
+                complete_seen(
+                    &mut st.seen.lock().unwrap_or_else(|e| e.into_inner()),
+                    &idem,
+                );
                 crate::metrics::registry().observe("of_do_migration_duration_seconds", &[], secs);
                 (
                     StatusCode::OK,

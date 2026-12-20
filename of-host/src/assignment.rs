@@ -216,6 +216,7 @@ mod tests {
             observability: None,
             quotas: WorkerQuotas::platform_default(),
             preview,
+            traffic_split: Vec::new(),
         }
     }
 

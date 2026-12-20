@@ -49,10 +49,11 @@ with `of.toml` is rejected because that format has no environment blocks.
 `of` evaluates the `cf` CLI's programmatic config through Cloudflare's
 own loader instead of shipping an evaluator:
 
-1. `scripts/load-cloudflare-config.mjs` imports `@cloudflare/config`,
+1. The embedded copy of `scripts/load-cloudflare-config.mjs` resolves and
+   imports `@cloudflare/config` from the config file's directory upward,
    calls `registerConfigHooks()` and `loadAndParseConfig(path, { mode,
-   isPreview })`, then `convertToWranglerConfig(result.data)` and prints
-   `{raw, dependencies}` as JSON.
+   isPreview })`, converts the parsed config with `convertToWranglerConfig`,
+   and prints `{raw, dependencies}` as JSON.
 2. `project_cfg.rs` reads that raw wrangler document and feeds it through
    the **same** `resolve_env` → `normalize_wrangler_config` path a
    `wrangler.toml` takes. There is no second mapping table: every key,
@@ -68,13 +69,18 @@ above. A lower-precedence file next to it is not read or evaluated.
   (Node >= 22.15) and, for a `.ts` config, Node's built-in TypeScript
   type stripping (Node >= 22.18; this repo pins Node 24).
 - **`@cloudflare/config` must be resolvable from the config file**, i.e.
-  installed in the project, exactly like the `cf` CLI expects. The repo
-  root carries it as a devDependency for tests and local use; standalone
-  installs must ship `node_modules` next to the project or the loader
-  fails with `OF_CONFIG_LOADER_FAILED`.
-- The helper script itself is resolved from `OF_CF_CONFIG_LOADER`, then
-  a `scripts/load-cloudflare-config.mjs` found by walking up from the
-  `of` executable (repo `target/<profile>/of` → repo root).
+  installed in the project or one of its parent directories, exactly like
+  the `cf` CLI expects. The repo root carries it as a devDependency for
+  tests and local examples. `of` does not embed `@cloudflare/config`
+  itself, so a project missing that dependency fails with
+  `OF_CONFIG_LOADER_FAILED`.
+- For the default Node evaluation mode, `of` binaries embed the exact
+  `scripts/load-cloudflare-config.mjs` they were built from and materialize
+  it to a private, content-addressed cache file at run time. A fresh
+  single-file install and `of upgrade` therefore need neither a source
+  checkout nor a separately installed companion script, and an upgrade
+  cannot reuse an older loader by accident. `OF_CF_CONFIG_LOADER` remains
+  as an explicit development override.
 
 ### `--env` is the eval `mode`
 
@@ -166,8 +172,8 @@ as an offline gate only for trusted trees.
 Pass `--config-sandbox=worker` to evaluate the same config in a workerd
 dynamic worker instead: the bundled config gets no host filesystem, no
 outbound network and no inherited env beyond an explicit allowlist, and
-validation/`convertToWranglerConfig` stay on the trusted side. The
-resulting `RawConfig` and the wrangler normalization below are identical.
+validation/`convertToWranglerConfig` run in a second dynamic worker with
+the same restrictions. The resulting `RawConfig` and the wrangler normalization below are identical.
 
 ```sh
 OF_WORKERD_BIN=/path/to/workerd \
@@ -180,6 +186,20 @@ of check --config-sandbox=worker ./worker
 `cloudflare.config.*` and `wrangler.config.ts` / `wrangler.config.js`.
 Static wrangler files are parsed as before because they are not
 executable configuration.
+
+`of` binaries embed, at build time, the exact worker-sandbox driver and
+its two shim modules. They are materialized together as a
+content-addressed private cache tree, so a single-file install or upgrade
+needs neither a source checkout nor separately installed companion
+scripts, and one component cannot be paired with another version by
+accident. `OF_CF_CONFIG_SANDBOX_LOADER` remains as an explicit
+development override. `@cloudflare/config` is still a project dependency
+for `cloudflare.config.*`: evaluation, validation and conversion all
+resolve it from the worker project, never from the embedded driver's
+cache location. The host-side driver only resolves and bundles that
+package; its code runs inside workerd, like the config. The resulting
+config is still whatever the project and its packages produce, so review
+it before deploying an untrusted checkout.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
@@ -197,7 +217,7 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | thrown import / missing `@cloudflare/config` / unsupported Node (exit 3) | `OF_CONFIG_LOADER_FAILED` |
 | helper exceeded the deadline | `OF_CONFIG_LOADER_TIMEOUT` |
 | helper printed invalid JSON or no `raw` object | `OF_CONFIG_LOADER_FAILED` |
-| helper script or `OF_CF_CONFIG_LOADER` target missing | `OF_CONFIG_LOADER_FAILED` |
+| `OF_CF_CONFIG_LOADER` target missing or embedded helper cannot be materialized | `OF_CONFIG_LOADER_FAILED` |
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
@@ -217,7 +237,7 @@ through the same `resolve_env` → `normalize_wrangler_config` path as every
 other wrangler file. In `--config-sandbox=worker` mode the same module is
 bundled and evaluated in a workerd dynamic worker (with a Workers-safe
 `defineConfig` shim for `import { defineConfig } from "wrangler"`), then
-validated and normalized on the trusted side. Named `env` blocks therefore
+validated and normalized by `of` itself. Named `env` blocks therefore
 work the same way they do in static wrangler files.
 
 Requirements and packaging:
@@ -271,6 +291,7 @@ Node.
 | --- | --- | --- |
 | `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the initial `of dev` deploy for a non-vite project; `of dev` can run it again for watched rebuilds. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
 | `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole. Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
+| `keep_vars` | control-plane deploy hint | validated as a boolean and omitted from the normalized runtime config; control-plane deploy sends `keepVars: true` so remote-only vars survive, while standalone deploys ignore it. |
 | `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout of this form; see [Containers](bindings/containers.md). |
 | `containers[].name`, `containers[].image_build_context`, `containers[].image_vars`, `containers[].rollout`, `containers[].constraints`, `containers[].ssh` | unsupported fields | fail closed with `OF_CONFIG_UNSUPPORTED_FIELD`; nested image build keys do the same. |
 
@@ -296,6 +317,7 @@ means the documented strict subset.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
+| `mtls_certificates` | partial — client-certificate outbound fetch; per-entry keys `binding`, `certificate_id` (26 lowercase alphanumeric characters); key material never in toml — the provider reads it from the render-inputs credential channel (`mtls-certificates.json`). `env.<binding>.fetch()` relays through `facade-mtls` and the provider, which presents the certificate; redirects pass through unhandled and the egress policy applies. See [mTLS certificates](bindings/mtls-certificates.md) | `project_cfg.rs` `mtls_certificates` arm |
 | `pg` | supported — of-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
@@ -314,7 +336,7 @@ means the documented strict subset.
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
 | `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`OF_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
 | `assets` | supported — see [Static assets](bindings/static-assets.md); `directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, `base_path` | `project_cfg.rs:1235` |
-| `workflows` | supported — see [Workflows](bindings/workflows.md); `name`, `binding`, `class_name`, `script_name`, `limits.steps` | `project_cfg.rs:1269` |
+| `workflows` | supported — see [Workflows](bindings/workflows.md); `name`, `binding`, `class_name`, `script_name`, `limits.steps`, `admission_mode`, `queue_depth_limit` | `project_cfg/workflows.rs` |
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
 | `streaming_tail_consumers` | supported — Streaming Tail Workers; per-entry key `service` only; same same-tenant resolution as `tail_consumers`, rendered as workerd `streamingTails` designators so the consumer's `tailStream()` receives the event stream; one channel per consumer | `project_cfg.rs` `streaming_tail_consumers` |
 | `limits` | supported — see [Per-worker quotas](quotas.md); `cpu_ms` (1..300000) and `subrequests` (0..10000); other keys rejected | `project_cfg.rs:1393` |
@@ -326,6 +348,7 @@ means the documented strict subset.
 | `no_bundle` | supported — `false` (default) bundles `main` + its import graph into one esModule via rolldown (the Rust bundler behind rolldown-vite), matching wrangler's esbuild step: `cloudflare:*`/`node:*` specifiers, bare Node builtins under `nodejs_compat`, and rule-typed files stay external and ship as wire modules; dynamic `import()` code-splits into lazily loaded esModule chunks. Imports under dot-prefixed directories fail closed unless they are inside the dot-directory build root that contains `main`; `.git` and `.of` are never module sources. pnpm's `node_modules/.pnpm` store counts as ordinary dependencies. `true` keeps the directory-scan module table (wrangler's unbundled upload shape) | `project_cfg.rs`; `bundle.rs`; `worker_pkg.rs` `gather_bundled` |
 | `find_additional_modules` | supported — when bundling, unimported files matching `rules` under `base_dir` also ship as wire modules (CF default: `true` under `no_bundle`, `false` otherwise; here it must be explicit when bundling is on) | `project_cfg.rs`; `worker_pkg.rs` `gather_bundled` |
 | `minify` | supported — forwarded to the bundler's minifier | `bundle.rs` |
+| `upload_source_maps` | supported — minified bundled workers emit a hidden source-map v3 document for the entry module. Control-plane `of deploy` uploads it as private version metadata so exception stack traces can be remapped. `false` opts out of generation and upload. Local development log remapping is not implemented. Source maps for lazily imported non-entry chunks are not uploaded yet | `bundle.rs`; `worker_pkg.rs`; control-plane deploy in `of.rs` |
 | `keep_names` | supported — forwarded to the bundler (default `true`, like wrangler) | `bundle.rs` |
 | `define` | supported — `{ IDENT: "<js expression>" }` identifier replacement at bundle time; values are code snippets, never secrets | `project_cfg.rs`; `bundle.rs` |
 | `jsx_factory`, `jsx_fragment` | supported — classic JSX pragma forwarded to the transform (wrangler/esbuild semantics; without them the transform keeps automatic-runtime JSX) | `bundle.rs` |
@@ -450,14 +473,18 @@ Accepted but unapplied hints:
 - `preserve_file_names` — wire modules keep deterministic
   project-relative names; there is no content-hash naming step for the
   knob to steer.
-- `upload_source_maps` — the bundler emits no sourcemap upload for the
-  knob to steer.
 
 Ignored metadata and transport fields:
 
-`account_id`, `workers_dev`, `send_metrics`, `keep_vars`,
+`account_id`, `workers_dev`, `send_metrics`,
 `cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
 `topLevelName`, `definedEnvironments`.
+
+`keep_vars` is validated as a boolean and is not part of the normalized
+runtime config. Control-plane `of deploy` reads the resolved value and
+sends `keepVars: true` on version creation so remote-only vars survive
+(local vars still overwrite same-name remote vars). Standalone deploys
+ignore it.
 
 Also accepted and then dropped inside supported blocks:
 
@@ -480,7 +507,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 
 That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
-`mtls_certificates`, `pipelines`, `dispatch_namespaces`,
+`pipelines`, `dispatch_namespaces`,
 `wasm_modules`, `text_blobs`, `data_blobs`, `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,
@@ -500,6 +527,15 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
+  is embedded in `of`, content-addressed by exact bytes, and resolves
+  `@cloudflare/config` upward from the project config. Fresh installs and
+  upgrades no longer depend on a checkout or companion script in that mode.
+- 2026-12-19: the `--config-sandbox=worker` driver and its two shims are
+  embedded in `of` and materialized as one content-addressed tree, so
+  single-file installs no longer depend on companion scripts.
+  `@cloudflare/config` resolution for that mode is anchored at the worker
+  project rather than the driver's cache location.
 - 2026-12-17: split migration classification into CLI build effects,
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute
@@ -526,7 +562,7 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 - 2026-11-23: `of deploy` / `of check` accept
   `--config-sandbox=worker`, which evaluates the config in a workerd
   dynamic worker (no host FS/network, 5 s wall-clock deadline) and keeps
-  validation/conversion on the trusted side; `node` remains the default.
+  validation/conversion in a second isolated worker; `node` remains the default.
   See [config-sandbox-spike.md](config-sandbox-spike.md).
 - 2026-11-22: `cloudflare.config.ts` / `.js` (the `cf` CLI programmatic
   format) is now evaluated through Cloudflare's official

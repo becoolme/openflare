@@ -406,12 +406,14 @@ impl PodExclusionExecutor {
             })
         };
         let done = |value: serde_json::Value| CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "DONE",
             result: Some(value),
             error: None,
         };
         let fail = |msg: &str| CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "FAILED",
             result: None,

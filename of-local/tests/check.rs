@@ -209,9 +209,49 @@ fn check_fails_closed_on_unsupported_key() {
 main = "index.js"
 compatibility_date = "2026-01-01"
 
-[[mtls_certificates]]
+[[pipelines]]
 binding = "C"
-certificate_id = "x"
+pipeline = "x"
+"#,
+    );
+    let e = check_worker(&dir, &DeployOverrides::default()).unwrap_err();
+    assert!(e.to_string().contains("OF_CONFIG_UNSUPPORTED_FIELD"), "{e}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_accepts_mtls_certificate_bindings() {
+    let dir = std::env::temp_dir().join(format!("of-check-mtls-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    worker(
+        &dir,
+        r#"name = "mtls"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[[mtls_certificates]]
+binding = "MTLS"
+certificate_id = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#,
+    );
+    check_worker(&dir, &DeployOverrides::default()).expect("mtls certificate binding is supported");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_rejects_mtls_certificate_unknown_entry_key() {
+    let dir = std::env::temp_dir().join(format!("of-check-mtls-bad-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    worker(
+        &dir,
+        r#"name = "mtls-bad"
+main = "index.js"
+compatibility_date = "2026-01-01"
+
+[[mtls_certificates]]
+binding = "MTLS"
+certificate_id = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+private_key_pem = "-----BEGIN PRIVATE KEY-----"
 "#,
     );
     let e = check_worker(&dir, &DeployOverrides::default()).unwrap_err();

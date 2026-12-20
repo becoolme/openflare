@@ -70,6 +70,18 @@ does not mean the purge failed — it may still complete asynchronously.
 Re-creating an index after deletion receives a fresh per-incarnation id, so
 stale vectors are never rebound.
 
+`of vectorize` covers index administration only. Data-plane commands aligned
+with wrangler (`insert`, `upsert`, `query`, `get-by-ids`, `delete-vectors`)
+and metadata-index commands are blocked on control-plane API design: the
+plane currently exposes only the index list/create/delete routes and the
+binding template, while the data plane exists only on the runtime binding
+wire (`facade-vectorize` to `of-provider`). The CLI rejects those subcommands
+with an explicit unavailable error instead of calling invented endpoints. To
+exercise an index's data today, use a Worker binding; adding CLI parity
+requires first adding resource-scoped data-plane routes to the control
+plane and registering `delete-vectors` (like the other destructive delete
+commands) for explicit confirmation.
+
 ## Using it
 
 ```js

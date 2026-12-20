@@ -509,6 +509,16 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Raw HTTP GET against a workerd service socket (Content-Length
 /// framing; workerd does not close on `connection: close`).
 async fn get(port: u16, path: &str) -> Option<(u16, String)> {
+    get_within(port, path, Duration::from_secs(3)).await
+}
+
+/// `get` for routes that cold-start hundreds of instances before they
+/// reply: a loaded machine can need longer than the default 3 s.
+async fn get_bulk(port: u16, path: &str) -> Option<(u16, String)> {
+    get_within(port, path, Duration::from_secs(30)).await
+}
+
+async fn get_within(port: u16, path: &str, read_timeout: Duration) -> Option<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let connected = tokio::time::timeout(
         Duration::from_secs(3),
@@ -540,7 +550,7 @@ async fn get(port: u16, path: &str) -> Option<(u16, String)> {
         b.len() >= h + 4 + cl
     };
     loop {
-        match tokio::time::timeout(Duration::from_secs(3), s.read(&mut chunk)).await {
+        match tokio::time::timeout(read_timeout, s.read(&mut chunk)).await {
             Ok(Ok(0)) | Err(_) if complete(&buf) => break,
             Ok(Ok(0)) => return None,
             Ok(Ok(n)) => {
@@ -1067,7 +1077,7 @@ async fn do_active_seconds_union_waituntil_idle_and_overflow() {
 
     // 260 distinct instances, at most 52 busy at a time, stay within
     // the cap: only concurrently busy instances are tracked.
-    let (st, body) = get(p_w1, "/many").await.expect("many reply");
+    let (st, body) = get_bulk(p_w1, "/many").await.expect("many reply");
     assert_eq!(st, 200, "many case must succeed: {body}");
     let after_many = poll_usage(p_wu, "after many").await;
     assert_eq!(
@@ -1086,7 +1096,7 @@ async fn do_active_seconds_union_waituntil_idle_and_overflow() {
     );
 
     // 260 instances busy at once overflow the 256 cap.
-    let (st, body) = get(p_w1, "/overflow").await.expect("overflow reply");
+    let (st, body) = get_bulk(p_w1, "/overflow").await.expect("overflow reply");
     assert_eq!(st, 200, "overflow case must succeed: {body}");
     let after_overflow = poll_usage(p_wu, "after overflow").await;
     assert_eq!(

@@ -22,18 +22,20 @@ use crate::execset::{CellOp, CellOpAck};
 use crate::queue_dispatch::QueueSqlClient;
 
 pub const QUEUE_SEND_KIND: &str = "QUEUE_SEND";
+pub const QUEUE_CONFIG_KIND: &str = "QUEUE_CONFIG";
 const MAX_MESSAGES: usize = 100;
 const MAX_TOTAL_BYTES: usize = 256 * 1024;
 
 pub fn is_queueop_kind(kind: &str) -> bool {
     matches!(
         kind,
-        QUEUE_SEND_KIND | "QUEUE_HTTP_CONFIG" | "QUEUE_PULL" | "QUEUE_ACK"
+        QUEUE_SEND_KIND | QUEUE_CONFIG_KIND | "QUEUE_HTTP_CONFIG" | "QUEUE_PULL" | "QUEUE_ACK"
     )
 }
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -79,6 +81,7 @@ impl QueueOpsExecutor {
                 .as_secs() as i64;
             if now >= deadline {
                 return CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,
@@ -95,6 +98,7 @@ impl QueueOpsExecutor {
             }
             body["requestId"] = serde_json::json!(op.id);
             let operation = match op.kind.as_str() {
+                QUEUE_CONFIG_KIND => "configure",
                 "QUEUE_HTTP_CONFIG" => "http-config",
                 "QUEUE_PULL" => "http-pull",
                 "QUEUE_ACK" => "http-ack",
@@ -120,13 +124,21 @@ impl QueueOpsExecutor {
                         }
                     }
                     CellOpAck {
+                        bookmark: None,
                         seq: op.seq,
                         status: "DONE",
                         result: Some(result),
                         error: None,
                     }
                 }
-                Err(e) => failed(op, &format!("QUEUE_HTTP_FAILED: {e:?}")),
+                Err(e) => {
+                    let prefix = if op.kind == QUEUE_CONFIG_KIND {
+                        "QUEUE_CONFIG_FAILED"
+                    } else {
+                        "QUEUE_HTTP_FAILED"
+                    };
+                    failed(op, &format!("{prefix}: {e:?}"))
+                }
             };
         }
         let Ok(p) = serde_json::from_value::<SendPayload>(op.payload.clone()) else {
@@ -176,6 +188,7 @@ impl QueueOpsExecutor {
             .await
         {
             Ok(()) => CellOpAck {
+                bookmark: None,
                 seq: op.seq,
                 status: "DONE",
                 result: Some(serde_json::json!({ "sent": p.messages.len() })),
@@ -224,20 +237,26 @@ mod tests {
     // Validation paths run before any sql call, so the executor need
     // not reach of-sql: construct it against a loopback nothing and
     // exercise the fail-fast shapes.
-    fn exec() -> QueueOpsExecutor {
+    fn exec_at(addr: String) -> QueueOpsExecutor {
         QueueOpsExecutor::new(
-            QueueSqlClient::new(
-                "http://127.0.0.1:1",
-                vec![0u8; 32],
-                std::time::Duration::from_millis(50),
-            )
-            .unwrap(),
+            QueueSqlClient::new(&addr, vec![0u8; 32], std::time::Duration::from_millis(500))
+                .unwrap(),
         )
+    }
+
+    fn exec() -> QueueOpsExecutor {
+        exec_at("http://127.0.0.1:1".into())
     }
 
     #[test]
     fn kind_matching() {
-        for kind in ["QUEUE_SEND", "QUEUE_PULL", "QUEUE_ACK", "QUEUE_HTTP_CONFIG"] {
+        for kind in [
+            "QUEUE_SEND",
+            "QUEUE_CONFIG",
+            "QUEUE_PULL",
+            "QUEUE_ACK",
+            "QUEUE_HTTP_CONFIG",
+        ] {
             assert!(is_queueop_kind(kind));
         }
         assert!(!is_queueop_kind("KV_PUT"));
@@ -279,6 +298,94 @@ mod tests {
         o.expires_at = Some(1);
         let ack = exec().execute(&o).await;
         assert_eq!(ack.status, "EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn valid_config_attempts_transport() {
+        let mut o = op(serde_json::json!({
+            "tenantId": "team",
+            "queueId": "q-physical",
+            "messageRetentionPeriodSeconds": 1_209_600,
+        }));
+        o.kind = QUEUE_CONFIG_KIND.into();
+        let ack = exec().execute(&o).await;
+        assert_eq!(ack.status, "FAILED");
+        assert!(ack.error.unwrap().contains("QUEUE_CONFIG_FAILED"));
+    }
+
+    #[tokio::test]
+    async fn config_op_posts_configure_wire_operation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new((String::new(), Vec::new())));
+        let server_captured = captured.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before headers");
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let len = headers
+                .lines()
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap();
+            while raw.len() < header_end + len {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "connection closed before body");
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            *server_captured.lock().unwrap() =
+                (headers, raw[header_end..header_end + len].to_vec());
+            let body = br#"{"success":true,"config":{"messageRetentionPeriodSeconds":1209600}}"#;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+
+        let mut o = op(serde_json::json!({
+            "tenantId": "team",
+            "queueId": "q-physical",
+            "messageRetentionPeriodSeconds": 1_209_600,
+        }));
+        o.kind = QUEUE_CONFIG_KIND.into();
+        let ack = exec_at(format!("http://127.0.0.1:{port}"))
+            .execute(&o)
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let (headers, body) = captured.lock().unwrap().clone();
+        assert!(headers.starts_with("POST /queues/q-physical/configure HTTP/1.1"));
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["tenantId"], "team");
+        assert_eq!(body["queueId"], "q-physical");
+        assert_eq!(body["requestId"], "op-1");
+        assert_eq!(body["messageRetentionPeriodSeconds"], 1_209_600);
     }
 
     #[tokio::test]

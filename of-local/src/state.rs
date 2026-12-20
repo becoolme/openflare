@@ -305,9 +305,9 @@ fn preview_worker_desired(
             worker_id: worker.worker_id.clone(),
             version_id: version.version_id.clone(),
         }),
+        traffic_split: Vec::new(),
     }
 }
-
 impl LocalState {
     pub fn new(cell_id: &str, tenant_id: &str) -> Self {
         Self {
@@ -700,7 +700,6 @@ impl LocalState {
         }
         out
     }
-
     /// Project state into the protocol payload. The host re-validates
     /// everything (`verify_compute_desired` + `validate`) — producing
     /// an invalid doc here is a bug this method surfaces at publish.
@@ -756,6 +755,7 @@ impl LocalState {
                 tail_consumers: active.tail_consumers.clone(),
                 quotas: active.quotas.clone(),
                 preview: None,
+                traffic_split: Vec::new(),
             });
             // PREVIEW: every still-previewable version becomes an extra
             // worker instance of this tenant (same process, own socket,

@@ -11,22 +11,21 @@
 //     `put(INSTANCE_METADATA)` (:4558), and `getStatus()` short-circuits
 //     on that memory path — `get()` can answer while the record is
 //     still only in DO memory, uncommitted.
-//  2. A NON-"queued" status IS durable: `ENGINE_STATUS_KEY` is written
-//     only via `setStatus` (:4567+) strictly AFTER the metadata put,
-//     and DO storage ops commit per-call through the output gate —
-//     reading it back means the transaction committed (verified live
-//     by the create→SIGKILL→restart smoke).
-// So the rule is: poll `get()`+`status()` until the status is NOT
-// "queued". A legitimately committed "queued" is the only
-// false-negative; a bounded retry converges it.
-async function confirmInstance(binding, id, budgetMs) {
+//  2. The OF engine's create path now writes INSTANCE_METADATA in a
+//     separate `prepare` RPC BEFORE `init` can assign the in-memory
+//     shortcut or run user code. Once `get()+status()` succeeds, the
+//     metadata read came from durable storage rather than init memory.
+// In queued-admission mode an over-capacity instance may legitimately
+// remain queued indefinitely, so any status confirms create. Legacy
+// reject mode keeps the prior non-"queued" convergence rule.
+async function confirmInstance(binding, id, budgetMs, allowQueued) {
   const deadline = Date.now() + budgetMs;
   for (;;) {
     let confirmed = false;
     try {
       using inst = await binding.get(id);
       const st = await inst.status();
-      confirmed = st && st.status && st.status !== "queued";
+      confirmed = st && st.status && (allowQueued || st.status !== "queued");
     } catch (e) {
       const msg = String(e && e.message ? e.message : e);
       if (!msg.includes("instance.not_found")) throw e;
@@ -46,25 +45,27 @@ async function confirmInstance(binding, id, budgetMs) {
   }
 }
 var WorkflowImpl = class {
-  constructor(binding, createConfirmMs) {
+  constructor(binding, createConfirmMs, admissionMode) {
     this.binding = binding;
     this.createConfirmMs = createConfirmMs;
+    this.admissionMode = admissionMode;
   }
   binding;
   createConfirmMs;
+  admissionMode;
   async get(id) {
     let instanceHandle = new InstanceImpl(id, this.binding);
     return await instanceHandle.status(), instanceHandle;
   }
   async create(options) {
     using result = await this.binding.create(options);
-    await confirmInstance(this.binding, result.id, this.createConfirmMs);
+    await confirmInstance(this.binding, result.id, this.createConfirmMs, this.admissionMode === "queue");
     return new InstanceImpl(result.id, this.binding);
   }
   async createBatch(options) {
     const res = await this.binding.createBatch(options);
     await Promise.all(
-      res.map((r) => confirmInstance(this.binding, r.id, this.createConfirmMs)),
+      res.map((r) => confirmInstance(this.binding, r.id, this.createConfirmMs, this.admissionMode === "queue")),
     );
     return res.map((r) => new InstanceImpl(r.id, this.binding));
   }
@@ -147,6 +148,7 @@ function makeBinding(env) {
   return new WorkflowImpl(
     env.binding,
     Number(env.createConfirmMs) || 10000,
+    env.admissionMode,
   );
 }
 var wrapped_binding_of_worker_default = makeBinding;

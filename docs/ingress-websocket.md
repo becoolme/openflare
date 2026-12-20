@@ -93,8 +93,9 @@ One exception: on a serialized Durable Object redeploy the old generation's
 upgraded sessions do not count as blocking in-flight work. The drain
 force-closes them immediately with a WebSocket close frame (`1001` "going
 away", counted by `of_host_ws_force_closed_total`) so clients reconnect to
-the new generation; the switch itself is bounded by
-`switchHoldMs - doSwitchWaitUntilGraceMs` (see
+the new generation; the old generation's drain on that switch is
+bounded by `switchHoldMs - doSwitchWaitUntilGraceMs` and held requests
+wait for the switch up to `switchHoldMaxMs` (see
 [`docs/bindings/durable-objects.md`](bindings/durable-objects.md)).
 
 ## Metrics

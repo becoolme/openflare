@@ -125,7 +125,7 @@ pub enum Resolved {
 /// `decodePath` (assets.worker.js:1057–1062): `decodeURIComponent`
 /// per segment; malformed escapes or non-UTF-8 decodes keep the raw
 /// segment instead of erroring.
-pub fn decode_segment(seg: &str) -> String {
+fn decode_segment(seg: &str) -> String {
     let bytes = seg.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

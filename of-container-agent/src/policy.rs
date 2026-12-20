@@ -9,11 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+mod paths;
 mod standalone;
+pub(crate) use paths::{mount_paths_overlap, normalize_mount_path};
 pub(crate) use standalone::{
-    assert_backup_helper_create, assert_restore_helper_create, assert_standalone_create,
-    BackupHelperCreateExpectation, RestoreHelperCreateExpectation, StandaloneCreateExpectation,
-    BACKUP_HELPER_ENTRYPOINT, BACKUP_HELPER_ROLE, RESTORE_HELPER_CAP_ADD, RESTORE_HELPER_CMD,
+    assert_backup_helper_create, assert_exec_helper_installer_create, assert_restore_helper_create,
+    assert_standalone_create, BackupHelperCreateExpectation, ExecHelperInstallerCreateExpectation,
+    RestoreHelperCreateExpectation, StandaloneCreateExpectation, BACKUP_HELPER_ENTRYPOINT,
+    BACKUP_HELPER_ROLE, EXEC_HELPER_ROLE, RESTORE_HELPER_CAP_ADD, RESTORE_HELPER_CMD,
     RESTORE_HELPER_LABEL_OP, RESTORE_HELPER_ROLE, STANDALONE_CAP_ADD,
 };
 
@@ -51,20 +54,28 @@ pub struct ContainerInstanceQuota {
     pub image_digest: String,
 }
 
+/// Process-local quota serializers keyed by workerd application. Entries are
+/// weak so a long-lived agent does not retain every key it has ever admitted;
+/// dead entries are swept whenever a quota lock is requested.
 #[derive(Clone, Debug, Default)]
 pub struct ContainerQuotaLocks {
     locks: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
     >,
 }
 
 impl ContainerQuotaLocks {
     pub fn lock_for(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
-        locks
-            .entry(key.to_string())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(existing) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_string(), std::sync::Arc::downgrade(&lock));
+        lock
     }
 }
 
@@ -1322,6 +1333,32 @@ mod tests {
 mod quota_identity_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn container_quota_locks_reuse_live_locks_and_prune_dead_entries() {
+        let locks = ContainerQuotaLocks::default();
+        let first = locks.lock_for("key-a");
+        let second = locks.lock_for("key-a");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let first_guard = first.try_lock_owned().unwrap();
+        drop(second);
+
+        // Requesting another key sweeps the table. The production admission
+        // path uses an owned guard, so that guard alone must keep key-a live.
+        let other = locks.lock_for("key-b");
+        assert!(locks.locks.lock().unwrap().contains_key("key-a"));
+        let other_guard = other.try_lock_owned().unwrap();
+        drop(first_guard);
+        drop(other_guard);
+
+        let sweep = locks.lock_for("key-c");
+        let entries = locks.locks.lock().unwrap();
+        assert!(!entries.contains_key("key-a"));
+        assert!(!entries.contains_key("key-b"));
+        assert!(entries.contains_key("key-c"));
+        drop(entries);
+        drop(sweep);
+    }
 
     #[test]
     fn workerd_container_name_maps_exact_unique_key_and_actor_shape() {

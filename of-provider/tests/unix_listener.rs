@@ -72,6 +72,7 @@ async fn unix_listener_serves_kv_protocol() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
 
     let listener = unixsock::bind_listener(dir.path(), TENANT).expect("bind");
