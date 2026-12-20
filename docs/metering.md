@@ -21,9 +21,16 @@ same scoped cell token as the log shipper. See
 | `of_worker_subrequests_total` | `subrequests.<binding_type>` |
 | `of_worker_cron_invocations_total` | `cronInvocations` |
 | `of_worker_exceptions_total` | `errors` |
+| `of_worker_cpu_ms_total` (when the runtime emits it) | `cpuMs` |
+| `of_worker_cold_starts_total` | `coldStarts` |
 
-Counters are incremented on the platform-trusted path (host ingress proxy and
-provider dispatch); worker code cannot write them.
+Counters are incremented on the platform-trusted path (host ingress proxy,
+provider dispatch and the supervisor); worker code cannot write them.
+
+`cpuMs` and `coldStarts` are independent optional fields. The shipper writes
+the field only when the worker has the matching series in the scrape; a series
+present at zero is a measured zero and serializes as `0`, while a worker with
+no series omits the field entirely. Omitting a field never means zero.
 
 ## Durable Object metering
 
@@ -120,15 +127,31 @@ negative cases are in `contract/definitions/runtime-meter-sources.v1.json`.
       "responseBytes": 9182331,
       "subrequests": { "kv": 330, "r2": 12 },
       "cronInvocations": 0,
-      "errors": 3
+      "errors": 3,
+      "cpuMs": 42,
+      "coldStarts": 1
     }
   ]
 }
 ```
 
 Tenant and version attribution are done **by the control plane** from the
-worker row; the cell neither sends nor knows team ids. `cpuMs` is omitted
-(per-worker CPU needs a workerd-side export, see limitations).
+worker row; the cell neither sends nor knows team ids. `cpuMs` and
+`coldStarts` appear only when measured for that worker.
+
+## Cold starts
+
+`of-host` emits `of_worker_cold_starts_total{worker_id}`. Every installed
+generation initializes the series for each worker it serves. The increment is
+`1` when that generation launched with no already-running generation serving
+the worker, and `0` when a warm generation for the worker existed at launch
+time. The verdict is per worker because one tenant process can serve several
+workers: a generation switch is warm for workers already present and cold for
+workers added by the new spec. First boots, crash restarts, wakes from
+hibernation, and launches that begin only after the old process exited count
+every served worker as cold. A durable-object prewarm launch is judged before
+the old generation starts draining, so workers already present in the old
+generation stay warm even though the warm process installs after the drain.
 
 ## Durable Object usage (host-collected)
 
@@ -210,7 +233,9 @@ and republishes it per DO class as `resources.durableObjects[workerId][className
 
 - No on-disk WAL yet: the delta baseline is in memory, so a cell-controller
   restart can drop at most one scrape window.
-- No per-worker CPU: `cpuMs` is omitted unless a workerd export is added.
+- Per-worker CPU is not measured yet: the pinned workerd reports zero CPU in
+  outcome events, so `of-host` does not emit `of_worker_cpu_ms_total` and
+  `cpuMs` remains omitted until that export is wired. `coldStarts` is measured.
 - Granularity is the scrape interval; two samples for the same worker in one
   tick are summed.
 
@@ -220,5 +245,7 @@ and republishes it per DO class as `resources.durableObjects[workerId][className
 cargo test -p cell-controller --lib meter
 ```
 
-Covers parsing (labels/escapes), per-worker aggregation, first-scrape full
-value, counter resets, failed-push replay, and `_overflow` skipping.
+Covers parsing (labels/escapes), per-worker aggregation, baseline-only first
+scrape, counter resets (including optional CPU and cold-start counters),
+measured-zero versus unmeasured optional fields, byte-identical failed-push
+replay, and `_overflow` skipping.

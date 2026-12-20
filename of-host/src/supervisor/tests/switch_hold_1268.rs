@@ -77,7 +77,7 @@ async fn do_switch_hold_survives_past_switch_hold_budget() {
     let mut pending = fake_pending_gen(&new_dir).await;
     let new_ep = crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap());
     pending.endpoints.insert("w1".to_string(), new_ep.clone());
-    actor.install_gen(pending, "d");
+    actor.install_gen(pending, "d", &std::collections::BTreeSet::new());
     assert!(!actor.runtime.switch_gate.active(), "install clears gate");
 
     let resolved = tokio::time::timeout(Duration::from_secs(2), held)

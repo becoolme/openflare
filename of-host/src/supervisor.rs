@@ -20,7 +20,7 @@ use crate::ready::{launch_until_ready, ReadyError};
 use crate::spec::TenantLaunchSpec;
 use crate::state::{TenantState, Transition};
 use arc_swap::ArcSwap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1397,6 +1397,10 @@ struct PendingLaunch {
     /// counts `prewarm_total{outcome="failed"}` and retires the spent
     /// gen dir; a success installs the warm process itself.
     prewarm_swap: bool,
+    /// Workers this generation launched without a warm generation,
+    /// judged when the launch started. Carried to install so a warm
+    /// generation drained in the meantime does not turn the launch cold.
+    cold_workers: BTreeSet<String>,
     /// #409: pid of the child this attempt spawned, once known (`0`
     /// before spawn). `launch_one` stores it right after spawn; the
     /// swap path presets the warm generation's pid. `abort_pending`
@@ -1463,6 +1467,9 @@ struct PrewarmCtx {
     task: Option<JoinHandle<()>>,
     /// The warm generation once it proved ready.
     warm: Option<WarmGen>,
+    /// Workers the warm generation launched without a warm generation,
+    /// judged before the old generation started draining.
+    cold_workers: BTreeSet<String>,
     /// `<work_dir>/config.live.capnp` — the watched live file.
     live_config: PathBuf,
     /// The attempt's own work dir — `dir_referenced` covers it.
@@ -3495,7 +3502,7 @@ impl Actor {
                 // expired at TTL under a still-writing gen (dual-write
                 // window), and restarts fenced the full leaseMs.
                 gen.leases = p.leases;
-                self.install_gen(gen, &launched_for);
+                self.install_gen(gen, &launched_for, &p.cold_workers);
             }
             Err(failure) => {
                 let Some(p) = pending else {
@@ -3570,6 +3577,10 @@ impl Actor {
             }
         }
         let live_config = attempt.work_dir.join("config.live.capnp");
+        let cold_workers = crate::cold_start::workers_without_warm_generation(
+            self.active.as_ref().map(|g| &g.spec.worker_endpoints),
+            &attempt.worker_endpoints,
+        );
         of_securefs::atomic_write(&live_config, variant.as_bytes(), 0o600)
             .map_err(|e| format!("live config write: {e}"))?;
         crate::assemble::chown_isolated(&live_config, attempt.isolation)
@@ -3608,6 +3619,7 @@ impl Actor {
             desired: Box::new(desired.clone()),
             task: Some(task),
             warm: None,
+            cold_workers,
             live_config,
             work_dir,
             child_pid,
@@ -3792,7 +3804,12 @@ impl Actor {
         );
     }
 
-    fn install_gen(&mut self, gen: PendingGen, launched_for: &str) {
+    fn install_gen(
+        &mut self,
+        gen: PendingGen,
+        launched_for: &str,
+        cold_workers: &BTreeSet<String>,
+    ) {
         // Issue #401: the attempt resolved (installed below, or
         // killed as unwanted) — free its launch slot either way.
         self.release_launch_permit();
@@ -3909,6 +3926,7 @@ impl Actor {
         if let Some(old) = old {
             self.enter_draining(old, Instant::now(), false);
         }
+        crate::cold_start::record_install(&live.spec.worker_endpoints, cold_workers);
         self.active = Some(live);
         // PT1: new process, new detector — cpu_prev and failure
         // streaks never carry across generation switches. PT1-r2: a
@@ -7440,6 +7458,7 @@ impl Actor {
                     desired_digest,
                     leases: std::mem::take(&mut self.pending_do_leases),
                     prewarm_swap: true,
+                    cold_workers: ctx.cold_workers,
                     child_pid,
                 });
                 return;
@@ -7516,6 +7535,10 @@ impl Actor {
         let kill_grace = self.kill_grace;
         let child_pid = Arc::new(AtomicU32::new(0));
         let task_pid = child_pid.clone();
+        let cold_workers = crate::cold_start::workers_without_warm_generation(
+            self.active.as_ref().map(|g| &g.spec.worker_endpoints),
+            &spec.worker_endpoints,
+        );
         let task = tokio::spawn(async move {
             let result = launch_one(
                 seq,
@@ -7537,6 +7560,7 @@ impl Actor {
             desired_digest,
             leases: std::mem::take(&mut self.pending_do_leases),
             prewarm_swap: false,
+            cold_workers,
             child_pid,
         });
     }
@@ -11806,6 +11830,7 @@ impl SupervisorHost {
 mod tests {
     use super::*;
 
+    mod cold_start;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -13123,6 +13148,7 @@ mod tests {
                 epoch: PlacementEpoch(1),
                 expires_at_ms: expiry,
             }],
+            cold_workers: Default::default(),
             child_pid: Arc::new(AtomicU32::new(0)),
         });
         actor.runtime.request_do_freeze("a".repeat(64));
@@ -14242,7 +14268,7 @@ mod tests {
 
         let mut pending = fake_pending_gen(&dir).await;
         pending.endpoints = BTreeMap::from([("w1".to_string(), new_ep.clone())]);
-        actor.install_gen(pending, "d");
+        actor.install_gen(pending, "d", &BTreeSet::new());
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "hook runs once at the switch handoff");
@@ -14310,6 +14336,7 @@ mod tests {
             desired_digest: "d".into(),
             leases: vec![],
             prewarm_swap: false,
+            cold_workers: Default::default(),
             child_pid: Arc::new(AtomicU32::new(0)),
         });
     }
@@ -16158,7 +16185,7 @@ mod tests {
         let mut gen = fake_pending_gen(&dir).await;
         gen.leases = vec![entry];
         gen.spec = Box::new(desired);
-        actor.install_gen(gen, "d");
+        actor.install_gen(gen, "d", &BTreeSet::new());
         assert!(actor.active.is_some(), "new generation installed");
 
         actor.service_departing_snapshots();
@@ -18552,6 +18579,7 @@ mod tests {
             desired: Box::new(test_spec(dir)),
             task: None,
             warm,
+            cold_workers: Default::default(),
             live_config: dir.join("config.live.capnp"),
             work_dir: dir.to_path_buf(),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -18623,9 +18651,28 @@ mod tests {
             worker_classes: Default::default(),
             transfer_sources: Default::default(),
         });
+        spec.worker_endpoints.insert(
+            "w-existing".to_string(),
+            crate::endpoint::WorkerEndpoint::Unix(dir.join("existing.sock")),
+        );
+        spec.worker_endpoints.insert(
+            "w-added".to_string(),
+            crate::endpoint::WorkerEndpoint::Unix(dir.join("added.sock")),
+        );
         let mut actor = test_actor(SupervisorDeps::default());
+        let mut old = fake_live_gen(&dir, wall_now_ms() + 120_000).await;
+        old.spec.worker_endpoints.insert(
+            "w-existing".to_string(),
+            crate::endpoint::WorkerEndpoint::Unix(dir.join("old.sock")),
+        );
+        actor.active = Some(old);
         actor.start_prewarm(&spec, &spec).expect("prewarm starts");
         let ctx = actor.prewarm.take().expect("ctx parked");
+        assert_eq!(
+            ctx.cold_workers,
+            BTreeSet::from(["w-added".to_string()]),
+            "prewarm judges cold workers before the old generation drains"
+        );
         assert!(ctx.task.is_some(), "spawn task dispatched");
         if let Some(t) = ctx.task {
             t.abort();
@@ -18743,7 +18790,9 @@ mod tests {
         actor.attempted_once = true;
         actor.runtime.test_set_state(TenantState::Ready);
         let warm = fake_warm_gen(&dir, false).await;
-        actor.prewarm = Some(prewarm_ctx(&dir, 1, Some(warm)));
+        let mut ctx = prewarm_ctx(&dir, 1, Some(warm));
+        ctx.cold_workers = BTreeSet::from(["w-added".to_string()]);
+        actor.prewarm = Some(ctx);
         let mut desired = test_spec(&dir);
         desired.do_storage = Some(crate::spec::DoStorageSpec {
             tenant_dir: dir.join("do"),
@@ -18769,6 +18818,11 @@ mod tests {
             "no reassembly (no fresh gen dir) while a warm gen exists"
         );
         assert!(actor.pending.is_some(), "swap consume registered");
+        assert_eq!(
+            actor.pending.as_ref().map(|p| &p.cold_workers),
+            Some(&BTreeSet::from(["w-added".to_string()])),
+            "the warm generation's launch-time cold verdict rides the swap"
+        );
         if let Some(p) = actor.pending.take() {
             p.task.abort();
         }
@@ -19437,6 +19491,7 @@ mod tests {
             desired_digest: "d".into(),
             leases: vec![],
             prewarm_swap: true,
+            cold_workers: Default::default(),
             child_pid: Arc::new(AtomicU32::new(warm_pid)),
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -19508,6 +19563,7 @@ mod tests {
             desired_digest: "d".into(),
             leases: vec![entry],
             prewarm_swap: false,
+            cold_workers: Default::default(),
             child_pid: Arc::new(AtomicU32::new(pid)),
         });
         actor.abort_pending();
@@ -20950,6 +21006,7 @@ mod tests {
             desired_digest: "d".into(),
             leases: leases.clone(),
             prewarm_swap: false,
+            cold_workers: Default::default(),
             child_pid: Arc::new(AtomicU32::new(pid)),
         });
         // The undeploy / tenant stop lands in the launch window.

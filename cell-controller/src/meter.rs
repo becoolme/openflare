@@ -44,7 +44,7 @@
 use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Hard cap on a scraped metrics body.
@@ -62,6 +62,10 @@ const M_RESP_BYTES: &str = "of_worker_response_bytes_total";
 const M_SUBREQ: &str = "of_worker_subrequests_total";
 const M_CRON: &str = "of_worker_cron_invocations_total";
 const M_ERRORS: &str = "of_worker_exceptions_total";
+// The pinned runtime does not emit per-worker CPU yet; supporting the
+// family here lets that export roll out without another controller change.
+const M_CPU_MS: &str = "of_worker_cpu_ms_total";
+const M_COLD_STARTS: &str = "of_worker_cold_starts_total";
 
 /// One parsed Prometheus text sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +221,8 @@ pub struct WorkerUsage {
     pub subrequests: BTreeMap<String, u64>,
     pub cron_invocations: u64,
     pub errors: u64,
+    pub cpu_ms: u64,
+    pub cold_starts: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -229,6 +235,14 @@ pub struct MeterEntry {
     pub subrequests: BTreeMap<String, u64>,
     pub cron_invocations: u64,
     pub errors: u64,
+    /// CPU milliseconds in this window. `None` means the runtime did not
+    /// measure per-worker CPU for this worker; it is never a zero fill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// Cold starts in this window, with the same unmeasured-is-absent
+    /// contract as `cpu_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cold_starts: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -479,6 +493,8 @@ pub fn accumulate(out: &mut BTreeMap<String, WorkerUsage>, sample: &Sample, delt
         M_RESP_BYTES => acc.response_bytes += d,
         M_CRON => acc.cron_invocations += d,
         M_ERRORS => acc.errors += d,
+        M_CPU_MS => acc.cpu_ms += d,
+        M_COLD_STARTS => acc.cold_starts += d,
         M_SUBREQ => {
             let binding = sample
                 .labels
@@ -597,6 +613,8 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
             let prev = self.prev.get(&pod).cloned().unwrap_or_default();
             let mut current = BTreeMap::new();
             let mut usage: BTreeMap<String, WorkerUsage> = BTreeMap::new();
+            let mut cpu_measured = BTreeSet::new();
+            let mut cold_starts_measured = BTreeSet::new();
             let mut overflow_dropped: u64 = 0;
             for sample in &samples {
                 let key = sample_key(sample);
@@ -611,6 +629,17 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                     // not attributable to a worker.
                     overflow_dropped += 1;
                     continue;
+                }
+                if let Some(worker) = sample.labels.get("worker_id").filter(|w| !w.is_empty()) {
+                    match sample.name.as_str() {
+                        M_CPU_MS => {
+                            cpu_measured.insert(worker.clone());
+                        }
+                        M_COLD_STARTS => {
+                            cold_starts_measured.insert(worker.clone());
+                        }
+                        _ => {}
+                    }
                 }
                 if !has_baseline {
                     continue;
@@ -637,6 +666,10 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
             let entries: Vec<MeterEntry> = usage
                 .into_iter()
                 .map(|(worker_id, u)| MeterEntry {
+                    cpu_ms: cpu_measured.contains(&worker_id).then_some(u.cpu_ms),
+                    cold_starts: cold_starts_measured
+                        .contains(&worker_id)
+                        .then_some(u.cold_starts),
                     worker_id,
                     requests: u.requests,
                     request_bytes: u.request_bytes,
@@ -842,8 +875,12 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
     }
 
     fn sample(worker: &str, value: f64) -> Sample {
+        counter_sample(M_REQUESTS, worker, value)
+    }
+
+    fn counter_sample(name: &str, worker: &str, value: f64) -> Sample {
         Sample {
-            name: M_REQUESTS.to_string(),
+            name: name.to_string(),
             labels: BTreeMap::from([("worker_id".to_string(), worker.to_string())]),
             value,
         }
@@ -882,6 +919,102 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
         let batches = shipper.sink.batches.lock().unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].entries[0].requests, 3);
+    }
+
+    #[tokio::test]
+    async fn optional_usage_deltas_reset_and_unmeasured_workers_omit_fields() {
+        let scrape = |req1, cpu1, cold1, req2, req3| {
+            vec![
+                sample("w1", req1),
+                counter_sample(M_CPU_MS, "w1", cpu1),
+                counter_sample(M_COLD_STARTS, "w1", cold1),
+                sample("w2", req2),
+                sample("w3", req3),
+                counter_sample(M_CPU_MS, "w3", 0.0),
+                counter_sample(M_COLD_STARTS, "w3", 0.0),
+            ]
+        };
+        let src = fake_source(vec![(
+            "p1",
+            vec![
+                scrape(10.0, 100.0, 2.0, 5.0, 1.0),
+                scrape(15.0, 130.0, 3.0, 7.0, 2.0),
+                // Both optional counters reset lower; their whole new
+                // values are the next deltas, exactly like the other
+                // process-local counters.
+                scrape(16.0, 4.0, 1.0, 8.0, 3.0),
+            ],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline
+        shipper.tick(1000, 2000).await;
+        {
+            let batches = shipper.sink.batches.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            let entries = &batches[0].entries;
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[0].worker_id, "w1");
+            assert_eq!(entries[0].cpu_ms, Some(30));
+            assert_eq!(entries[0].cold_starts, Some(1));
+            assert_eq!(entries[1].worker_id, "w2");
+            assert_eq!(entries[1].cpu_ms, None);
+            assert_eq!(entries[1].cold_starts, None);
+            assert_eq!(entries[2].worker_id, "w3");
+            assert_eq!(
+                entries[2].cpu_ms,
+                Some(0),
+                "a measured zero is not the same as an omitted measurement"
+            );
+            assert_eq!(entries[2].cold_starts, Some(0));
+            let json = serde_json::to_value(&batches[0]).unwrap();
+            assert!(json["entries"][1].get("cpuMs").is_none());
+            assert!(json["entries"][1].get("coldStarts").is_none());
+            assert_eq!(json["entries"][2]["cpuMs"], 0);
+            assert_eq!(json["entries"][2]["coldStarts"], 0);
+        }
+        shipper.tick(2000, 3000).await;
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].entries[0].cpu_ms, Some(4));
+        assert_eq!(batches[1].entries[0].cold_starts, Some(1));
+        assert_eq!(batches[1].entries[1].cpu_ms, None);
+        assert_eq!(batches[1].entries[1].cold_starts, None);
+    }
+
+    #[tokio::test]
+    async fn failed_push_replays_optional_fields_byte_identically() {
+        let scrape = || {
+            vec![
+                sample("w1", 15.0),
+                counter_sample(M_CPU_MS, "w1", 130.0),
+                counter_sample(M_COLD_STARTS, "w1", 3.0),
+            ]
+        };
+        let src = fake_source(vec![(
+            "p1",
+            vec![
+                vec![
+                    sample("w1", 10.0),
+                    counter_sample(M_CPU_MS, "w1", 100.0),
+                    counter_sample(M_COLD_STARTS, "w1", 2.0),
+                ],
+                scrape(),
+                scrape(),
+            ],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline
+        *shipper.sink.fail.lock().unwrap() = true;
+        shipper.tick(1000, 2000).await;
+        let pending = serde_json::to_string(&shipper.pending.get("p1").unwrap().batch).unwrap();
+        *shipper.sink.fail.lock().unwrap() = false;
+        let r = shipper.tick(2000, 3000).await;
+        assert!(r.pushed);
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].entries[0].cpu_ms, Some(30));
+        assert_eq!(batches[0].entries[0].cold_starts, Some(1));
+        assert_eq!(serde_json::to_string(&batches[0]).unwrap(), pending);
     }
 
     #[tokio::test]
