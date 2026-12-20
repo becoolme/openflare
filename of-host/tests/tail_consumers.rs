@@ -298,7 +298,7 @@ fn log_listening(log: &str, port: u16) -> bool {
                 line[i + needle.len()..]
                     .chars()
                     .next()
-                    .map_or(true, |c| !c.is_ascii_digit())
+                    .is_none_or(|c| !c.is_ascii_digit())
             })
     })
 }
