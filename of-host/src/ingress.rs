@@ -166,8 +166,9 @@ pub enum ForwardedProto {
 impl ForwardedProto {
     /// Whether `peer` may supply the trusted `x-forwarded-*` values.
     fn peer_is_trusted(&self, peer: &std::net::IpAddr) -> bool {
+        let peer = canon_ip(*peer);
         match self {
-            Self::TrustedHeader { trusted } => trusted.iter().any(|c| c.contains(peer)),
+            Self::TrustedHeader { trusted } => trusted.iter().any(|c| c.contains(&peer)),
             Self::FixedHttp | Self::FixedHttps => false,
         }
     }
@@ -3721,11 +3722,12 @@ fn geoip_lookup_ip(
     peer: &std::net::IpAddr,
     inbound: &HeaderMap,
 ) -> Option<std::net::IpAddr> {
+    let peer = canon_ip(*peer);
     let peer_is_untrusted_client = client_ip_policy
         .trusted_cidrs()
-        .is_none_or(|cidrs| !cidrs.iter().any(|c| c.contains(peer)));
-    resolve_client_ip(client_ip_policy, peer, inbound)
-        .or_else(|| peer_is_untrusted_client.then(|| canon_ip(*peer)))
+        .is_none_or(|cidrs| !cidrs.iter().any(|c| c.contains(&peer)));
+    resolve_client_ip(client_ip_policy, &peer, inbound)
+        .or_else(|| peer_is_untrusted_client.then_some(peer))
 }
 
 fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
@@ -4892,6 +4894,9 @@ mod cf_blob_tests {
         assert!(STRIP_PREFIXES.iter().any(|p| CF_BLOB_HEADER.starts_with(p)));
     }
 }
+
+#[cfg(test)]
+mod dual_stack_cidr_tests;
 
 #[cfg(test)]
 mod ws_tests {
