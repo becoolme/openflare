@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv6Addr},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,147 +136,64 @@ impl Visitor<'_> {
     }
 }
 #[derive(Default)]
-struct TeamBuckets {
-    order: VecDeque<Key>,
-    // Lower bound on the first time any tracked bucket can become fully
-    // refilled. `None` means no finite refill time is known.
-    idle_at: Option<Instant>,
-}
-#[derive(Default)]
 struct Buckets {
     map: HashMap<Key, (Instant, f64)>,
-    // Global and per-team bounds. Overflow prefers a refilled bucket from the
-    // inserting team while it is over its own allocation, and otherwise
-    // prefers a refilled bucket from the oldest team at the global bound,
-    // falling back to the oldest bucket when none is idle.
-    order: HashMap<String, TeamBuckets>,
+    // Global and per-team bounds. Overflow only recycles the inserting
+    // team's oldest bucket while it is over its own allocation.
+    order: HashMap<String, VecDeque<Key>>,
     teams: VecDeque<String>,
 }
 type Key = (String, String, String, Option<IpAddr>, bool, u32, u32, u32);
-
-// Canonicalize IPv4-mapped IPv6 addresses and mask IPv6 to its /64 prefix so
-// one host allocation cannot obtain fresh buckets by rotating source addresses.
-fn rate_limit_ip(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            let prefix = u128::from(v6) & (u128::MAX << 64);
-            IpAddr::V6(Ipv6Addr::from(prefix))
+impl Buckets {
+    fn take(&mut self, key: Key, now: Instant) -> bool {
+        let (_, _, _, _, _, rate, period, burst) = key;
+        if !self.map.contains_key(&key) {
+            let team = &key.0;
+            if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
+                if let Some(old) = self.order.get_mut(team).and_then(VecDeque::pop_front) {
+                    self.map.remove(&old);
+                }
+            } else if self.map.len() >= 100_000 {
+                if let Some(first) = self.teams.pop_front() {
+                    if let Some(q) = self.order.get_mut(&first) {
+                        if let Some(old) = q.pop_front() {
+                            self.map.remove(&old);
+                        }
+                        if q.is_empty() {
+                            self.order.remove(&first);
+                        } else {
+                            self.teams.push_back(first);
+                        }
+                    }
+                }
+            }
+            self.order
+                .entry(team.clone())
+                .or_insert_with(|| {
+                    self.teams.push_back(team.clone());
+                    VecDeque::new()
+                })
+                .push_back(key.clone());
         }
+        let (last, tokens) = self.map.entry(key).or_insert((now, burst as f64));
+        *tokens = (*tokens
+            + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
+            .min(burst as f64);
+        *last = now;
+        if *tokens < 1.0 {
+            return false;
+        }
+        *tokens -= 1.0;
+        true
     }
 }
-
-impl Buckets {
-    fn full_at(key: &Key, (last, tokens): (Instant, f64)) -> Option<Instant> {
-        let (_, _, _, _, _, rate, period, burst) = *key;
-        let missing = burst as f64 - tokens;
-        let deadline = if missing <= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(missing * period as f64 / rate as f64)
-        };
-        last.checked_add(deadline)
-    }
-    fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
-    }
-    fn evict_from_team(&mut self, team: &str, now: Instant) -> bool {
-        let Some(entry) = self.order.get_mut(team) else {
-            return false;
-        };
-        let mut evicted = None;
-        if entry.idle_at.is_some_and(|at| now >= at) {
-            let mut next_deadline = None;
-            let mut idle = None;
-            for (index, key) in entry.order.iter().enumerate() {
-                let deadline = self
-                    .map
-                    .get(key)
-                    .and_then(|state| Self::full_at(key, *state));
-                match deadline {
-                    Some(at) if at <= now => {
-                        idle = Some(index);
-                        break;
-                    }
-                    Some(at) => next_deadline = Self::earliest(next_deadline, Some(at)),
-                    None => {}
-                }
-            }
-            if let Some(index) = idle {
-                evicted = entry.order.remove(index);
-            } else {
-                entry.idle_at = next_deadline;
-            }
-        }
-        if evicted.is_none() {
-            evicted = entry.order.pop_front();
-        }
-        let empty = entry.order.is_empty();
-        if empty {
-            self.order.remove(team);
-        }
-        if let Some(key) = evicted {
-            self.map.remove(&key);
-        }
-        empty
-    }
-    fn take(&mut self, mut key: Key, now: Instant) -> bool {
-        key.3 = key.3.map(rate_limit_ip);
-        let (_, _, _, _, _, rate, period, burst) = key;
-        if let Some((last, tokens)) = self.map.get_mut(&key) {
-            *tokens = (*tokens
-                + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
-                .min(burst as f64);
-            *last = now;
-            let allowed = *tokens >= 1.0;
-            if allowed {
-                *tokens -= 1.0;
-            }
-            let state = (*last, *tokens);
-            let deadline = Self::full_at(&key, state);
-            if let Some(entry) = self.order.get_mut(&key.0) {
-                entry.idle_at = Self::earliest(entry.idle_at, deadline);
-            }
-            return allowed;
-        }
-        let team = key.0.clone();
-        let at_team_limit = self
-            .order
-            .get(&team)
-            .is_some_and(|entry| entry.order.len() >= 10_000);
-        if at_team_limit {
-            self.evict_from_team(&team, now);
-        } else if self.map.len() >= 100_000 {
-            while let Some(first) = self.teams.pop_front() {
-                let Some(entry) = self.order.get(&first) else {
-                    continue;
-                };
-                if entry.order.is_empty() {
-                    self.order.remove(&first);
-                    continue;
-                }
-                if !self.evict_from_team(&first, now) {
-                    self.teams.push_back(first);
-                }
-                break;
-            }
-        }
-        let allowed = burst >= 1;
-        let tokens = if allowed { burst as f64 - 1.0 } else { 0.0 };
-        let state = (now, tokens);
-        let deadline = Self::full_at(&key, state);
-        let entry = self.order.entry(team.clone()).or_insert_with(|| {
-            self.teams.push_back(team.clone());
-            TeamBuckets::default()
-        });
-        entry.order.push_back(key.clone());
-        entry.idle_at = Self::earliest(entry.idle_at, deadline);
-        self.map.insert(key, state);
-        allowed
+// The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
+// count as IPv4, and IPv6 is masked to its /64 prefix, because one host
+// usually holds a whole /64 and could otherwise rotate through it.
+fn rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        v4 => v4,
     }
 }
 #[derive(Default)]
@@ -316,7 +233,7 @@ impl Engine {
                             team.into(),
                             resource.into(),
                             r.id.clone(),
-                            v.ip,
+                            v.ip.map(rate_limit_ip),
                             r.simulate,
                             r.rate,
                             r.period,
@@ -540,76 +457,6 @@ mod tests {
         let engine = Engine::default();
         assert_eq!(check(&engine, "::ffff:203.0.113.10"), None);
         assert_eq!(check(&engine, "203.0.113.10"), Some(429));
-    }
-
-    #[test]
-    fn edge_security_evicts_refilled_buckets_before_depleted_ones() {
-        let mut b = Buckets::default();
-        let start = Instant::now();
-        let later = start + Duration::from_secs(120);
-        let key = |octet: u32| -> Key {
-            (
-                "t".into(),
-                "app".into(),
-                "r".into(),
-                Some(IpAddr::V4(octet.into())),
-                false,
-                1,
-                60,
-                1,
-            )
-        };
-        let victim = key(1);
-        let idle = key(2);
-        assert!(b.take(victim.clone(), start));
-        assert!(b.take(idle, start));
-        for n in 3..10001 {
-            assert!(b.take(key(n), start));
-        }
-        assert_eq!(b.map.len(), 10_000);
-        // Refill and immediately deplete the victim so it is active at
-        // `later`; the other buckets stay idle and are safe to recycle.
-        assert!(b.take(victim.clone(), later));
-        assert!(!b.take(victim.clone(), later));
-        for n in 20_000..20_100 {
-            assert!(b.take(key(n), later));
-        }
-        assert!(b.map.contains_key(&victim));
-        assert!(!b.take(victim.clone(), later));
-        assert_eq!(b.map.len(), 10_000);
-    }
-
-    #[test]
-    fn edge_security_eviction_finds_idle_buckets_behind_active_ones() {
-        let mut b = Buckets::default();
-        let start = Instant::now();
-        let later = start + Duration::from_secs(120);
-        let key = |octet: u32, period: u32| -> Key {
-            (
-                "t".into(),
-                "app".into(),
-                "r".into(),
-                Some(IpAddr::V4(octet.into())),
-                false,
-                1,
-                period,
-                1,
-            )
-        };
-        let victim = key(1, 3600);
-        assert!(b.take(victim.clone(), start));
-        for n in 2..10_000 {
-            assert!(b.take(key(n, 3600), start));
-        }
-        let idle = key(10_000, 60);
-        assert!(b.take(idle.clone(), start));
-        assert_eq!(b.map.len(), 10_000);
-        assert!(!b.take(victim.clone(), later));
-        let replacement = key(20_000, 3600);
-        assert!(b.take(replacement.clone(), later));
-        assert!(b.map.contains_key(&victim));
-        assert!(b.map.contains_key(&replacement));
-        assert!(!b.map.contains_key(&idle));
     }
 
     #[test]
