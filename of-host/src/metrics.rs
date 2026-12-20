@@ -108,6 +108,11 @@ fn declare_all(r: &Registry) {
         "of_host_traffic_analytics_dropped_windows_total",
         "Traffic analytics minute windows dropped before collection because their slot was reused.",
     );
+    // ---- edge rules ----
+    r.declare_counter(
+        "of_host_edge_rate_limit_untracked_total",
+        "Requests a rate-limit rule let through without counting them, because the bucket table was full of cooling buckets.",
+    );
     // ---- per-worker ----
     r.declare_counter(
         "of_worker_requests_total",
@@ -625,7 +630,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",
-        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped.",
+        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped. Dirs kept without a content scan count in of_host_do_restore_scan_skipped_total instead.",
+    );
+    r.declare_counter(
+        "of_host_do_restore_scan_skipped_total",
+        "Local DO class dirs kept after a clean same-host switch on quick checks only, without a full content scan.",
     );
     r.declare_counter(
         "of_host_do_transfer_total",

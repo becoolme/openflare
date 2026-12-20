@@ -19,8 +19,7 @@ impl BookmarkSigner {
         Self { key }
     }
 
-    /// Mint a commit-position bookmark: `{epoch:016x}-{lsn:016x}-{hmac16hex}`.
-    pub fn sign(&self, database_id: &str, epoch: u64, lsn: u64) -> String {
+    fn mac(&self, database_id: &str, epoch: u64, lsn: u64) -> HmacSha256 {
         let mut mac =
             <HmacSha256 as Mac>::new_from_slice(&self.key).expect("HMAC accepts any key length");
         mac.update(database_id.as_bytes());
@@ -28,7 +27,12 @@ impl BookmarkSigner {
         mac.update(format!("{epoch:016x}").as_bytes());
         mac.update(b"|");
         mac.update(format!("{lsn:016x}").as_bytes());
-        let tag = mac.finalize().into_bytes();
+        mac
+    }
+
+    /// Mint a commit-position bookmark: `{epoch:016x}-{lsn:016x}-{hmac16hex}`.
+    pub fn sign(&self, database_id: &str, epoch: u64, lsn: u64) -> String {
+        let tag = self.mac(database_id, epoch, lsn).finalize().into_bytes();
         format!("{epoch:016x}-{lsn:016x}-{}", hex::encode(&tag[..8]))
     }
 
@@ -37,15 +41,20 @@ impl BookmarkSigner {
     pub fn verify(&self, database_id: &str, bookmark: &str) -> Result<(u64, u64), &'static str> {
         const ERR: &str = "invalid bookmark or constraint";
         let parts: Vec<&str> = bookmark.split('-').collect();
-        if parts.len() != 3 || parts[0].len() != 16 || parts[1].len() != 16 || parts[2].len() != 16
+        if parts.len() != 3
+            || !parts.iter().all(|part| {
+                part.len() == 16 && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
         {
             return Err(ERR);
         }
         let epoch = u64::from_str_radix(parts[0], 16).map_err(|_| ERR)?;
         let lsn = u64::from_str_radix(parts[1], 16).map_err(|_| ERR)?;
-        if self.sign(database_id, epoch, lsn) != bookmark {
-            return Err(ERR);
-        }
+        let mut provided_tag = [0u8; 8];
+        hex::decode_to_slice(parts[2], &mut provided_tag).map_err(|_| ERR)?;
+        self.mac(database_id, epoch, lsn)
+            .verify_truncated_left(&provided_tag)
+            .map_err(|_| ERR)?;
         Ok((epoch, lsn))
     }
 }
@@ -68,5 +77,16 @@ mod tests {
         let (a, c) = (s.sign("d", 1, 9), s.sign("d", 1, 10));
         assert!(a < c);
         assert!(s.sign("d", 2, 0) > s.sign("d", 1, u64::MAX));
+    }
+
+    #[test]
+    fn verify_rejects_malformed_and_noncanonical_hex() {
+        let s = BookmarkSigner::new([7u8; 32]);
+        let b = s.sign("db1", 0xabcd, 0x2f);
+        assert!(s.verify("db1", &b.to_uppercase()).is_err());
+
+        let mut invalid_hex = b.clone();
+        invalid_hex.replace_range(34.., "zzzzzzzzzzzzzzzz");
+        assert!(s.verify("db1", &invalid_hex).is_err());
     }
 }

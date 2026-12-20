@@ -402,7 +402,7 @@ impl RouteTable {
                     tracing::error!(
                         tenant = %tenant.tenant_id,
                         error = %err,
-                        "refusing edge security policy with invalid CIDR"
+                        "refusing invalid edge security policy"
                     );
                 }
             }

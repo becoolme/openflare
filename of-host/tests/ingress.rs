@@ -2823,11 +2823,9 @@ async fn edge_security_signed_console_publications() {
     let ingress = start_ingress(&state).await;
     let mut guard = RevisionGuard::new();
     let samples = fixture["snapshots"].as_array().unwrap();
-    assert_eq!(samples.len(), 4);
-    for (envelope, expected) in samples
-        .iter()
-        .zip([[200, 200], [403, 403], [200, 429], [200, 200]])
-    {
+    let statuses = [[200, 200], [403, 403], [200, 200], [200, 429], [200, 200]];
+    assert_eq!(samples.len(), statuses.len());
+    for (envelope, expected) in samples.iter().zip(statuses) {
         let raw = serde_json::to_vec(envelope).unwrap();
         let desired = verify_compute_desired(&raw, cell, &keys, &mut guard, chrono::Utc::now())
             .unwrap()
@@ -2843,9 +2841,10 @@ async fn edge_security_signed_console_publications() {
         assert_eq!(http_get(ingress.addr, host, "/public", &[]).await.0, 200);
     }
     let events = state.traffic().collect().await.security_events;
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 7);
     assert_eq!(events[0]["simulate"], true);
-    assert_eq!(events[4]["action"], "limit");
+    assert_eq!(events[4]["action"], "skip");
+    assert_eq!(events[6]["action"], "limit");
     handle.send(SupervisorCmd::Stop).await;
     handle.join().await;
 }

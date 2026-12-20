@@ -90,6 +90,10 @@ pub struct AckReport {
 pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_security: bool,
+    /// Every live host enforces v2 policy fields. The controller derives
+    /// this from the hosts' `/readyz` answers; a configured value is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_security_v2: bool,
     /// Cron delivery wired (pods + single-replica lease).
     pub cron: bool,
     /// ASSETS materialization available (host asset sync + provider).

@@ -31,6 +31,18 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   outcome!="ok"}`. `[scaleToZero].alarmWakeGraceMs` only keeps an already
   Ready tenant awake; raising it does not speed up workerd boot.
 
+## Edge rate limits
+
+- `of_host_edge_rate_limit_untracked_total{tenant_id}` counts requests that a
+  rate-limit rule let through without counting them. Each of-host process keeps
+  at most 10,000 rate-limit entries per team and 100,000 in total, in memory.
+  When the table is full and the entries it examines are all still limiting
+  their clients, a request from a new address passes untracked. Addresses that
+  already have an entry stay limited.
+- A steady increase means requests are arriving from more addresses than the
+  table can hold, usually a distributed flood. Add a firewall rule or filter
+  upstream; the table recovers on its own once the entries cool down.
+
 ## General
 
 - Gates are advisory only until they expire; an expired/missing gate keeps DO
