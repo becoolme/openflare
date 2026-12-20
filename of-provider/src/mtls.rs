@@ -74,10 +74,11 @@ struct MtlsCredentialFile {
     tenants: BTreeMap<String, BTreeMap<String, MtlsCredential>>,
 }
 
-/// Hot-reloading credential store. `load` re-stats the file every call
-/// and re-parses on mtime change — rotation converges within the
-/// cell-controller's render-inputs poll. Missing/insecure/unparseable →
-/// empty map → lookups fail closed (PgCredentialStore precedent).
+/// Hot-reloading credential store. `load` re-stats the file every call,
+/// re-validates its permissions every time, and re-parses when the file
+/// fingerprint changes — rotation converges within the cell-controller's
+/// render-inputs poll. Missing/insecure/unparseable → empty map → lookups
+/// fail closed (PgCredentialStore precedent).
 #[derive(Debug)]
 pub struct MtlsCredentialStore {
     path: PathBuf,
@@ -86,8 +87,46 @@ pub struct MtlsCredentialStore {
 
 #[derive(Debug, Default)]
 struct MtlsCredentialState {
-    mtime: Option<SystemTime>,
+    fingerprint: Option<MtlsCredentialFingerprint>,
     tenants: BTreeMap<String, BTreeMap<String, MtlsCredential>>,
+}
+
+/// Change detector for the credential file. Device and inode catch atomic
+/// replacement; length and mtime catch ordinary rewrites; ctime catches an
+/// in-place rewrite even when the writer preserves mtime; and mode makes a
+/// chmod away from (and back to) a secure mode a reload boundary. The mode
+/// is still checked on every stat before the fingerprint cache is consulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MtlsCredentialFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    mode: u32,
+}
+
+fn credential_fingerprint(meta: &std::fs::Metadata) -> MtlsCredentialFingerprint {
+    #[cfg(unix)]
+    let (device, inode, changed, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            (meta.ctime(), meta.ctime_nsec()),
+            meta.mode() & 0o7777,
+        )
+    };
+    #[cfg(not(unix))]
+    let (device, inode, changed, mode) = (0, 0, (0, 0), 0);
+    MtlsCredentialFingerprint {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        device,
+        inode,
+        changed,
+        mode,
+    }
 }
 
 impl MtlsCredentialStore {
@@ -116,20 +155,16 @@ impl MtlsCredentialStore {
             Err(_) => {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.tenants.clear();
-                state.mtime = None;
+                state.fingerprint = None;
                 return;
             }
         };
-        let mtime = meta.modified().ok();
-        {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.mtime == mtime && mtime.is_some() {
-                return;
-            }
-        }
+        let fingerprint = credential_fingerprint(&meta);
         // Permissions: key material must be owner-only (0600) — a
         // world-readable private key file is treated as absent
-        // (fail closed).
+        // (fail closed). This check intentionally runs before the
+        // fingerprint cache on every stat, so a chmod regression is
+        // never hidden by an unchanged content fingerprint.
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -137,7 +172,7 @@ impl MtlsCredentialStore {
                 tracing::error!("mtls credentials file has insecure permissions — refused");
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.tenants.clear();
-                state.mtime = mtime;
+                state.fingerprint = Some(fingerprint);
                 return;
             }
         }
@@ -145,8 +180,14 @@ impl MtlsCredentialStore {
             tracing::error!("mtls credentials file too large — refused");
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.tenants.clear();
-            state.mtime = mtime;
+            state.fingerprint = Some(fingerprint);
             return;
+        }
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.fingerprint == Some(fingerprint) {
+                return;
+            }
         }
         let parsed = std::fs::read(&self.path)
             .ok()
@@ -177,7 +218,7 @@ impl MtlsCredentialStore {
                 state.tenants.clear();
             }
         }
-        state.mtime = mtime;
+        state.fingerprint = Some(fingerprint);
     }
 }
 
@@ -622,6 +663,56 @@ mod tests {
                 "key length {len}"
             );
         }
+    }
+
+    #[test]
+    fn credential_store_reloads_in_place_rewrite_with_preserved_mtime() {
+        let cert_pem = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
+        let key_pem = "-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n";
+        let (_dir, path) = write_store(store_json(cert_pem, key_pem, serde_json::json!(1)));
+        let original_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let store = MtlsCredentialStore::new(path.clone());
+        assert_eq!(
+            store.lookup("team-a", CERT_ID).and_then(|c| c.revision),
+            Some(1)
+        );
+
+        // Truncate and rewrite the same inode. Both revisions serialize to
+        // the same length, so only a stronger fingerprint than
+        // `(mtime, len)` can observe this rotation once mtime is restored.
+        let rotated =
+            serde_json::to_vec(&store_json(cert_pem, key_pem, serde_json::json!(2))).unwrap();
+        std::fs::write(&path, rotated).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            original_mtime
+        );
+
+        assert_eq!(
+            store.lookup("team-a", CERT_ID).and_then(|c| c.revision),
+            Some(2)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_store_rechecks_permissions_on_every_stat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cert_pem = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
+        let key_pem = "-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n";
+        let (_dir, path) = write_store(store_json(cert_pem, key_pem, serde_json::json!(1)));
+        let store = MtlsCredentialStore::new(path.clone());
+        assert!(store.lookup("team-a", CERT_ID).is_some());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.lookup("team-a", CERT_ID).is_none());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store.lookup("team-a", CERT_ID).is_some());
     }
 
     fn meta(url: &str) -> MtlsRequestMeta {
