@@ -9916,7 +9916,12 @@ fn spawn_exit_watcher(
     ev_tx: mpsc::Sender<Ev>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let success = child.inner.wait().await.is_ok_and(|s| s.success());
+        let status = child.inner.wait().await;
+        let success = status.as_ref().is_ok_and(|s| s.success());
+        if !success {
+            // Also the reason a DO switch falls back to the full check.
+            tracing::warn!(gen = id, ?status, "generation exited with a failure status");
+        }
         let _ = ev_tx.send(Ev::Exited { id, success }).await;
     })
 }
