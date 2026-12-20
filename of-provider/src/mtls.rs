@@ -596,7 +596,33 @@ mod tests {
         serde_json::json!({"tenants": {"team-a": {"aaaaaaaaaaaaaaaaaaaaaaaaaa": entry}}})
     }
 
+    fn private_key_pem_with_len(len: usize) -> String {
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        let suffix = format!("\n{end}\n");
+        let mut pem = format!("{begin}\n");
+        pem.push_str(&"A".repeat(len - pem.len() - suffix.len()));
+        pem.push_str(&suffix);
+        pem
+    }
+
     const CERT_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn credential_store_enforces_private_key_size_boundary() {
+        let cert_pem = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
+        for (len, expected) in [(32 * 1024, true), (32 * 1024 + 1, false)] {
+            let key_pem = private_key_pem_with_len(len);
+            assert_eq!(key_pem.len(), len);
+            let (_dir, path) = write_store(store_json(cert_pem, &key_pem, serde_json::json!(1)));
+            let store = MtlsCredentialStore::new(path);
+            assert_eq!(
+                store.lookup("team-a", CERT_ID).is_some(),
+                expected,
+                "key length {len}"
+            );
+        }
+    }
 
     fn meta(url: &str) -> MtlsRequestMeta {
         MtlsRequestMeta {
