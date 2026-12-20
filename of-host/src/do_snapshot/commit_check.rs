@@ -10,12 +10,13 @@ use std::path::Path;
 /// sound: an unfinished check must not stop backups.
 const SNAP_INTEGRITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The same budget for a `Final` snapshot. The class is down while it is
+/// taken, so only databases that are quick to check get the full check.
+const FINAL_INTEGRITY_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Refuse to commit a staged snapshot of a damaged database. Only two
 /// snapshots are kept, so committing damaged ones would soon delete the last
 /// good copy, and a restore would reject them anyway.
-///
-/// A `Final` snapshot is taken while the class is down, so it only gets the
-/// quick structural check; the snapshot before it stays available.
 pub(crate) fn check_before_commit(
     scope: &PlacementScope,
     seq: u64,
@@ -25,7 +26,7 @@ pub(crate) fn check_before_commit(
 ) -> Result<(), DoSnapOp> {
     let budget = match kind {
         crate::do_placement_store::SnapKind::Periodic => SNAP_INTEGRITY_BUDGET,
-        crate::do_placement_store::SnapKind::Final => std::time::Duration::ZERO,
+        crate::do_placement_store::SnapKind::Final => FINAL_INTEGRITY_BUDGET,
     };
     let count = |name: &'static str| {
         crate::metrics::registry().inc(name, &[("tenant", &scope.tenant)], 1.0);

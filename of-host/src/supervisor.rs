@@ -8017,6 +8017,8 @@ impl Actor {
         let Some(active) = &mut self.active else {
             return;
         };
+        self.do_snap_damaged
+            .retain(|k| active.leases.iter().any(|l| l.scope.class_key == *k));
         // Inline-fallback completions, folded after the lease loop
         // (the `active` borrow is live during the loop).
         let mut inline_done: Vec<(
@@ -8257,10 +8259,9 @@ impl Actor {
                 );
             }
             Err(e) => {
+                self.do_snap_damaged.remove(class_key);
                 if matches!(e, crate::do_snapshot::DoSnapOp::Damaged(_)) {
                     self.do_snap_damaged.insert(class_key.to_string());
-                } else {
-                    self.do_snap_damaged.remove(class_key);
                 }
                 // WAL1-r2 P1-1: roll seg labels back to the still-
                 // committed baseline — frames emitted under the

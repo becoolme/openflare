@@ -65,6 +65,8 @@ async fn damaged_database_keeps_the_last_good_snapshot() {
     let fx = fixture("snap-damaged");
     let good = std::fs::read(&fx.db).unwrap();
     let key = fx.scope.class_key.clone();
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(wall_now_ms()));
+    let wal_clock = clock.clone();
     let wal = Arc::new(crate::do_wal::DoWalReplicator::new(
         crate::do_wal::WalCfg {
             enabled: true,
@@ -72,7 +74,7 @@ async fn damaged_database_keeps_the_last_good_snapshot() {
         },
         fx.store.clone(),
         fx.dir.join("wal-tmp"),
-        Arc::new(wall_now_ms),
+        Arc::new(move || wal_clock.load(std::sync::atomic::Ordering::SeqCst)),
     ));
     wal.start(&fx.scope, fx.epoch.0, 0);
     let mut actor = test_actor(snap_deps_with_wal(
@@ -102,8 +104,10 @@ async fn damaged_database_keeps_the_last_good_snapshot() {
         actor.service_do_snapshots();
         flush_do_snap_done(&mut actor).await;
         assert!(actor.do_snap_damaged.contains(&key));
-        // The failure makes the WAL stream ask for a new baseline at once.
-        // That request must not repeat a full copy of a damaged database.
+        // The failure leaves the WAL stream asking for a new baseline, and
+        // its backoff is over by now. That must not repeat a full copy of a
+        // damaged database.
+        clock.fetch_add(3_600_000, std::sync::atomic::Ordering::SeqCst);
         actor.service_do_snapshots();
         assert!(actor.do_snap_in_flight.is_none(), "no forced retry");
     }
@@ -123,6 +127,12 @@ async fn damaged_database_keeps_the_last_good_snapshot() {
     flush_do_snap_done(&mut actor).await;
     assert!(fx.plc.snapshot_ref(&fx.scope).unwrap().unwrap().seq > first.seq);
     assert!(!actor.do_snap_damaged.contains(&key));
+
+    // The mark goes away with the lease.
+    actor.do_snap_damaged.insert(key.clone());
+    actor.active.as_mut().unwrap().leases.clear();
+    actor.service_do_snapshots();
+    assert!(actor.do_snap_damaged.is_empty());
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
