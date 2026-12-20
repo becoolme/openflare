@@ -591,7 +591,11 @@ export default defineConfig(() => { while (true) {} });
     const result = await run(
       WORKER_HELPER,
       [join(FIXTURE, "cloudflare.config.ts"), "--bundler", opts.bundler],
-      { env: { OF_WORKERD_BIN: undefined }, timeoutMs: 20_000 },
+      {
+        env: { OF_WORKERD_BIN: undefined },
+        timeoutMs: 20_000,
+        nodeArgs: ["--experimental-import-meta-resolve"],
+      },
     );
     expectFailure(c, result, {
       name: "no workerd binary",
