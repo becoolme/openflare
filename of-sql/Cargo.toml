@@ -4,7 +4,7 @@
 # libsqlite3-sys 0.38.2); all other dependencies use only items already in the workers-runtime workspace.
 [package]
 name = "of-sql"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false

@@ -203,7 +203,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().unwrap())
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
     }
     pub fn check(&self, p: &Compiled, t: &RouteTarget, v: Visitor<'_>) -> Option<u16> {
         let team = t.tenant_id();
@@ -228,7 +228,7 @@ impl Engine {
                     continue;
                 }
                 if limit
-                    && self.buckets.lock().unwrap().take(
+                    && self.buckets.lock().unwrap_or_else(|e| e.into_inner()).take(
                         (
                             team.into(),
                             resource.into(),
@@ -244,7 +244,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut events = self.events.lock().unwrap();
+                let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
                 if events.len() < 512 {
                     let time = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

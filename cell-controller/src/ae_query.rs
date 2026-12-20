@@ -511,8 +511,8 @@ impl AeQuerySpawner {
             }
         };
         {
-            let mut inf = self.inflight.lock().unwrap();
-            if !inf.insert(op.id.clone()) {
+            let mut guard = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(op.id.clone()) {
                 drop(permit);
                 return false;
             }
@@ -521,8 +521,7 @@ impl AeQuerySpawner {
         let sink = self.sink.clone();
         let inflight = self.inflight.clone();
         let op_id = op.id.clone();
-        let seq = op.seq;
-        let payload = op.payload.clone();
+        let (seq, payload) = (op.seq, op.payload.clone());
         tokio::spawn(async move {
             let _permit = permit;
             let ack = match execute_query_op(&store, payload).await {
@@ -544,7 +543,8 @@ impl AeQuerySpawner {
                 // removing it from in-flight below re-enables retry.
                 tracing::warn!(op = %op_id, %e, "ae query ack post failed — op will retry");
             }
-            inflight.lock().unwrap().remove(&op_id);
+            let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&op_id);
         });
         true
     }
