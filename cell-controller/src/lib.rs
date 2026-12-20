@@ -57,6 +57,7 @@ pub mod queue_dispatch;
 pub mod queueops;
 pub mod r2ops;
 pub mod report;
+mod report_queue;
 pub mod retry;
 pub mod source;
 pub mod standalone;

@@ -908,6 +908,55 @@ fn batched_tail_capability_is_optional_and_has_the_control_plane_wire_name() {
 }
 
 #[test]
+fn cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-cell-report-queue-retention.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed = serde_json::from_value::<cell_controller::report::OfQueueMetrics>(
+            case["input"].clone(),
+        );
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(metrics) = parsed {
+            assert_eq!(
+                metrics.message_retention_ms,
+                case["value"].as_i64(),
+                "case {}",
+                case["id"]
+            );
+            let stats = cell_controller::report::QueueStats {
+                delivered: metrics.delivered_count,
+                backlog: metrics.backlog_count,
+                backlog_bytes: metrics.backlog_bytes,
+                oldest_message_timestamp_ms: metrics.oldest_message_timestamp_ms,
+                visible: metrics.visible_count,
+                in_flight: metrics.in_flight_count,
+                delayed: metrics.delayed_count,
+                dead: metrics.dead_count,
+                message_retention_ms: metrics.message_retention_ms,
+            };
+            let wire = serde_json::to_value(stats).unwrap();
+            assert_eq!(
+                wire.get("messageRetentionMs").is_some(),
+                case["emits"].as_bool().unwrap(),
+                "case {}",
+                case["id"]
+            );
+            assert!(wire.get("message_retention_ms").is_none());
+            if case["emits"].as_bool().unwrap() {
+                assert_eq!(wire["messageRetentionMs"], case["value"]);
+            }
+        }
+    }
+}
+
+#[test]
 fn queue_message_retention_capability_is_optional_and_has_the_control_plane_wire_name() {
     let definition: serde_json::Value = serde_json::from_str(include_str!(
         "../../contract/definitions/runtime-ack-queue-retention-capability.v1.json"
