@@ -150,8 +150,9 @@ pub const MIN_CPU_MS: u32 = 1;
 pub const MAX_CPU_MS: u32 = 300_000;
 /// `quotas.memoryMb` bounds (per-isolate memory, MiB).
 pub const MIN_MEMORY_MB: u32 = 1;
-/// `quotas.memoryMb` upper bound.
-pub const MAX_MEMORY_MB: u32 = 4096;
+/// `quotas.memoryMb` upper bound. workerd (upstream `limits.memoryMb`, adopted by the OF
+/// fork from v1.20261217.1) rejects a value above 3584 MiB at config load.
+pub const MAX_MEMORY_MB: u32 = 3584;
 /// `quotas.subrequests` bounds (outbound subrequests per request; 0 disables).
 pub const MAX_SUBREQUESTS: u32 = 10_000;
 /// `quotas.outboundConnections` bounds (simultaneous outbound connections).
