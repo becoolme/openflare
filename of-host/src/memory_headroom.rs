@@ -16,10 +16,6 @@ use crate::spec::ResourceLimits;
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
-/// Memory a second (prewarmed) process needs when no `rssBurst` reserve
-/// is configured.
-const PREWARM_MIN_AVAILABLE: u64 = 256 * 1024 * 1024;
-
 /// Minimum spacing between restarts caused by low machine memory. One
 /// restart may free enough for every other tenant, so they go one by one.
 pub const PRESSURE_RESTART_INTERVAL: Duration = Duration::from_secs(15);
@@ -77,13 +73,14 @@ pub fn judge(
     }
 }
 
-/// Whether a second process may be prewarmed next to the serving one. An
-/// unknown reading admits it, as before this check existed.
+/// Whether a second process may be prewarmed next to the serving one: the
+/// configured reserve must be free. Without `rssBurst`, or with an unknown
+/// reading, prewarm is never refused.
 pub fn admits_prewarm(limits: &ResourceLimits, available: Option<u64>) -> bool {
-    let need = limits
-        .rss_burst
-        .map_or(PREWARM_MIN_AVAILABLE, |b| b.reserve_bytes);
-    available.is_none_or(|a| a >= need)
+    match (limits.rss_burst, available) {
+        (Some(burst), Some(available)) => available >= burst.reserve_bytes,
+        _ => true,
+    }
 }
 
 /// Take the pressure-restart turn when the previous one is old enough.
@@ -147,11 +144,10 @@ fn cgroup_room(dir: &Path) -> Option<Option<u64>> {
         .trim()
         .parse()
         .ok()?;
-    // Inactive page cache is reclaimed before the limit bites.
-    let cache = field(
-        &std::fs::read_to_string(dir.join("memory.stat")).ok()?,
-        "inactive_file",
-    )?;
+    // Page cache is reclaimed before the limit bites; `MemAvailable`
+    // counts it as available too.
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+    let cache = field(&stat, "inactive_file")?.saturating_add(field(&stat, "active_file")?);
     Some(Some(max.saturating_sub(current.saturating_sub(cache))))
 }
 
@@ -234,8 +230,8 @@ mod tests {
     fn prewarm_needs_room_for_a_second_process() {
         assert!(admits_prewarm(&limits(true), Some(512 * MIB)));
         assert!(!admits_prewarm(&limits(true), Some(511 * MIB)));
-        assert!(!admits_prewarm(&limits(false), Some(255 * MIB)));
-        assert!(admits_prewarm(&limits(false), None));
+        assert!(admits_prewarm(&limits(true), None));
+        assert!(admits_prewarm(&limits(false), Some(0)), "not opted in");
     }
 
     #[test]
@@ -262,12 +258,16 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, text).unwrap();
         }
-        fn group(&self, rel: &str, max: &str, current: u64, inactive: u64) {
+        fn group(&self, rel: &str, max: &str, current: u64, cache: u64) {
             self.write(&format!("cg/{rel}memory.max"), max);
             self.write(&format!("cg/{rel}memory.current"), &format!("{current}\n"));
             self.write(
                 &format!("cg/{rel}memory.stat"),
-                &format!("anon 1\ninactive_file {inactive}\n"),
+                &format!(
+                    "anon 1\ninactive_file {}\nactive_file {}\n",
+                    cache / 2,
+                    cache - cache / 2
+                ),
             );
         }
         fn read(&self) -> Option<u64> {

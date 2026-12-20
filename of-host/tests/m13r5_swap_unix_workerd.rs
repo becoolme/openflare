@@ -27,6 +27,8 @@
 //!   production pre-clear the reload lands the marker on the SAME
 //!   pid, an early-flipped non-DO worker serves on its unix socket,
 //!   and the DO worker serves + opens real storage post-marker.
+//! - `memory_restart_prewarms_and_keeps_do_data`: the supervisor
+//!   replaces a tenant above its memory ceiling through this same swap.
 //!
 //! Gated on `OF_WORKERD_BIN` (run outside the dev sandbox — real
 //! unix `bind()`s are required):
@@ -38,15 +40,22 @@ mod common;
 use common::*;
 use of_config::{
     parse_facade_manifest, render_tenant_config, DeployManifest, EgressAllowEntry, EgressPolicy,
-    EmbedKind, RuntimeParams, TenantRenderInput, VersionBundle,
+    EmbedKind, ExternalAddr, RuntimeParams, TenantRenderInput, VersionBundle,
 };
 use of_host::endpoint::WorkerEndpoint;
 use of_host::launch::{ProcessWorkerdLauncher, WorkerdLauncher};
+use of_host::memory_headroom::RssBurst;
+use of_host::monitor::{ResourceSampler, ResourceUsage};
+use of_host::spec::{RelaunchCtx, ResourceLimits};
+use of_host::state::TenantState;
+use of_host::supervisor::{SupervisorCmd, SupervisorDeps, TenantAssembler, TenantRuntime};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::TenantDesired;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -64,7 +73,12 @@ export class Counter extends DurableObject {
   }
 }
 export default {
-  async fetch(req, env) { return new Response("ok"); }
+  async fetch(req, env) {
+    if (new URL(req.url).pathname === "/count") {
+      return env.COUNTER.get(env.COUNTER.idFromName("a")).fetch(req);
+    }
+    return new Response("ok");
+  }
 };
 "#;
 
@@ -123,12 +137,8 @@ fn params(do_dir: &Path, sock_dir: &Path) -> RuntimeParams {
     }
 }
 
-/// Render the 2-worker tenant config (DO + non-DO), materialize every
-/// embed, return the final text.
-fn render_config(work_dir: &Path, tenant_dir: &Path, sock_dir: &Path) -> String {
-    mkdir700(work_dir);
-    mkdir700(&tenant_dir.join(DO_WORKER));
-
+/// The 2-worker tenant (DO + non-DO) and its bundles.
+fn desired_tenant() -> (TenantDesired, [VersionBundle; 2]) {
     let bundle_do = VersionBundle::build(
         DeployManifest::from_pack(&json!({
             "mainModule": "main.js",
@@ -193,10 +203,23 @@ fn render_config(work_dir: &Path, tenant_dir: &Path, sock_dir: &Path) -> String 
         ]
     }))
     .unwrap();
+    (tenant, [bundle_do, bundle_qc])
+}
+
+/// Render the tenant config, materialize every embed, return the final
+/// text and its external services (nothing listens on them).
+fn render_config(
+    work_dir: &Path,
+    tenant_dir: &Path,
+    sock_dir: &Path,
+) -> (String, Vec<ExternalAddr>) {
+    mkdir700(work_dir);
+    mkdir700(&tenant_dir.join(DO_WORKER));
+    let (tenant, bundles) = desired_tenant();
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
         revision: 1,
-        bundles: &[bundle_do, bundle_qc],
+        bundles: &bundles,
         params: &params(tenant_dir, sock_dir),
     })
     .unwrap();
@@ -243,7 +266,15 @@ fn render_config(work_dir: &Path, tenant_dir: &Path, sock_dir: &Path) -> String 
             }
         }
     }
-    out.text
+    let externals = out
+        .external_addrs
+        .iter()
+        .map(|a| ExternalAddr {
+            service: a.service.clone(),
+            address: "127.0.0.1:1".into(),
+        })
+        .collect();
+    (out.text, externals)
 }
 
 /// Read control lines until `needle` appears or the deadline hits.
@@ -269,10 +300,14 @@ async fn await_marker(
 /// Minimal HTTP GET over a unix socket — enough to prove the worker
 /// answers on the re-bound listener post-reload.
 async fn http_get_unix(path: &Path, host: &str) -> (u16, String) {
+    http_get_unix_path(path, host, "/").await
+}
+
+async fn http_get_unix_path(path: &Path, host: &str, target: &str) -> (u16, String) {
     let mut stream = tokio::net::UnixStream::connect(path)
         .await
         .unwrap_or_else(|e| panic!("connect {}: {e}", path.display()));
-    let req = format!("GET / HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+    let req = format!("GET {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     let header_end = loop {
@@ -385,7 +420,7 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
     let sock_dir = gen_dir.join("sock");
     mkdir700(&sock_dir);
     let tenant_dir = root.join("do").join("t1");
-    let final_text = render_config(&gen_dir, &tenant_dir, &sock_dir);
+    let (final_text, _) = render_config(&gen_dir, &tenant_dir, &sock_dir);
     for needle in ["w-do.sock", "w-qc.sock", "of-wu.sock", "of-sw.sock"] {
         assert!(final_text.contains(needle), "render must declare {needle}");
     }
@@ -592,4 +627,143 @@ async fn watch_reload_unix_succeeds_after_preclear() {
     eprintln!(
         "M13R5-UNIX-OK pre-cleared unix rebind: marker, both workers serve, storage split proven"
     );
+}
+
+/// Reports RSS above the ceiling for one chosen process.
+#[derive(Default)]
+struct OnePidTooBig {
+    pid: AtomicU32,
+}
+
+impl ResourceSampler for OnePidTooBig {
+    fn sample(&self, pid: u32) -> ResourceUsage {
+        let big = self.pid.load(Ordering::SeqCst) == pid;
+        ResourceUsage {
+            rss_bytes: Some(if big { 3 << 30 } else { 100 << 20 }),
+            ..Default::default()
+        }
+    }
+}
+
+/// Assembles `<root>/t1/gen-<n>` with real unix sockets.
+struct UnixAssembler {
+    bin: String,
+    root: PathBuf,
+}
+
+impl TenantAssembler for UnixAssembler {
+    fn assemble(
+        &self,
+        _tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+    ) -> Result<of_host::spec::TenantLaunchSpec, of_host::assemble::AssembleError> {
+        let gen_dir = self.root.join("t1").join(format!("gen-{generation}"));
+        let sock_dir = gen_dir.join("sock");
+        mkdir700(&sock_dir);
+        let tenant_dir = self.root.join("do").join("t1");
+        let config = gen_dir.join("config.capnp");
+        let (text, external_addrs) = render_config(&gen_dir, &tenant_dir, &sock_dir);
+        of_securefs::atomic_write(&config, text.as_bytes(), 0o600).unwrap();
+        let mut spec = unix_spec(&self.bin, &gen_dir, &sock_dir, &config, &tenant_dir);
+        spec.generation = generation;
+        spec.external_addrs = external_addrs;
+        spec.cron_endpoints = [DO_WORKER, QC_WORKER]
+            .map(|w| {
+                let sock = sock_dir.join(format!("{w}-cron.sock"));
+                (w.to_string(), WorkerEndpoint::Unix(sock))
+            })
+            .into();
+        spec.extra_args = vec!["--experimental".into()];
+        spec.limits = ResourceLimits {
+            max_rss_bytes: Some(512 << 20),
+            rss_burst: Some(RssBurst {
+                max_bytes: 2 << 30,
+                reserve_bytes: 512 << 20,
+            }),
+            ..Default::default()
+        };
+        spec.relaunch = Some(RelaunchCtx {
+            tenant: desired_tenant().0,
+            revision,
+        });
+        Ok(spec)
+    }
+
+    fn params_fingerprint(&self) -> Result<String, of_host::assemble::AssembleError> {
+        Ok("fp".into())
+    }
+}
+
+/// A tenant above its memory ceiling is replaced by a prewarmed
+/// generation in a fresh dir, and its Durable Object data carries over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires OF_WORKERD_BIN + real unix binds"]
+async fn memory_restart_prewarms_and_keeps_do_data() {
+    init_logs();
+    let bin = std::env::var("OF_WORKERD_BIN").expect("OF_WORKERD_BIN unset");
+    assert!(Path::new(&bin).exists(), "OF_WORKERD_BIN missing: {bin}");
+    let root = unix_root("m13r5mem");
+    let asm = Arc::new(UnixAssembler {
+        bin,
+        root: root.clone(),
+    });
+    let spec = asm.assemble(&desired_tenant().0, 1, 1).unwrap();
+    let sampler = Arc::new(OnePidTooBig::default());
+    let rt = TenantRuntime::new("t1");
+    let mut params = test_params();
+    params.ready_timeout = Duration::from_secs(20);
+    params.prewarm_ttl = Duration::from_secs(30);
+    let handle = of_host::supervisor::spawn_supervisor(
+        rt.clone(),
+        spec,
+        SupervisorDeps {
+            sampler: sampler.clone(),
+            assembler: Some(asm),
+            gen_counter: Arc::new(AtomicU64::new(1)),
+            ..Default::default()
+        },
+        params,
+    );
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(30)).await;
+    let sock = |gen: u32| {
+        root.join("t1")
+            .join(format!("gen-{gen}/sock/{DO_WORKER}.sock"))
+    };
+    let (status, body) = http_get_unix_path(&sock(1), "do.test", "/count").await;
+    assert_eq!((status, body.as_str()), (200, "n=1"));
+
+    // Twice: the second restart starts from a prewarmed generation.
+    for gen in 2..=3 {
+        let old_pid = rt.active_pid();
+        let started = Instant::now();
+        sampler.pid.store(old_pid, Ordering::SeqCst);
+        wait_for(
+            || {
+                let pid = rt.active_pid();
+                pid != 0 && pid != old_pid && rt.state() == TenantState::Ready
+            },
+            Duration::from_secs(40),
+            "replacement generation",
+        )
+        .await;
+        eprintln!("M13R5-MEMORY restart {gen} took {:?}", started.elapsed());
+        assert!(!pid_alive(old_pid), "two processes own the DO data");
+        assert!(
+            root.join(format!("t1/gen-{gen}/config.live.capnp"))
+                .exists(),
+            "restart did not prewarm in a fresh dir"
+        );
+        let (status, body) = http_get_unix_path(&sock(gen), "do.test", "/count").await;
+        assert_eq!((status, body), (200, format!("n={gen}")), "DO data kept");
+        assert_eq!(
+            rt.stats().over_limit_restarts.load(Ordering::Relaxed),
+            u64::from(gen) - 1
+        );
+    }
+
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(15)).await;
+    handle.join().await;
+    let _ = std::fs::remove_dir_all(&root);
 }

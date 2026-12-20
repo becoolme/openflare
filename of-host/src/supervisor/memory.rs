@@ -31,8 +31,14 @@ impl Actor {
             LimitVerdict::Restart(reason) => (reason, None),
             LimitVerdict::Pressure { available } => ("memory_pressure", Some(available)),
         };
-        // A launch is already on its way and replaces this generation.
-        if self.pending.is_some() || self.preflight.is_some() || self.prewarm.is_some() {
+        // A launch is already on its way (or queued) and replaces this
+        // generation, or an aborted child must be reaped first.
+        if self.pending.is_some()
+            || self.preflight.is_some()
+            || self.prewarm.is_some()
+            || self.launch_waiting
+            || !self.dying_pending.is_empty()
+        {
             return;
         }
         if available.is_some() && !self.deps.sampler.claim_pressure_restart(now) {

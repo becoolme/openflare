@@ -244,9 +244,9 @@ async fn a_desired_dir_is_prewarmed_in_place_only_once() {
     r.stop();
 }
 
-/// A burned prewarm stays burned until a generation is installed.
+/// A burned prewarm is skipped until a generation is installed.
 #[tokio::test]
-async fn install_rearms_prewarm_and_failure_does_not() {
+async fn installing_a_generation_rearms_prewarm() {
     let mut r = rig("mem-rearm", memory(3000, Some(4096)), true).await;
     r.actor.prewarm_burned = true;
     r.actor.sample_active(Instant::now());

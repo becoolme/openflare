@@ -64,11 +64,15 @@ impl LimitsConfig {
                 "limits.rssBurst.reserveBytes must be > 0",
             ));
         }
-        // The kernel would kill the tenant before the ceiling is reached.
+        // The tenant's own cgroup counts as memory room: with less than the
+        // reserve left below the cap it would restart short of the ceiling.
         let cap = self.cgroup.memory_max_bytes;
-        if self.cgroup.enabled && cap != 0 && burst.max_bytes > cap {
+        if self.cgroup.enabled
+            && cap != 0
+            && burst.max_bytes.saturating_add(burst.reserve_bytes) > cap
+        {
             return Err(ConfigError::Parse(
-                "limits.rssBurst.maxBytes must not exceed limits.cgroup.memoryMaxBytes",
+                "limits.cgroup.memoryMaxBytes must cover limits.rssBurst maxBytes + reserveBytes",
             ));
         }
         Ok(())
@@ -130,7 +134,7 @@ mod tests {
                 "reserveBytes",
             ),
             (
-                "maxRssBytes = 100\n[rssBurst]\nmaxBytes = 400\n[cgroup]\nenabled = true\nroot = \"/sys/fs/cgroup/x\"\nmemoryMaxBytes = 300",
+                "maxRssBytes = 100\n[rssBurst]\nmaxBytes = 400\nreserveBytes = 50\n[cgroup]\nenabled = true\nroot = \"/sys/fs/cgroup/x\"\nmemoryMaxBytes = 449",
                 "memoryMaxBytes",
             ),
         ] {
