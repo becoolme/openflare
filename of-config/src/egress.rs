@@ -321,7 +321,7 @@ fn valid_deny_name(name: &str) -> bool {
 /// and classify it by the same subset. Names return `false` here —
 /// the never-allow-name check handles them.
 fn never_internal_lit(host: &str) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
     fn v4_bad(a: &Ipv4Addr) -> bool {
         a.octets()[0] == 0 // 0.0.0.0/8 this-network
             || a.is_loopback() // 127.0.0.0/8
@@ -329,16 +329,13 @@ fn never_internal_lit(host: &str) -> bool {
             || a.is_multicast() // 224.0.0.0/4
     }
     let text = host.trim_end_matches('.');
-    let bare = text
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(text);
-    let Ok(addr) = bare.parse::<IpAddr>() else {
+    let Ok(parsed) = url::Host::parse(text) else {
         return false;
     };
-    match addr {
-        IpAddr::V4(a) => v4_bad(&a),
-        IpAddr::V6(a) => {
+    match parsed {
+        url::Host::Domain(_) => false,
+        url::Host::Ipv4(a) => v4_bad(&a),
+        url::Host::Ipv6(a) => {
             if a.is_unspecified() || a.is_loopback() || a.is_multicast() {
                 return true;
             }
@@ -522,6 +519,46 @@ mod tests {
             "64:ff9b::8.8.8.8",
         ] {
             assert_eq!(code(ip), None, "{ip}");
+        }
+    }
+
+    #[test]
+    fn never_internal_lit_classifies_legacy_numeric_ipv4_spellings() {
+        for host in [
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "0x7f.1",
+            "2130706433.",
+            "2851995649", // 169.254.0.1 as one integer
+            "0",          // 0.0.0.0
+        ] {
+            assert!(never_internal_lit(host), "{host}");
+        }
+        // Public and private/reserved addresses keep their existing
+        // meaning: private space is the internal exception's purpose.
+        for host in [
+            "134744072", // 8.8.8.8 as one integer
+            "167772161", // 10.0.0.1 as one integer
+            "example.com",
+        ] {
+            assert!(!never_internal_lit(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn internal_tcp_allow_rejects_legacy_spellings_of_never_internal_ipv4() {
+        for host in ["2130706433", "0x7f000001", "0177.0.0.1"] {
+            let policy = EgressPolicy {
+                internal_tcp_allow: vec![EgressAllowEntry {
+                    host: host.into(),
+                    port: 5432,
+                }],
+                ..Default::default()
+            };
+            assert!(policy.validate().is_err(), "{host}");
+            assert!(policy.to_policy_json().is_err(), "{host}");
         }
     }
 
