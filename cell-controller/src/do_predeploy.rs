@@ -505,10 +505,17 @@ impl DoPreDeployExecutor {
                     return DoPreDeployExecution::Terminal(fail(op, &host_error(status, &body)));
                 }
                 match parse_restore_result(body, &payload.unique_key) {
-                    Ok(result) => DoPreDeployExecution::Terminal(done(
-                        op,
-                        serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({})),
-                    )),
+                    // The outcome must name exactly the snapshot the op
+                    // asked for — a mismatched echo means the answer does
+                    // not belong to this request and must not be relayed
+                    // as its result.
+                    Ok(result) if result.epoch == payload.epoch && result.seq == payload.seq => {
+                        DoPreDeployExecution::Terminal(done(
+                            op,
+                            serde_json::to_value(result).unwrap_or_else(|_| serde_json::json!({})),
+                        ))
+                    }
+                    Ok(_) => DoPreDeployExecution::Terminal(fail(op, "restore outcome mismatch")),
                     Err(e) => DoPreDeployExecution::Terminal(fail(op, e)),
                 }
             }
@@ -601,8 +608,8 @@ mod tests {
     use super::*;
     use axum::extract::State;
     use axum::http::StatusCode;
-    use axum::routing::post;
-    use axum::Json;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -1040,5 +1047,236 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    // ---- wfops_tick integration: journaling + defer semantics ----
+
+    #[derive(Clone)]
+    struct PlaneState {
+        ops: Vec<serde_json::Value>,
+        acks: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+
+    async fn plane_ops(State(st): State<PlaneState>) -> Json<serde_json::Value> {
+        Json(json!({"data": {"ops": st.ops}}))
+    }
+
+    async fn plane_ack(
+        State(st): State<PlaneState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Json<serde_json::Value> {
+        st.acks.lock().unwrap().push(body);
+        Json(json!({"ok": true}))
+    }
+
+    async fn plane_server(
+        ops: Vec<serde_json::Value>,
+    ) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let acks = Arc::new(Mutex::new(Vec::new()));
+        let state = PlaneState {
+            ops,
+            acks: acks.clone(),
+        };
+        let app = Router::new()
+            .route("/api/internal/clusters/cell-1/of/cell-ops", get(plane_ops))
+            .route(
+                "/api/internal/clusters/cell-1/of/cell-ops/ack",
+                post(plane_ack),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{port}/"), acks)
+    }
+
+    fn wire_op(id: &str, kind: &str, payload: serde_json::Value) -> serde_json::Value {
+        json!({
+            "id": id,
+            "seq": 91,
+            "kind": kind,
+            "workerId": "team:worker",
+            "resourceKey": KEY,
+            "payload": payload,
+            "expiresAt": Utc::now().timestamp() + 120,
+        })
+    }
+
+    struct TickHarness {
+        src: crate::wfops::HttpCellOpsSource,
+        sink: crate::wfops::HttpCellOpsAckSink,
+    }
+
+    impl TickHarness {
+        async fn new(plane: &str) -> Self {
+            Self {
+                src: crate::wfops::HttpCellOpsSource::new(
+                    plane,
+                    "cell-1",
+                    "token",
+                    Duration::from_secs(2),
+                )
+                .unwrap(),
+                sink: crate::wfops::HttpCellOpsAckSink::new(
+                    plane,
+                    "cell-1",
+                    "token",
+                    Duration::from_secs(2),
+                )
+                .unwrap(),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        async fn tick(
+            &self,
+            exec: &DoPreDeployExecutor,
+            seen: &mut crate::execset::SeenSet,
+            executed: &mut crate::execset::ExecutedSet,
+            desired: &snapshot_protocol::compute_desired::ComputeDesired,
+        ) {
+            crate::wfops::wfops_tick(
+                &self.src,
+                &self.sink,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(exec),
+                seen,
+                executed,
+                Some(desired),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+                &crate::d1ops::D1OrderGuard::default(),
+                &mut crate::d1ops::D1LongOpTracker::default(),
+                64,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn journaled_confirmed_restore_replays_on_redelivery_without_redriving() {
+        let host = FakeHost::new(
+            (StatusCode::OK, json!({"ok": true, "snapshots": []})),
+            (
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "epoch": 2,
+                    "seq": 1234567890_u64,
+                    "manifest": format!("do/{KEY}/2/snap-1234567890.json"),
+                    "writesLostMs": 1234,
+                    "replacedVersion": "v-old",
+                    "version": "v-new",
+                    "fencedEpoch": 4,
+                    "resumedEpoch": 5,
+                    "backupKept": true
+                }),
+            ),
+        );
+        let base = spawn_host(host.clone()).await;
+        let exec = DoPreDeployExecutor::new(
+            &[("pod-0".into(), base)],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let plane_op = wire_op(
+            "op-restore-1",
+            DO_PRE_DEPLOY_RESTORE_KIND,
+            json!({
+                "uniqueKey": KEY,
+                "epoch": 2,
+                "seq": 1234567890_u64,
+                "confirm": true
+            }),
+        );
+        let (plane, plane_acks) = plane_server(vec![plane_op]).await;
+        let harness = TickHarness::new(&plane).await;
+        let desired = desired(None);
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("ops-executed.json");
+
+        let mut seen: crate::execset::SeenSet = Default::default();
+        let mut executed = crate::execset::ExecutedSet::load(journal_path.clone());
+        harness
+            .tick(&exec, &mut seen, &mut executed, &desired)
+            .await;
+        assert_eq!(host.calls().len(), 1);
+        assert_eq!(plane_acks.lock().unwrap().len(), 1);
+
+        // Redelivery after a restart: the durable journal replays the ack
+        // and the host restore is never driven a second time.
+        let mut seen: crate::execset::SeenSet = Default::default();
+        let mut executed = crate::execset::ExecutedSet::load(journal_path);
+        harness
+            .tick(&exec, &mut seen, &mut executed, &desired)
+            .await;
+        assert_eq!(
+            host.calls().len(),
+            1,
+            "journaled restore must never be re-driven"
+        );
+        assert_eq!(plane_acks.lock().unwrap().len(), 2);
+        let acks = plane_acks.lock().unwrap();
+        assert_eq!(acks[0]["acks"][0]["status"], "DONE");
+        assert_eq!(acks[1]["acks"][0]["status"], "DONE");
+        assert_eq!(acks[1]["acks"][0]["result"]["fencedEpoch"], 4);
+    }
+
+    #[tokio::test]
+    async fn deferred_pre_fence_conflict_is_neither_acked_nor_journaled() {
+        let host = FakeHost::new(
+            (StatusCode::OK, json!({"ok": true, "snapshots": []})),
+            (
+                StatusCode::CONFLICT,
+                json!({"error": "class is reserved for another operation"}),
+            ),
+        );
+        let base = spawn_host(host.clone()).await;
+        let exec = DoPreDeployExecutor::new(
+            &[("pod-0".into(), base)],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let plane_op = wire_op(
+            "op-restore-defer",
+            DO_PRE_DEPLOY_RESTORE_KIND,
+            json!({
+                "uniqueKey": KEY,
+                "epoch": 2,
+                "seq": 1234567890_u64,
+                "confirm": true
+            }),
+        );
+        let (plane, plane_acks) = plane_server(vec![plane_op]).await;
+        let harness = TickHarness::new(&plane).await;
+        let desired = desired(None);
+        let mut seen: crate::execset::SeenSet = Default::default();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        harness
+            .tick(&exec, &mut seen, &mut executed, &desired)
+            .await;
+        // The host was asked (and proved nothing consumed), but the op
+        // stays PENDING: no ack posted, no journal entry, not even a
+        // process-local seen mark — it is re-pulled next tick.
+        assert_eq!(host.calls().len(), 1);
+        assert!(plane_acks.lock().unwrap().is_empty());
+        assert!(executed.get("op-restore-defer").is_none());
     }
 }
