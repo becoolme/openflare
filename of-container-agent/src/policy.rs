@@ -1340,14 +1340,16 @@ mod quota_identity_tests {
         let first = locks.lock_for("key-a");
         let second = locks.lock_for("key-a");
         assert!(std::sync::Arc::ptr_eq(&first, &second));
-        let first_guard = first.try_lock().unwrap();
+        let first_guard = first.try_lock_owned().unwrap();
+        drop(second);
+
+        // Requesting another key sweeps the table. The production admission
+        // path uses an owned guard, so that guard alone must keep key-a live.
         let other = locks.lock_for("key-b");
-        let other_guard = other.try_lock().unwrap();
+        assert!(locks.locks.lock().unwrap().contains_key("key-a"));
+        let other_guard = other.try_lock_owned().unwrap();
         drop(first_guard);
         drop(other_guard);
-        drop(first);
-        drop(second);
-        drop(other);
 
         let sweep = locks.lock_for("key-c");
         let entries = locks.locks.lock().unwrap();
