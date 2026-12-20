@@ -1247,8 +1247,7 @@ pub enum IngressError {
     /// No usable first table yet, or this configured hostname is not ready.
     #[error("host_starting")]
     HostStarting,
-    /// Dev ingress browser request cross-site initiator metadata cannot
-    /// prove a local initiator.
+    /// Dev ingress browser request cross-site initiator metadata cannot prove a local initiator.
     #[error("dev_browser_forbidden")]
     DevBrowserForbidden,
     /// Tenant exists but cannot serve right now.
@@ -2024,18 +2023,19 @@ async fn proxy_inner(
     {
         panic!("ingress panic injection");
     }
-    // Host resolution: origin-form carries `Host`; absolute-form and
-    // h2/h3 `:authority` expose the target in `uri.authority()`, which
-    // wins over `Host` per RFC 9112 §3.2.2.
+    // Host resolution: origin-form carries `Host`; absolute-form and h2/h3 `:authority`
+    // expose the target in `uri.authority()`, which wins over `Host` per RFC 9112 §3.2.2.
     let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
     let routes = state.routes.load();
     let target = routes
         .lookup(&host)
         .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
         .ok_or_else(|| {
-            (!routes.is_installed() || routes.host_pending(&host))
-                .then_some(IngressError::HostStarting)
-                .unwrap_or(IngressError::UnknownHost)
+            if !routes.is_installed() || routes.host_pending(&host) {
+                IngressError::HostStarting
+            } else {
+                IngressError::UnknownHost
+            }
         })?;
     // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
     // tenant work. Missing/expired/mismatched tokens are a hard 403 —

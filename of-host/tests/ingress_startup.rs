@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use of_host::ingress::IngressState;
 use of_host::supervisor::TenantRegistry;
-use snapshot_protocol::compute_desired::ComputeDesired;
+use snapshot_protocol::compute_desired::{ComputeDesired, RouteDesired};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -92,6 +92,32 @@ async fn pending_hosts_stay_starting_after_the_first_partial_table() {
     state.publish_converged_routes(&desired, &desired, None, |_| true);
     assert_error(ig.addr, "two.test", 503, "tenant_unavailable").await;
     assert_error(ig.addr, "unknown.test", 404, "unknown_host").await;
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serving_tenant_switch_leaves_new_hostnames_unknown() {
+    let state = state();
+    let mut desired = desired();
+    desired.tenants.truncate(1);
+    state.publish_converged_routes(&desired, &desired, None, |_| true);
+    let ig = start_ingress(&state).await;
+
+    desired.revision = 2;
+    let worker = &mut desired.tenants[0].workers[0];
+    worker.active_version.version_id.push_str("-v2");
+    worker.active_version.artifact_digest = "d3".into();
+    worker.routes.push(RouteDesired {
+        hostname: "new-one.test".into(),
+    });
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+
+    // This is a switch, not a cold start: the previous generation is
+    // already serving. The new hostname stays invisible (the definitive
+    // issue-#411 behavior) instead of being mistaken for a startup gap.
+    assert_error(ig.addr, "new-one.test", 404, "unknown_host").await;
+    assert_error(ig.addr, "one.test", 503, "tenant_unavailable").await;
 
     assert!(ig.stop().await);
 }
