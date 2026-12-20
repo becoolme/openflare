@@ -2303,7 +2303,7 @@ fn worker_limits_reject_out_of_bounds() {
         ),
         (
             WorkerQuotas {
-                memory_mb: 4_097,
+                memory_mb: 3_585,
                 ..WorkerQuotas::platform_default()
             },
             "memoryMb",
@@ -2510,7 +2510,7 @@ fn system_workers_render_platform_cpu_budgets() {
         Err(ConfigError::Quotas("cpuMs"))
     );
     let mut over = params.clone();
-    over.system_workers[0].memory_mb = 4097;
+    over.system_workers[0].memory_mb = 3585;
     assert_eq!(
         render_tenant_config(&input(&tenant, &bs, &over)),
         Err(ConfigError::Quotas("memoryMb"))
@@ -2524,7 +2524,7 @@ fn system_workers_render_platform_cpu_budgets() {
     // The caps themselves are accepted.
     let mut at_cap = params.clone();
     at_cap.system_workers[0].cpu_ms = 300_000;
-    at_cap.system_workers[0].memory_mb = 4096;
+    at_cap.system_workers[0].memory_mb = 3584;
     at_cap.system_workers[0].sub_requests = 10_000;
     assert!(render_tenant_config(&input(&tenant, &bs, &at_cap)).is_ok());
 }

@@ -360,7 +360,7 @@ fn cpu_ms_parsing_and_bounds() {
     // the field's Identifier error, wrong types fail at serde.
     for (key, cap, over) in [
         ("cpuMs", 300_000, 300_001),
-        ("memoryMb", 4_096, 4_097),
+        ("memoryMb", 3_584, 3_585),
         ("subRequests", 10_000, 10_001),
     ] {
         let ident = format!("workers.{key}");
