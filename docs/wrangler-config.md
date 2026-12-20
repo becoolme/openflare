@@ -52,8 +52,8 @@ own loader instead of shipping an evaluator:
 1. The embedded copy of `scripts/load-cloudflare-config.mjs` resolves and
    imports `@cloudflare/config` from the config file's directory upward,
    calls `registerConfigHooks()` and `loadAndParseConfig(path, { mode,
-   isPreview })`, then `convertToWranglerConfig(result.data)` and prints
-   `{raw, dependencies}` as JSON.
+   isPreview })`, converts the parsed config with `convertToWranglerConfig`,
+   and prints `{raw, dependencies}` as JSON.
 2. `project_cfg.rs` reads that raw wrangler document and feeds it through
    the **same** `resolve_env` → `normalize_wrangler_config` path a
    `wrangler.toml` takes. There is no second mapping table: every key,
@@ -185,7 +185,10 @@ of check --config-sandbox=worker ./worker
 (`OF_WORKERD_BIN`) and fails closed without one. It evaluates both
 `cloudflare.config.*` and `wrangler.config.ts` / `wrangler.config.js`.
 Static wrangler files are parsed as before because they are not
-executable configuration.
+executable configuration. The sandbox uses the separate
+`scripts/load-cloudflare-config-worker.mjs` driver, which is not embedded
+yet: a single-file install must provide it in a `scripts/` directory beside
+the executable or point `OF_CF_CONFIG_SANDBOX_LOADER` at a copy.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
