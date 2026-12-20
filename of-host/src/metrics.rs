@@ -108,6 +108,11 @@ fn declare_all(r: &Registry) {
         "of_host_traffic_analytics_dropped_windows_total",
         "Traffic analytics minute windows dropped before collection because their slot was reused.",
     );
+    // ---- edge rules ----
+    r.declare_counter(
+        "of_host_edge_rate_limit_untracked_total",
+        "Requests a rate-limit rule let through without counting them, because the bucket table was full of cooling buckets.",
+    );
     // ---- per-worker ----
     r.declare_counter(
         "of_worker_requests_total",

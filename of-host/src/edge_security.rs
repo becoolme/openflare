@@ -20,11 +20,14 @@ use of_config::Cidr;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::edge::{Action, Condition, CountBy, Field, Op, Policy, Rule};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     net::{IpAddr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
+
+mod buckets;
+use buckets::{Buckets, Dimension, Take};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileError;
@@ -409,79 +412,6 @@ impl Visitor<'_> {
         }
     }
 }
-#[derive(Default)]
-struct Buckets {
-    map: HashMap<Key, (Instant, f64, Option<Instant>)>,
-    // Global and per-team bounds. Overflow only recycles the inserting
-    // team's oldest bucket while it is over its own allocation.
-    order: HashMap<String, VecDeque<Key>>,
-    teams: VecDeque<String>,
-}
-#[derive(Clone, Copy, Default, Debug, Hash, Eq, PartialEq)]
-struct Dimension {
-    by: CountBy,
-    ip: Option<IpAddr>,
-    hash: Option<[u8; 32]>,
-    cooldown: u32,
-}
-type Key = (String, String, String, Dimension, bool, u32, u32, u32);
-impl Buckets {
-    fn take(&mut self, key: Key, now: Instant) -> bool {
-        let (_, _, _, dimension, _, rate, period, burst) = key;
-        if !self.map.contains_key(&key) {
-            let team = &key.0;
-            if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
-                if let Some(old) = self.order.get_mut(team).and_then(VecDeque::pop_front) {
-                    self.map.remove(&old);
-                }
-            } else if self.map.len() >= 100_000 {
-                if let Some(first) = self.teams.pop_front() {
-                    if let Some(q) = self.order.get_mut(&first) {
-                        if let Some(old) = q.pop_front() {
-                            self.map.remove(&old);
-                        }
-                        if q.is_empty() {
-                            self.order.remove(&first);
-                        } else {
-                            self.teams.push_back(first);
-                        }
-                    }
-                }
-            }
-            self.order
-                .entry(team.clone())
-                .or_insert_with(|| {
-                    self.teams.push_back(team.clone());
-                    VecDeque::new()
-                })
-                .push_back(key.clone());
-        }
-        let (last, tokens, blocked_until) =
-            self.map.entry(key).or_insert((now, burst as f64, None));
-        if let Some(until) = *blocked_until {
-            if now < until {
-                return false;
-            }
-            // The configured penalty is fixed. Traffic during it cannot extend it.
-            *blocked_until = None;
-            *tokens = burst as f64;
-            *last = now;
-        }
-        *tokens = (*tokens
-            + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
-            .min(burst as f64);
-        *last = now;
-        if *tokens < 1.0 {
-            if dimension.cooldown > 0 {
-                *blocked_until =
-                    now.checked_add(std::time::Duration::from_secs(dimension.cooldown.into()));
-            }
-            return false;
-        }
-        *tokens -= 1.0;
-        true
-    }
-}
 // The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
 // count as IPv4, and IPv6 is masked to its /64 prefix, because one host
 // usually holds a whole /64 and could otherwise rotate through it.
@@ -572,12 +502,19 @@ impl Engine {
                     r.period,
                     r.burst,
                 );
-                if self
+                let taken = self
                     .buckets
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .take(key, Instant::now())
-                {
+                    .take(key, Instant::now());
+                if taken == Take::Untracked {
+                    crate::metrics::registry().inc(
+                        "of_host_edge_rate_limit_untracked_total",
+                        &[("tenant_id", team)],
+                        1.0,
+                    );
+                }
+                if taken != Take::Limited {
                     continue;
                 }
             }
@@ -680,26 +617,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn edge_security_bucket_refills_and_isolates() {
-        let mut b = Buckets::default();
-        let now = Instant::now();
-        let mut k: Key = (
-            "t".into(),
-            "app".into(),
-            "rule".into(),
-            Dimension::default(),
-            false,
-            60,
-            60,
-            1,
-        );
-        assert!(b.take(k.clone(), now));
-        assert!(!b.take(k.clone(), now));
-        assert!(b.take(k.clone(), now + std::time::Duration::from_secs(1)));
-        k.1 = "other".into();
-        assert!(b.take(k, now));
-    }
     #[test]
     fn edge_security_match_fields_and_unknowns() {
         let req = Request::builder()
@@ -1073,40 +990,48 @@ mod tests {
     }
 
     #[test]
-    fn edge_security_team_pressure_preserves_other_buckets() {
-        let mut b = Buckets::default();
-        let now = Instant::now();
-        let other: Key = (
-            "other".into(),
-            "w".into(),
-            "r".into(),
-            Dimension::default(),
-            false,
-            1,
-            60,
-            1,
-        );
-        assert!(b.take(other.clone(), now));
-        for n in 0..10002 {
-            assert!(b.take(
-                (
-                    "busy".into(),
-                    "w".into(),
-                    "r".into(),
-                    Dimension {
-                        ip: Some(IpAddr::V4(n.into())),
-                        ..Default::default()
-                    },
-                    false,
-                    1,
-                    60,
-                    1
-                ),
-                now
-            ));
+    fn edge_security_untracked_requests_pass_and_are_counted() {
+        let team = "edge-untracked-metric-team";
+        let engine = Engine::default();
+        let mut policy = string_rule(Action::Limit, Field::Path, Op::Prefix, "/");
+        (policy.rules[0].rate, policy.rules[0].period) = (1, 3600);
+        let policy = Compiled::new(&policy).unwrap();
+        let target = RouteTarget::Worker(crate::route::WorkerRoute {
+            tenant_id: team.into(),
+            worker_id: "w".into(),
+            ..Default::default()
+        });
+        let req = request("/");
+        let check = |n: u32| {
+            let ip = Some(IpAddr::V4(n.into()));
+            engine.check(
+                &policy,
+                &target,
+                Visitor::new(ip, None, None, "app.example.com", &req),
+            )
+        };
+        let counted = || {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("of_host_edge_rate_limit_untracked_total{") && l.contains(team)
+                })
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .sum::<f64>()
+        };
+        for n in 0..10_000 {
+            assert_eq!(check(n), None);
         }
-        assert_eq!(b.map.len(), 10001);
-        assert!(!b.take(other, now));
+        assert_eq!(counted(), 0.0);
+        assert_eq!(check(10_000), None);
+        assert_eq!(check(10_000), None);
+        assert_eq!(counted(), 2.0);
+        // Tracked addresses stay limited and are not counted.
+        assert_eq!(check(0), Some(429));
+        assert_eq!(counted(), 2.0);
+        // Passing without a bucket is not a rule hit.
+        assert_eq!(engine.drain().0.len(), 1);
     }
 
     #[test]
@@ -1277,30 +1202,6 @@ mod tests {
             assert_eq!(hit(&e, &p, "b", "/other", who), Some(429));
         }
         assert!(!format!("{:?}", e.drain()).contains("alice"));
-    }
-    #[test]
-    fn fixed_cooldown_does_not_slide() {
-        let key: Key = (
-            "t".into(),
-            "app".into(),
-            "r".into(),
-            Dimension {
-                cooldown: 10,
-                ..Default::default()
-            },
-            false,
-            100,
-            1,
-            1,
-        );
-        let mut buckets = Buckets::default();
-        let start = Instant::now();
-        for (seconds, accepted) in [(0, true), (0, false), (1, false), (9, false), (10, true)] {
-            assert_eq!(
-                buckets.take(key.clone(), start + std::time::Duration::from_secs(seconds)),
-                accepted
-            );
-        }
     }
     #[test]
     fn skip_only_affects_selected_later_rules_when_enforced() {
