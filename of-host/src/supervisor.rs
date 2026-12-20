@@ -1912,7 +1912,7 @@ enum Ev {
     DoSnapDone {
         seq: u64,
         class_key: String,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
     },
     /// Departing-class `Final` snapshot finished OFF the actor
     /// (`spawn_blocking` around the upload/commit). `seq` binds the
@@ -2185,6 +2185,7 @@ pub fn spawn_supervisor(
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),
+        do_snap_damaged: std::collections::BTreeSet::new(),
         do_snap_in_flight: None,
         do_snap_seq: 0,
         departing_snap_in_flight: None,
@@ -2486,6 +2487,8 @@ struct Actor {
     /// P3c-2: `class_key → last successful snapshot (unix ms)` — the
     /// age gauge's numerator.
     do_snap_ok_at: std::collections::BTreeMap<String, u64>,
+    /// Classes whose last periodic snapshot found a damaged database.
+    do_snap_damaged: std::collections::BTreeSet<String>,
     /// Issue #422: the periodic snapshot currently running off the
     /// actor (`None` = idle). Lease renewal and every other actor
     /// duty keep ticking while it runs.
@@ -8014,11 +8017,13 @@ impl Actor {
         let Some(active) = &mut self.active else {
             return;
         };
+        self.do_snap_damaged
+            .retain(|k| active.leases.iter().any(|l| l.scope.class_key == *k));
         // Inline-fallback completions, folded after the lease loop
         // (the `active` borrow is live during the loop).
         let mut inline_done: Vec<(
             String,
-            Result<crate::do_placement_store::SnapRef, String>,
+            Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
             Instant,
         )> = Vec::new();
         for l in active.leases.iter_mut() {
@@ -8029,7 +8034,11 @@ impl Actor {
             // for a new baseline NOW — the forced snapshot re-anchors
             // the chain; covered by snapshot bounds, not a hot loop.
             if let Some(wal) = &snap.wal {
-                if wal.take_needs_baseline(&l.scope.class_key) {
+                // A damaged database fails again however soon it is
+                // retried, so it keeps to the regular interval.
+                if !self.do_snap_damaged.contains(&l.scope.class_key)
+                    && wal.take_needs_baseline(&l.scope.class_key)
+                {
                     self.do_snap_due.insert(l.scope.class_key.clone(), 0);
                 }
             }
@@ -8106,8 +8115,10 @@ impl Actor {
                     .await;
                     let result = match joined {
                         Ok(Ok(r)) => Ok(r),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(e) => Err(format!("snapshot task failed: {e}")),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(crate::do_snapshot::DoSnapOp::Store(format!(
+                            "snapshot task failed: {e}"
+                        ))),
                     };
                     // `send().await`, never `try_send`: dropping this
                     // event on a full channel would leave a committed
@@ -8143,8 +8154,7 @@ impl Actor {
                     wal_img_hook
                         .as_ref()
                         .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
-                )
-                .map_err(|e| e.to_string());
+                );
                 inline_done.push((class_key, result, t0));
             }
         }
@@ -8192,7 +8202,7 @@ impl Actor {
         &mut self,
         snap: &DoSnapCtx,
         class_key: &str,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
         started_at: Instant,
     ) {
         match result {
@@ -8228,6 +8238,7 @@ impl Actor {
                         });
                     }
                 }
+                self.do_snap_damaged.remove(class_key);
                 self.do_snap_ok_at
                     .insert(class_key.to_string(), wall_now_ms());
                 let r_m = crate::metrics::registry();
@@ -8248,6 +8259,10 @@ impl Actor {
                 );
             }
             Err(e) => {
+                self.do_snap_damaged.remove(class_key);
+                if matches!(e, crate::do_snapshot::DoSnapOp::Damaged(_)) {
+                    self.do_snap_damaged.insert(class_key.to_string());
+                }
                 // WAL1-r2 P1-1: roll seg labels back to the still-
                 // committed baseline — frames emitted under the
                 // orphan label are never adopted, and a fresh
@@ -8277,7 +8292,7 @@ impl Actor {
         &mut self,
         seq: u64,
         _class_key: &str,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
     ) {
         if !self
             .do_snap_in_flight
@@ -11851,6 +11866,7 @@ mod tests {
 
     mod clean_exit_carry;
     mod cold_start;
+    mod damaged_snapshot;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -12410,6 +12426,7 @@ mod tests {
             do_pipeline: params.do_pipeline,
             do_snap_due: Default::default(),
             do_snap_ok_at: Default::default(),
+            do_snap_damaged: Default::default(),
             do_snap_in_flight: None,
             do_snap_seq: 0,
             departing_snap_in_flight: None,
@@ -15793,10 +15810,18 @@ mod tests {
             "stuck flight is reported exactly once"
         );
         // A result for another flight does not free the slot.
-        actor.on_do_snap_done(6, "k", Err("superseded".into()));
+        actor.on_do_snap_done(
+            6,
+            "k",
+            Err(crate::do_snapshot::DoSnapOp::Store("superseded".into())),
+        );
         assert!(actor.do_snap_in_flight.is_some());
         // The flight's own (late) result does.
-        actor.on_do_snap_done(7, "k", Err("late failure".into()));
+        actor.on_do_snap_done(
+            7,
+            "k",
+            Err(crate::do_snapshot::DoSnapOp::Store("late failure".into())),
+        );
         assert!(actor.do_snap_in_flight.is_none());
     }
 

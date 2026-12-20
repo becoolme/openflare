@@ -27,7 +27,7 @@
 //! on-disk state.
 
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -673,6 +673,80 @@ pub fn verify_snapshot_files(meta: &SnapshotMeta, files_dir: &Path) -> Result<()
     Ok(())
 }
 
+/// How far [`check_staged_snapshot`] got on databases that look sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedCheck {
+    /// Every check the caller asked for ran to the end.
+    Complete,
+    /// The page structure is sound, but `integrity_check` did not finish
+    /// within its budget for at least one database.
+    Unfinished,
+}
+
+/// Check the databases of a freshly staged snapshot before it is committed.
+/// The online backup copies pages as they are, so a damaged source yields a
+/// damaged copy with a perfectly valid sha256.
+///
+/// Every database gets `PRAGMA quick_check`, which reads each b-tree page
+/// once. `integrity_check`, the check a restore runs, also looks up every row
+/// in every index and can take far longer on a large database, so all
+/// databases together share `integrity_budget`; a zero budget skips it.
+///
+/// Damage is [`SnapError::Corrupt`]. Any other error means the check itself
+/// could not run. The files are opened read-only and not changed.
+pub fn check_staged_snapshot(
+    meta: &SnapshotMeta,
+    files_dir: &Path,
+    integrity_budget: Duration,
+) -> Result<StagedCheck, SnapError> {
+    let databases = || meta.files.iter().filter(|f| f.sqlite);
+    for f in databases() {
+        run_check(&open_staged(files_dir, f)?, "quick_check", &f.path)?;
+    }
+    if integrity_budget.is_zero() {
+        return Ok(StagedCheck::Complete);
+    }
+    let deadline = Instant::now() + integrity_budget;
+    for f in databases() {
+        let mut conn = open_staged(files_dir, f)?;
+        conn.progress_handler(10_000, Some(move || Instant::now() >= deadline))?;
+        match run_check(&conn, "integrity_check", &f.path) {
+            Err(SnapError::Sqlite(e))
+                if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
+            {
+                return Ok(StagedCheck::Unfinished);
+            }
+            other => other?,
+        }
+    }
+    Ok(StagedCheck::Complete)
+}
+
+fn open_staged(files_dir: &Path, f: &SnapFile) -> Result<Connection, SnapError> {
+    Ok(Connection::open_with_flags(
+        files_dir.join(&f.path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?)
+}
+
+/// Run one check pragma. SQLite reports damage either as a result row or, when
+/// it cannot even read the schema, as an error; both are `Corrupt` here.
+fn run_check(conn: &Connection, pragma: &str, path: &str) -> Result<(), SnapError> {
+    match conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, String>(0)) {
+        Ok(v) if v == "ok" => Ok(()),
+        Ok(v) => Err(SnapError::Corrupt(format!("{pragma} {path}: {v}"))),
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ) =>
+        {
+            Err(SnapError::Corrupt(format!("{pragma} {path}: {e}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Atomically place `files_dir` (already verified) at `dst_dir`:
 /// write to a sibling tmp then rename. If `dst_dir` exists it is NOT
 /// overwritten — callers keep local data on failure (fail closed).
@@ -1016,6 +1090,102 @@ mod tests {
         std::fs::write(src.join("bad.sqlite"), b"not a database").unwrap();
         let out = dir.join("snap");
         assert!(snapshot_dir(&src, &out, 1, 1).is_err());
+    }
+
+    /// A database whose table and index both span many pages.
+    fn indexed_db(path: &Path) {
+        let mut c = Connection::open(path).unwrap();
+        c.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT); CREATE INDEX ik ON t(k);")
+            .unwrap();
+        let tx = c.transaction().unwrap();
+        for i in 0..5000 {
+            tx.execute(
+                "INSERT INTO t VALUES (?1, ?2)",
+                (i, format!("k{:08}", i * 7919 % 5000)),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn staged_check_finds_damage_that_the_backup_copies() {
+        let dir = std::env::temp_dir().join(format!("of-dosnap-chk-{}", std::process::id()));
+        let _g = Scopeguard(dir.clone());
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let db = src.join("a.sqlite");
+        indexed_db(&db);
+        let budget = Duration::from_secs(60);
+
+        let sound = dir.join("sound");
+        let meta = snapshot_dir(&src, &sound, 1, 1).unwrap();
+        assert_eq!(
+            check_staged_snapshot(&meta, &sound, budget).unwrap(),
+            StagedCheck::Complete
+        );
+        // The check must leave the hashed bytes alone.
+        verify_snapshot_files(&meta, &sound).unwrap();
+        assert_eq!(
+            check_staged_snapshot(&meta, &sound, Duration::from_nanos(1)).unwrap(),
+            StagedCheck::Unfinished
+        );
+
+        // One page in the middle of the file is lost.
+        let good = std::fs::read(&db).unwrap();
+        let mut bad = good.clone();
+        let at = bad.len() / 4096 / 2 * 4096;
+        bad[at..at + 4096].fill(0xa5);
+        std::fs::write(&db, &bad).unwrap();
+        let damaged = dir.join("damaged");
+        let meta = snapshot_dir(&src, &damaged, 1, 2).expect("the backup copies damaged pages");
+        let err = check_staged_snapshot(&meta, &damaged, Duration::ZERO).unwrap_err();
+        assert!(matches!(err, SnapError::Corrupt(_)), "{err}");
+
+        // An index that disagrees with its table: only the full check sees it.
+        std::fs::write(&db, &good).unwrap();
+        drop_index_entry(&db);
+        let stale = dir.join("stale");
+        let meta = snapshot_dir(&src, &stale, 1, 3).unwrap();
+        assert_eq!(
+            check_staged_snapshot(&meta, &stale, Duration::ZERO).unwrap(),
+            StagedCheck::Complete
+        );
+        let err = check_staged_snapshot(&meta, &stale, budget).unwrap_err();
+        assert!(matches!(err, SnapError::Corrupt(_)), "{err}");
+    }
+
+    /// Change one key in the index only, by editing its bytes on disk. The
+    /// last digit of the greatest key changes, so the order stays valid.
+    fn drop_index_entry(db: &Path) {
+        let c = Connection::open(db).unwrap();
+        let root: i64 = c
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name='ik'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(c);
+        let mut b = std::fs::read(db).unwrap();
+        // Right-most leaf of the index: follow the right-child pointers.
+        let mut page = root as usize;
+        loop {
+            let at = (page - 1) * 4096;
+            if b[at] == 0x0a {
+                break;
+            }
+            assert_eq!(b[at], 0x02, "index interior page");
+            page = u32::from_be_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+        }
+        let leaf = (page - 1) * 4096;
+        let key = b"k00004999";
+        let hit = b[leaf..leaf + 4096]
+            .windows(key.len())
+            .position(|w| w == key)
+            .expect("greatest key in the last leaf");
+        b[leaf + hit + key.len() - 1] = b':';
+        std::fs::write(db, &b).unwrap();
     }
 
     /// Build a ~20 MB database (5120 rows x 4 KiB payload) in
