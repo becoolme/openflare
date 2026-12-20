@@ -67,7 +67,7 @@ trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
 if [ -z "$tag" ]; then
   api=${OF_RELEASES_API_URL:-https://api.github.com/repos/$repo/releases?per_page=30}
-  curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' "$api" -o "$tmp/releases.json" ||
+  curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 -H 'Accept: application/vnd.github+json' "$api" -o "$tmp/releases.json" ||
     fail "could not list releases for $repo"
   # Pick the highest stable of-vX.Y.Z release, not merely the first
   # release object. GitHub's API is one compact JSON line; split at
@@ -92,8 +92,8 @@ fi
 
 asset="of-$platform"
 base=${OF_RELEASE_BASE:-https://github.com/$repo/releases/download/$tag}
-curl -fsSL --retry 3 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
-curl -fsSL --retry 3 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
+curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
+curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
 
 expected=$(awk 'NF { print tolower($1); exit }' "$tmp/$asset.sha256")
 printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$' || fail "checksum file does not contain a sha256"

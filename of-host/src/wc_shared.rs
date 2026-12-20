@@ -145,11 +145,16 @@ impl InMemorySharedTier {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().values().map(Vec::len).sum()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -239,7 +244,7 @@ impl SharedTier for InMemorySharedTier {
         req: &HeaderMap,
         now: SystemTime,
     ) -> Result<Option<Entry>, SharedError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entries) = inner.get_mut(base) else {
             return Ok(None);
         };
@@ -256,7 +261,7 @@ impl SharedTier for InMemorySharedTier {
         let size = entry_accounted_size(entry);
         let tenant = base.split('\u{1f}').next().unwrap_or("");
         let tenant_prefix = format!("{tenant}\u{1f}");
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (replaced_size, is_replacement, variant_count) = {
             let entries = inner.entry(base.to_string()).or_default();
             entries.retain(|e| !entry_expired(e, now));
@@ -306,7 +311,7 @@ impl SharedTier for InMemorySharedTier {
     async fn purge_tags(&self, tenant: &str, tags: &[String]) -> Result<usize, SharedError> {
         let want: Vec<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
         let tenant_prefix = format!("{tenant}\u{1f}");
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = 0usize;
         for (base, entries) in inner.iter_mut() {
             if !base.starts_with(&tenant_prefix) {
@@ -340,7 +345,7 @@ impl SharedTier for InMemorySharedTier {
 
 impl InMemorySharedTier {
     fn purge_where(&self, pred: impl Fn(&str, &[Entry]) -> bool) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = 0usize;
         let keys: Vec<String> = inner
             .iter()

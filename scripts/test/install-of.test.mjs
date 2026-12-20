@@ -178,3 +178,13 @@ test('installer never uses the unscoped latest-release redirect', () => {
   assert.match(script, /checksum mismatch/)
   assert.match(script, /--version/)
 })
+
+test('installer bounds every curl transfer', () => {
+  const script = readFileSync('scripts/install-of.sh', 'utf8')
+  const calls = script.split('\n').filter((line) => line.trimStart().startsWith('curl '))
+  assert.ok(calls.length > 0, 'installer has no curl transfer calls')
+  for (const call of calls) {
+    assert.match(call, /--connect-timeout 10(?:\s|$)/)
+    assert.match(call, /--max-time 120(?:\s|$)/)
+  }
+})

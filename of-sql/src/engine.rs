@@ -911,7 +911,7 @@ impl RusqliteEngine {
     ) {
         self.commit_lsn.store(handle.lsn, Ordering::SeqCst);
         self.lease_epoch.store(handle.epoch, Ordering::SeqCst);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.persist = Some(PersistSlot {
             ckpt_gap: persister.config().checkpoint_every_commits,
             handle,
@@ -2590,7 +2590,11 @@ impl RusqliteEngine {
 
     /// T36: whether this engine has persistence attached.
     pub fn persistence_enabled(&self) -> bool {
-        self.inner.lock().unwrap().persist.is_some()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .persist
+            .is_some()
     }
 }
 
@@ -2621,7 +2625,7 @@ impl SqlEngine for RusqliteEngine {
     }
 
     fn size_bytes(&self) -> u64 {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let internal = inner.internal.clone();
         Self::size_after(&inner.conn, &internal) as u64
     }
@@ -3965,7 +3969,7 @@ impl EngineRegistry {
     /// recovery path). diag is marked fenced.
     pub fn evict_fenced(&self, kind: crate::paths::ResourceKind, database_id: &str, epoch: u64) {
         let key: EngineKey = (kind, database_id.into());
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = state.engines.get(&key) {
             if e.is_fenced() {
                 state.engines.remove(&key);
@@ -4073,7 +4077,7 @@ impl EngineRegistry {
         let key: EngineKey = (kind, database_id.into());
         let (evicted, existed);
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let tombstoned = state.tombstones.contains(&key)
                 || paths::marker_exists(root, database_id)
                     .map_err(|e| EngineError::Message(format!("drop tombstone check: {e}")))?;
@@ -4250,7 +4254,7 @@ impl EngineRegistry {
         kind: crate::paths::ResourceKind,
         database_id: &str,
     ) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.tombstones.contains(&(kind, database_id.into()))
             || paths::marker_exists(self.root_for(kind), database_id).unwrap_or(false)
     }
