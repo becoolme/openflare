@@ -930,8 +930,15 @@ fn mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name(
 #[test]
 fn production_cell_controller_claims_mtls_certificates() {
     let source = include_str!("../src/bin/cell-controller.rs");
+    let start = source
+        .find("let capabilities = cell_controller::ack::AckCapabilities {")
+        .expect("production AckCapabilities literal missing");
+    let end = source[start..]
+        .find("\n    };")
+        .expect("production AckCapabilities literal end missing");
+    let literal = &source[start..start + end];
     assert!(
-        source.contains("mtls_certificates: true,"),
+        literal.contains("mtls_certificates: true,"),
         "the production capability set must claim mtlsCertificates"
     );
 }

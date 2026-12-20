@@ -133,9 +133,9 @@ that does carry `revision` must use `1`.
 Desired-state ACKs report `capabilities.mtlsCertificates` only from cell
 generations that understand both the signed `mtlsCertificate` binding shape
 and the tenant `mtls` render-inputs credential payload. A cell that omits the
-bit or reports false must not receive a worker using this binding; the control
-plane refuses publication with `OF_CELL_CAPABILITY_MISSING` instead of letting
-an older cell reject the whole snapshot as an unknown binding type.
+bit or reports false must not receive a worker using this binding; control-plane
+admission must refuse publication with `OF_CELL_CAPABILITY_MISSING` instead of
+letting an older cell reject the whole snapshot as an unknown binding type.
 
 ## Known differences from Cloudflare
 

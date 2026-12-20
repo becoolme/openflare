@@ -497,6 +497,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|exec| exec.runner_ready()),
         container_exec: container_exec_exec.is_some(),
+        // Signed binding and credential channel support ship in this generation.
         mtls_certificates: true,
         // Weighted version routing (`trafficSplit`) renders and is served
         // by this of-host generation -- unconditionally on.
