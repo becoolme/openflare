@@ -417,6 +417,7 @@ impl StoragePurgeExecutor {
         if let Some(deadline) = op.expires_at {
             if crate::execset::now_secs() >= deadline {
                 return CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,
@@ -491,6 +492,7 @@ impl StoragePurgeExecutor {
         };
         match outcome {
             Ok(PurgeOutcome { deleted, complete }) => CellOpAck {
+                bookmark: None,
                 seq: op.seq,
                 status: "DONE",
                 result: Some(serde_json::json!({
@@ -510,6 +512,7 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
     // upstream detail (`ProviderError::op_error_text`); raw backend
     // output never crosses into this string.
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,

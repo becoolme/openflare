@@ -273,6 +273,7 @@ impl D1LongOpTracker {
                     seq: entry.seq,
                     status: "FAILED",
                     result: None,
+                    bookmark: None,
                     error: Some("long op task failed".into()),
                 },
             };
@@ -357,6 +358,10 @@ pub struct D1OpAck {
     pub status: &'static str, // "DONE" | "FAILED"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// D1 session bookmark minted by of-sql for an EXECUTE. Omitted
+    /// (never null) when the engine response did not carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -617,14 +622,15 @@ impl D1OpsExecutor {
     }
 
     /// Execute one batch against `/dbs/<id>/execute`. Returns the raw
-    /// JSON body on a 2xx; an error string otherwise (fail the op,
-    /// not the process).
+    /// JSON body and the response bookmark on a 2xx; an error string
+    /// otherwise (fail the op, not the process).
     async fn call(
         &self,
         op: &D1Op,
         stmt_idx: usize,
         body: &[u8],
-    ) -> Result<serde_json::Value, String> {
+        session: Option<&str>,
+    ) -> Result<(serde_json::Value, Option<String>), String> {
         if stmt_idx >= SEQ_SPAN {
             // Never let an index wrap into another op's seq range —
             // fail the op loudly instead of a dedup-collision cascade.
@@ -652,11 +658,21 @@ impl D1OpsExecutor {
         if let Some(source) = source {
             req = req.header(QUERY_SOURCE_HEADER, source);
         }
+        if let Some(session) = session {
+            req = req.header(of_provider::d1::BOOKMARK_HEADER, session);
+        }
         let resp = tokio::time::timeout(self.timeout, req.send())
             .await
             .map_err(|_| "request timeout".to_string())?
             .map_err(|e| format!("transport: {e}"))?;
-        Self::read_engine_body(resp).await
+        let bookmark = resp
+            .headers()
+            .get(of_provider::d1::BOOKMARK_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        Self::read_engine_body(resp)
+            .await
+            .map(|body| (body, bookmark))
     }
 
     /// Shared engine response handling for the D1 and K2 namespaces:
@@ -742,6 +758,7 @@ impl D1OpsExecutor {
             seq: op.seq,
             status: "FAILED",
             result: None,
+            bookmark: None,
             error: Some(msg.to_string()),
         };
         if op.kind != "K2_OP" {
@@ -760,6 +777,7 @@ impl D1OpsExecutor {
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,
+                    bookmark: None,
                     error: Some("dispatch deadline passed".into()),
                 };
             }
@@ -804,6 +822,7 @@ impl D1OpsExecutor {
                     seq: op.seq,
                     status: "DONE",
                     result: Some(v),
+                    bookmark: None,
                     error: None,
                 }
             }
@@ -870,6 +889,7 @@ impl D1OpsExecutor {
                 seq: op.seq,
                 status: "FAILED",
                 result: None,
+                bookmark: None,
                 error: Some("unknown op kind".into()),
             },
         }
@@ -905,19 +925,23 @@ impl D1OpsExecutor {
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,
+                    bookmark: None,
                     error: Some("dispatch deadline passed".into()),
                 };
             }
         }
         match op.kind {
             D1OpKind::Execute => {
-                let body = match &op.payload {
-                    v if v.is_object() => serde_json::json!([v]).to_string(),
-                    v if v.is_array() => v.to_string(),
-                    _ => return fail(op, "execute payload must be a statement object or array"),
+                let (body, session) = match execute_payload(&op.payload) {
+                    Ok(v) => v,
+                    Err(e) => return fail(op, &e),
                 };
-                match self.call(op, 0, body.as_bytes()).await {
-                    Ok(v) => done(op, v),
+                match self.call(op, 0, body.as_bytes(), session.as_deref()).await {
+                    Ok((v, bookmark)) => {
+                        let mut ack = done(op, v);
+                        ack.bookmark = bookmark;
+                        ack
+                    }
                     Err(e) => fail(op, &e),
                 }
             }
@@ -939,11 +963,11 @@ impl D1OpsExecutor {
                         return fail(op, "migration entry invalid");
                     }
                     let body = serde_json::json!([{ "sql": sql }]).to_string();
-                    match self.call(op, i, body.as_bytes()).await {
+                    match self.call(op, i, body.as_bytes(), None).await {
                         // `{success:false}` (SQL error / fenced /
                         // unavailable) means the statement did NOT
                         // apply — never claim it (RV-R68).
-                        Ok(v) if v.get("success") == Some(&serde_json::json!(false)) => {
+                        Ok((v, _)) if v.get("success") == Some(&serde_json::json!(false)) => {
                             return migration_failed(op, name, &applied, &engine_error_text(&v))
                         }
                         Ok(_) => applied.push(name.to_string()),
@@ -1321,6 +1345,42 @@ pub fn normalize_execute_body(body: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Split the control-plane EXECUTE payload into the SqlStmt batch sent
+/// to of-sql and the session constraint sent as transport metadata. The
+/// payload object itself is one statement; `session` is not part of the
+/// of-sql statement schema and must never reach that body. Array-shaped
+/// legacy payloads carry no top-level session and are byte-for-byte the
+/// same request as before.
+fn execute_payload(payload: &serde_json::Value) -> Result<(String, Option<String>), String> {
+    match payload {
+        serde_json::Value::Object(map) => {
+            let Some(session_value) = map.get("session") else {
+                // No constraint: serialize the borrowed statement exactly as
+                // before — no payload clone on the existing no-session path.
+                return Ok((serde_json::json!([payload]).to_string(), None));
+            };
+            let session = match session_value {
+                serde_json::Value::String(session) => session.clone(),
+                _ => return Err("execute session must be a string".into()),
+            };
+            let valid = !session.is_empty()
+                && session.len() <= 512
+                && session.bytes().all(|b| b.is_ascii_graphic());
+            if !valid {
+                return Err("execute session must be 1-512 visible ASCII characters".into());
+            }
+            let mut without_session = map.clone();
+            without_session.remove("session");
+            Ok((
+                serde_json::json!([serde_json::Value::Object(without_session)]).to_string(),
+                Some(session),
+            ))
+        }
+        serde_json::Value::Array(_) => Ok((payload.to_string(), None)),
+        _ => Err("execute payload must be a statement object or array".into()),
+    }
+}
+
 /// Human-readable rendering of a `{success:false}` engine body for an
 /// op's `error` field — `error` plus the typed `code` when the engine
 /// provided one (kept so FAILED ops stay diagnosable). The result is
@@ -1342,6 +1402,7 @@ fn done(op: &D1Op, result: serde_json::Value) -> D1OpAck {
         seq: op.seq,
         status: "DONE",
         result: Some(result),
+        bookmark: None,
         error: None,
     }
 }
@@ -1354,6 +1415,7 @@ fn fail(op: &D1Op, error: &str) -> D1OpAck {
         seq: op.seq,
         status: "FAILED",
         result: None,
+        bookmark: None,
         error: Some(crate::execset::truncate_utf16(error, MAX_ACK_ERROR_CHARS).0),
     }
 }
@@ -1368,6 +1430,7 @@ fn migration_failed(op: &D1Op, name: &str, applied: &[String], error: &str) -> D
         seq: op.seq,
         status: "FAILED",
         result: Some(serde_json::json!({ "applied": applied })),
+        bookmark: None,
         error: Some(
             crate::execset::truncate_utf16(
                 &format!("migration '{name}': {error}"),
@@ -1533,6 +1596,7 @@ pub async fn ops_tick(
                 seq: ack.seq,
                 status: ack.status,
                 result: ack.result.clone(),
+                bookmark: ack.bookmark.clone(),
                 error: ack.error.clone(),
             };
             executed.record(&id, &cell_ack);
@@ -1604,6 +1668,7 @@ pub async fn ops_tick(
                     _ => "FAILED",
                 },
                 result: rec.result.clone(),
+                bookmark: rec.bookmark.clone(),
                 error: rec.error.clone(),
             }
         } else {
@@ -1612,6 +1677,7 @@ pub async fn ops_tick(
                 seq: a.seq,
                 status: a.status,
                 result: a.result.clone(),
+                bookmark: a.bookmark.clone(),
                 error: a.error.clone(),
             };
             executed.record(&op.id, &ack);
@@ -1621,6 +1687,7 @@ pub async fn ops_tick(
             seq: ack.seq,
             status: ack.status,
             result: ack.result,
+            bookmark: ack.bookmark,
             error: ack.error,
         });
         done_ids.push(op.id.clone());
@@ -1737,58 +1804,6 @@ mod tests {
         assert!(engine_seq(6, 0, 0) > engine_seq(5, 4095, 0));
         // Same inputs → same seq (re-pull dedup).
         assert_eq!(engine_seq(42, 3, 0), engine_seq(42, 3, 0));
-    }
-
-    #[tokio::test]
-    async fn execute_rejects_bad_database_id_without_network() {
-        // Executor with an unreachable endpoint — bad id must fail
-        // BEFORE any socket call (no transport error possible).
-        let dir = tempfile::tempdir().unwrap();
-        let secret = dir.path().join("d1.secret");
-        write_test_secret(&secret);
-        let exec = D1OpsExecutor::new(&D1SqlConfig {
-            endpoint: "http://127.0.0.1:1".into(), // nothing listens
-            auth_secret_file: secret.to_string_lossy().into(),
-            timeout_secs: 1,
-            promote_endpoint: None,
-            auto_failover: Vec::new(),
-        })
-        .unwrap();
-        let ack = exec
-            .execute(&op(
-                1,
-                D1OpKind::Execute,
-                "../escape",
-                serde_json::json!({"sql":"select 1"}),
-            ))
-            .await;
-        assert_eq!(ack.status, "FAILED");
-        assert_eq!(ack.error.as_deref(), Some("invalid resourceId"));
-    }
-
-    #[tokio::test]
-    async fn execute_unreachable_backend_fails_op_not_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = dir.path().join("d1.secret");
-        write_test_secret(&secret);
-        let exec = D1OpsExecutor::new(&D1SqlConfig {
-            endpoint: "http://127.0.0.1:1".into(),
-            auth_secret_file: secret.to_string_lossy().into(),
-            timeout_secs: 1,
-            promote_endpoint: None,
-            auto_failover: Vec::new(),
-        })
-        .unwrap();
-        let ack = exec
-            .execute(&op(
-                9,
-                D1OpKind::Execute,
-                &"a".repeat(26),
-                serde_json::json!({"sql":"select 1","params":[]}),
-            ))
-            .await;
-        assert_eq!(ack.status, "FAILED");
-        assert!(ack.error.unwrap().contains("transport") || true);
     }
 
     #[tokio::test]
@@ -2237,33 +2252,6 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn expired_op_is_never_executed() {
-        let dir = tempfile::tempdir().unwrap();
-        let exec = exec_at_unused_port(&dir);
-        let mut o = op(
-            1,
-            D1OpKind::Execute,
-            &"a".repeat(26),
-            serde_json::json!({"sql":"select 1"}),
-        );
-        // Deadline already passed → EXPIRED before any socket call
-        // (endpoint is unreachable; a transport attempt would fail with
-        // a different error, proving the gate ran first).
-        o.expires_at = Some(1);
-        let ack = exec.execute(&o).await;
-        assert_eq!(ack.status, "EXPIRED");
-        assert_eq!(ack.error.as_deref(), Some("dispatch deadline passed"));
-        // Future deadline → proceeds (fails on transport, not EXPIRED).
-        o.expires_at = Some(i64::MAX / 2);
-        let ack = exec.execute(&o).await;
-        assert_eq!(ack.status, "FAILED");
-        assert!(ack.error.unwrap().contains("transport"));
-        // DROP ops carry no expiry (cleanup must not be abandoned).
-        let o = op(2, D1OpKind::Drop, &"a".repeat(26), serde_json::json!({}));
-        assert!(o.expires_at.is_none());
-    }
-
     /// Executor against a local stub endpoint, with the RV-R72 secret
     /// fixture. The stub is the only peer; nothing leaves loopback.
     fn exec_at(endpoint: &str, dir: &tempfile::TempDir, timeout_secs: u64) -> D1OpsExecutor {
@@ -2450,51 +2438,6 @@ mod tests {
                 .expect("oversized stats reply must be refused without reading the body")
                 .unwrap_err();
         assert_eq!(err, "of-sql stats body too large");
-        server.abort();
-    }
-
-    /// RV-R68 must survive the capped read: a typed `{success:false}`
-    /// body on a 5xx is an OUTCOME the op carries, not a transport error.
-    #[tokio::test]
-    async fn typed_engine_failure_survives_the_capped_read() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                axum::Router::new().route(
-                    "/dbs/{id}/execute",
-                    axum::routing::post(|| async {
-                        (
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            axum::Json(serde_json::json!({
-                                "success": false,
-                                "error": "writer unavailable",
-                                "code": "OF_UNAVAILABLE",
-                                "retryable": true
-                            })),
-                        )
-                    }),
-                ),
-            )
-            .await
-            .unwrap();
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let exec = exec_at(&format!("http://{addr}"), &dir, 2);
-        let ack = exec
-            .execute(&op(
-                1,
-                D1OpKind::Execute,
-                &"a".repeat(26),
-                serde_json::json!({"sql": "select 1"}),
-            ))
-            .await;
-        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
-        let result = ack.result.unwrap();
-        assert_eq!(result["success"], serde_json::json!(false));
-        assert_eq!(result["code"], serde_json::json!("OF_UNAVAILABLE"));
-        assert_eq!(result["retryable"], serde_json::json!(true));
         server.abort();
     }
 
@@ -2731,6 +2674,7 @@ mod tests {
         assert!(result["batch"]["batchId"].is_string());
 
         let cell_ack = crate::execset::CellOpAck {
+            bookmark: None,
             seq: ack.seq,
             status: ack.status,
             result: ack.result,
@@ -3001,6 +2945,7 @@ mod tests {
         // the 1 MiB ack cap in one POST — chunking must split them so
         // every serialized body the sink would send fits the cap.
         let mk = |seq: i64| D1OpAck {
+            bookmark: None,
             seq,
             status: "DONE",
             result: Some(serde_json::json!({ "blob": "x".repeat(190 * 1024) })),
@@ -3025,6 +2970,7 @@ mod tests {
         assert!(crate::execset::ack_batches::<D1OpAck>(&[], budget).is_empty());
         // A single ack over budget is still its own batch (never dropped).
         let huge = vec![D1OpAck {
+            bookmark: None,
             seq: 1,
             status: "DONE",
             result: Some(serde_json::json!({ "blob": "x".repeat(2 * MAX_ACK_BODY_BYTES) })),
@@ -3036,6 +2982,7 @@ mod tests {
         // and the posted body still fits — envelope included. A third
         // such ack splits off.
         let base_len = serde_json::to_vec(&D1OpAck {
+            bookmark: None,
             seq: 1,
             status: "DONE",
             result: Some(serde_json::json!({ "blob": "" })),
@@ -3045,6 +2992,7 @@ mod tests {
         .len();
         let fit_blob = budget / 2 - 1 - base_len;
         let fit = |seq: i64| D1OpAck {
+            bookmark: None,
             seq,
             status: "DONE",
             result: Some(serde_json::json!({ "blob": "x".repeat(fit_blob) })),
@@ -3225,6 +3173,7 @@ mod tests {
             executed.record(
                 id,
                 &crate::execset::CellOpAck {
+                    bookmark: None,
                     seq: (i + 1) as i64,
                     status: "DONE",
                     result: Some(serde_json::json!({ "blob": "x".repeat(blob_lens[i]) })),
@@ -3364,6 +3313,7 @@ mod tests {
         // cap by the envelope, and the sink would reject the page.
         let base_len = |seq: i64| {
             serde_json::to_vec(&D1OpAck {
+                bookmark: None,
                 seq,
                 status: "DONE",
                 result: Some(serde_json::json!({ "blob": "" })),

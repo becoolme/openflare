@@ -71,6 +71,7 @@ const R2_STATS_MAX_PAGES: usize = 100;
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -90,6 +91,7 @@ fn provider_failed(op: &CellOp, e: ProviderError) -> CellOpAck {
 fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
     match serde_json::to_vec(&result) {
         Ok(bytes) if bytes.len() <= R2_OP_RESULT_MAX_BYTES => CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "DONE",
             result: Some(result),
@@ -218,6 +220,7 @@ impl R2OpsExecutor {
                 .as_secs() as i64;
             if now >= deadline {
                 return CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,

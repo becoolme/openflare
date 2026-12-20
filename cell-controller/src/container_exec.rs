@@ -154,6 +154,7 @@ fn safe_id(value: &str) -> bool {
 
 fn failed(op: &CellOp, code: &str, message: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -163,6 +164,7 @@ fn failed(op: &CellOp, code: &str, message: &str) -> CellOpAck {
 
 fn expired(op: &CellOp) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "EXPIRED",
         result: None,
@@ -580,6 +582,7 @@ impl ContainerExecExecutor {
                     return self.terminal(&op.id, failed(op, E_RUNNER, "invalid DONE result"));
                 }
                 let ack = CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "DONE",
                     result: Some(serde_json::json!({

@@ -7,7 +7,8 @@
 //! - `cell-op-ack-done-legacy-null.json`: the real on-the-wire shape of an old cell
 //!   (serde output before the fix); the control plane must still accept it during a rolling upgrade;
 //! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real of-sql
-//!   output) normalized by `normalize_execute_body` and wrapped into `CellOpAck`;
+//!   output) normalized by `normalize_execute_body` and wrapped into the
+//!   appropriate op-ack type (`CellOpAck`, or `D1OpAck` for the legacy shape);
 //! - `wf-ack-*.json`: the real normalization of facade results by `whitelist()`;
 //! - `desired-ack-partial.json`: the real serialization of `AckReport`
 //!   (PARTIAL + bounded reason + capabilities).
@@ -17,7 +18,7 @@
 //! being generated first (`UPDATE_FIXTURES=1 cargo test -p of-sql`).
 
 use cell_controller::ack::{AckCapabilities, AckReport, AckStatus};
-use cell_controller::d1ops::normalize_execute_body;
+use cell_controller::d1ops::{normalize_execute_body, D1OpAck};
 use cell_controller::execset::CellOpAck;
 use cell_controller::wfops::whitelist;
 use chrono::{TimeZone, Utc};
@@ -82,6 +83,7 @@ fn read_committed(name: &str) -> Value {
 /// The serde output of `CellOpAck` = a single entry of the cell's real POST body.
 fn ack(seq: i64, status: &'static str, result: Option<Value>, error: Option<String>) -> Value {
     serde_json::to_value(CellOpAck {
+        bookmark: None,
         seq,
         status,
         result,
@@ -113,6 +115,20 @@ fn cell_op_ack_fixtures() {
     );
     check("cell-op-ack-expired.json", v);
 
+    // D1 EXECUTE can carry the data plane's session bookmark as
+    // top-level optional metadata. Like result/error, it is omitted
+    // entirely when absent; when present it must survive serialization
+    // exactly for session chaining.
+    let v = serde_json::to_value(CellOpAck {
+        seq: 11,
+        status: "DONE",
+        result: Some(json!({"results": []})),
+        bookmark: Some("0000000000000001-000000000000002a-0123456789abcdef".to_string()),
+        error: None,
+    })
+    .unwrap();
+    check("cell-op-ack-done-bookmark.json", v);
+
     // An old cell (pre-fix serde output) writes None as null -- that shape is
     // legal during a rolling upgrade, and the control plane must accept it and treat it as default.
     check(
@@ -137,6 +153,20 @@ fn d1_ack_fixtures() {
         assert!(result.get("results").is_some(), "{wire} not normalized");
         check(name, ack(1, "DONE", Some(result), None));
     }
+
+    // EXECUTE with a session also reports the data plane bookmark. This is
+    // the legacy-channel D1OpAck serialization, distinct from the generic
+    // CellOpAck fixture above even though the field shape is the same.
+    let body = read_committed("d1-wire-execute.json");
+    let bookmarked = serde_json::to_value(D1OpAck {
+        seq: 1,
+        status: "DONE",
+        result: Some(normalize_execute_body(body)),
+        bookmark: Some("0000000000000001-000000000000002a-0123456789abcdef".to_string()),
+        error: None,
+    })
+    .unwrap();
+    check("d1-ack-execute-bookmark.json", bookmarked);
 
     // The SQL error body ({success:false,error}) is an engine OUTCOME -> DONE +
     // result verbatim; the control plane passes it through as 200 per the existing contract.
@@ -215,6 +245,7 @@ fn container_exec_fixtures() {
     check(
         "container-exec-ack-done.json",
         serde_json::to_value(CellOpAck {
+            bookmark: None,
             seq: 13,
             status: "DONE",
             result: Some(json!({

@@ -525,18 +525,13 @@ impl AeQuerySpawner {
         tokio::spawn(async move {
             let _permit = permit;
             let ack = match execute_query_op(&store, payload).await {
-                Ok(r) => crate::wfops::CellOpAck {
+                Ok(r) => crate::wfops::CellOpAck::without_bookmark(
                     seq,
-                    status: "DONE",
-                    result: serde_json::to_value(&r).ok(),
-                    error: None,
-                },
-                Err(e) => crate::wfops::CellOpAck {
-                    seq,
-                    status: "FAILED",
-                    result: None,
-                    error: Some(e),
-                },
+                    "DONE",
+                    serde_json::to_value(&r).ok(),
+                    None,
+                ),
+                Err(e) => crate::wfops::CellOpAck::without_bookmark(seq, "FAILED", None, Some(e)),
             };
             if let Err(e) = sink.ack(&[ack]).await {
                 // The op stays PENDING plane-side and is re-pulled —

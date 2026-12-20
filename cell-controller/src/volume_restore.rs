@@ -354,22 +354,17 @@ impl RestoreDoneResult {
 
 /// `FAILED` ack: `error = "<code>: <message>"` (bounded).
 pub fn failed_ack(seq: i64, code: &str, message: &str) -> CellOpAck {
-    CellOpAck {
+    CellOpAck::without_bookmark(
         seq,
-        status: "FAILED",
-        result: None,
-        error: Some(truncate_utf16(&format!("{code}: {message}"), MAX_ERROR_CHARS).0),
-    }
+        "FAILED",
+        None,
+        Some(truncate_utf16(&format!("{code}: {message}"), MAX_ERROR_CHARS).0),
+    )
 }
 
 /// `DONE` ack whose result has the exact control-plane shape.
 pub fn done_ack(seq: i64, result: &RestoreDoneResult) -> CellOpAck {
-    CellOpAck {
-        seq,
-        status: "DONE",
-        result: serde_json::to_value(result).ok(),
-        error: None,
-    }
+    CellOpAck::without_bookmark(seq, "DONE", serde_json::to_value(result).ok(), None)
 }
 
 /// Concurrent archive downloads per cell.
@@ -583,12 +578,12 @@ fn failed(op: &CellOp, code: &str, message: &str) -> CellOpAck {
 }
 
 fn expired(op: &CellOp) -> CellOpAck {
-    CellOpAck {
-        seq: op.seq,
-        status: "EXPIRED",
-        result: None,
-        error: Some("volume restore deadline passed".into()),
-    }
+    CellOpAck::without_bookmark(
+        op.seq,
+        "EXPIRED",
+        None,
+        Some("volume restore deadline passed".into()),
+    )
 }
 
 /// Runner deadline for the extraction/apply phase. Most of the op budget is

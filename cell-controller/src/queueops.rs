@@ -35,6 +35,7 @@ pub fn is_queueop_kind(kind: &str) -> bool {
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -80,6 +81,7 @@ impl QueueOpsExecutor {
                 .as_secs() as i64;
             if now >= deadline {
                 return CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,
@@ -122,6 +124,7 @@ impl QueueOpsExecutor {
                         }
                     }
                     CellOpAck {
+                        bookmark: None,
                         seq: op.seq,
                         status: "DONE",
                         result: Some(result),
@@ -185,6 +188,7 @@ impl QueueOpsExecutor {
             .await
         {
             Ok(()) => CellOpAck {
+                bookmark: None,
                 seq: op.seq,
                 status: "DONE",
                 result: Some(serde_json::json!({ "sent": p.messages.len() })),
