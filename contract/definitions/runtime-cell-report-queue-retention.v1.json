@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.cellReport.queueMessageRetention",
+  "version": 1,
+  "owner": "queues",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/report_queue.rs#QueueStats"
+  },
+  "adapter": "cell-report-queue-stats-serde",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+  "cases": [
+    {
+      "id": "custom-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000
+      },
+      "accept": true,
+      "value": 60000,
+      "emits": true
+    },
+    {
+      "id": "runtime-default-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 345600000
+      },
+      "accept": true,
+      "value": 345600000,
+      "emits": true
+    },
+    {
+      "id": "absent",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0
+      },
+      "accept": true,
+      "value": null,
+      "emits": false
+    },
+    {
+      "id": "null",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": null
+      },
+      "accept": false
+    },
+    {
+      "id": "fraction",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000.5
+      },
+      "accept": false
+    },
+    {
+      "id": "string",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": "60000"
+      },
+      "accept": false
+    },
+    {
+      "id": "boolean",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": true
+      },
+      "accept": false
+    }
+  ]
+}

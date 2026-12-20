@@ -251,6 +251,131 @@
       ]
     },
     {
+      "file": "runtime-cell-report-queue-retention.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.cellReport.queueMessageRetention",
+      "version": 1,
+      "owner": "queues",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "custom-retention",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 60000
+          },
+          "accept": true,
+          "value": 60000,
+          "emits": true
+        },
+        {
+          "id": "runtime-default-retention",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 345600000
+          },
+          "accept": true,
+          "value": 345600000,
+          "emits": true
+        },
+        {
+          "id": "absent",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0
+          },
+          "accept": true,
+          "value": null,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": null
+          },
+          "accept": false
+        },
+        {
+          "id": "fraction",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 60000.5
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": "60000"
+          },
+          "accept": false
+        },
+        {
+          "id": "boolean",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": true
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-live-metrics.v1.json",
       "schemaVersion": 1,
       "id": "runtime.metrics.live-state",
@@ -5649,6 +5774,186 @@
       "status": "supported"
     },
     {
+      "id": "runtime.cellReport.queueMessageRetention.absent",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0
+      },
+      "accept": true,
+      "value": null,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.boolean",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": true
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.custom-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000
+      },
+      "accept": true,
+      "value": 60000,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.fraction",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000.5
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.null",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.runtime-default-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 345600000
+      },
+      "accept": true,
+      "value": 345600000,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.string",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": "60000"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
       "id": "runtime.logs.enrichedRecord.log-with-fields",
       "input": {
         "kind": "log",
@@ -6692,5 +6997,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "bfbe4c778239140a031c9249cf092f9d4fd250b14938ab44684022d43a80c302"
+  "planDigest": "6f91f2c037f6c14ae5f7d8431f85245d5655eac2331ac356cc574417b852e9f7"
 }
