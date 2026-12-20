@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+mod paths;
 mod standalone;
+pub(crate) use paths::{mount_paths_overlap, normalize_mount_path};
 pub(crate) use standalone::{
     assert_backup_helper_create, assert_exec_helper_installer_create, assert_restore_helper_create,
     assert_standalone_create, BackupHelperCreateExpectation, ExecHelperInstallerCreateExpectation,

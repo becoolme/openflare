@@ -16,7 +16,7 @@ use super::exec_helper;
 use super::inputs::Inputs;
 use super::model::StandaloneContainerDesired;
 use super::naming;
-use crate::policy::{StandaloneCreateExpectation, STANDALONE_CAP_ADD};
+use crate::policy::{mount_paths_overlap, StandaloneCreateExpectation, STANDALONE_CAP_ADD};
 
 pub const SECRETS_MOUNT: &str = "/run/secrets";
 pub const PIDS_LIMIT: i64 = 1024;
@@ -155,7 +155,7 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         if spec
             .volumes
             .iter()
-            .any(|volume| volume.mount_path == mount_path)
+            .any(|volume| mount_paths_overlap(&volume.mount_path, mount_path))
         {
             return Err("tenant volume collides with the exec helper mount".into());
         }
@@ -347,6 +347,47 @@ mod tests {
         assert_eq!(mount["Source"], json!(volume));
         assert_eq!(mount["ReadOnly"], true);
         assert_eq!(mount["VolumeOptions"]["NoCopy"], true);
+    }
+
+    #[test]
+    fn tenant_volume_overlapping_exec_helper_mount_is_rejected() {
+        let digest = "a".repeat(64);
+        let volume = exec_helper::volume_name_for_digest(&digest);
+        let mount_path = "/ofx-0123456789abcdef0123456789abcdef";
+        for collision in [
+            mount_path.to_string(),
+            format!("{mount_path}/"),
+            "/".to_string(),
+            format!("{mount_path}/sub"),
+            format!("/data/../{mount_path}"),
+            format!("{mount_path}/.."),
+        ] {
+            let mut spec = container("c1", "d1");
+            spec.volumes.push(VolumeMountDesired {
+                volume_id: "vol_1".into(),
+                mount_path: collision.clone(),
+                read_only: false,
+            });
+            let mut plan = plan(&spec, "runsc");
+            plan.exec_helper = Some((&digest, &volume, mount_path));
+            let error = build(&plan, &Inputs::default())
+                .err()
+                .unwrap_or_else(|| panic!("accepted collision at {collision}"));
+            assert!(
+                error.contains("tenant volume collides with the exec helper mount"),
+                "{collision}: {error}"
+            );
+        }
+
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        let mut plan = plan(&spec, "runsc");
+        plan.exec_helper = Some((&digest, &volume, mount_path));
+        build(&plan, &Inputs::default()).unwrap();
     }
 
     #[test]
