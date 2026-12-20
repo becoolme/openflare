@@ -13,7 +13,9 @@ test('workspace package versions stay aligned', () => {
   assert.ok(members.length > 0)
   const versions = new Map(members.map((dir) => {
     const manifest = read(`${dir}/Cargo.toml`)
-    const version = manifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
+    const packageBlock = manifest.split(/^\[/m).find((section) => section.startsWith('package]'))
+    assert.ok(packageBlock, `package section missing: ${dir}`)
+    const version = packageBlock.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
     assert.ok(version, `package version missing: ${dir}`)
     return [dir, version]
   }))
