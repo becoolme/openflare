@@ -28,6 +28,9 @@ use of_sql::do_snap::{self, SnapError, SnapshotMeta};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod local_check;
+use local_check::{sha256_hex, sqlite_health, SqliteHealth};
+
 #[derive(Debug)]
 pub enum DoSnapOp {
     Io(std::io::Error),
@@ -245,7 +248,7 @@ pub fn restore_snapshot(
     allow_replace: bool,
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> Result<bool, DoSnapOp> {
-    restore_snapshot_with_deadline(store, snap, scope, allow_replace, pre_place, None)
+    restore_snapshot_with_deadline(store, snap, scope, allow_replace, false, pre_place, None)
 }
 
 /// [`restore_snapshot`] with a total deadline for the download
@@ -257,11 +260,17 @@ pub fn restore_snapshot(
 /// the local dir is untouched for the retry. A single in-flight
 /// `get_to_file` call cannot be interrupted — the deadline bounds
 /// the total across files, plus at most one file's transfer.
+///
+/// `clean_handoff` (#1298): the caller proved that the previous
+/// generation wrote this dir under the same lease and exited cleanly.
+/// The dir is then kept on constant-time checks per database; if one
+/// fails, it is classified by content as usual.
 pub fn restore_snapshot_with_deadline(
     store: &Arc<dyn ObjectStore>,
     snap: &SnapRef,
     scope: &PlacementScope,
     allow_replace: bool,
+    clean_handoff: bool,
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
     deadline: Option<std::time::Instant>,
 ) -> Result<bool, DoSnapOp> {
@@ -281,6 +290,21 @@ pub fn restore_snapshot_with_deadline(
     // Enforce the declared caps BEFORE any payload download: a forged
     // manifest must not make restore stage more than the bounds.
     do_snap::validate_snapshot_meta(&meta).map_err(DoSnapOp::Snap)?;
+    if local_nonempty && clean_handoff && !allow_replace {
+        if local_check::plausible_without_scan(&scope.class_dir, &meta) {
+            crate::metrics::registry().inc(
+                "of_host_do_restore_scan_skipped_total",
+                &[("tenant", &scope.tenant)],
+                1.0,
+            );
+            return Ok(false);
+        }
+        tracing::warn!(
+            tenant = %scope.tenant,
+            class_key = %scope.class_key,
+            "do local dir failed the quick check after a clean switch; verifying its content"
+        );
+    }
     if local_nonempty {
         match local_restore_state(&scope.class_dir, &meta) {
             LocalDirState::Intact => {
@@ -799,46 +823,6 @@ pub(crate) fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirSt
     } else {
         LocalDirState::Newer(changed)
     }
-}
-
-enum SqliteHealth {
-    Ok,
-    Damaged(&'static str),
-    /// Could not be judged (busy, permissions, …) — never a reason
-    /// to destroy data.
-    Unknown,
-}
-
-fn sqlite_health(p: &Path) -> SqliteHealth {
-    use rusqlite::{ffi::ErrorCode, Connection, OpenFlags};
-    fn classify(e: rusqlite::Error) -> SqliteHealth {
-        match e.sqlite_error_code() {
-            Some(ErrorCode::NotADatabase) | Some(ErrorCode::DatabaseCorrupt) => {
-                SqliteHealth::Damaged("not-a-database")
-            }
-            _ => SqliteHealth::Unknown,
-        }
-    }
-    let conn = match Connection::open_with_flags(
-        p,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(c) => c,
-        Err(e) => return classify(e),
-    };
-    match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
-        Ok(ok) if ok == "ok" => SqliteHealth::Ok,
-        Ok(_) => SqliteHealth::Damaged("integrity"),
-        Err(e) => classify(e),
-    }
-}
-
-fn sha256_hex(p: &Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Collect the relative paths (`/`-separated) of all non-directory entries under a directory -- symlink,
@@ -1730,6 +1714,7 @@ mod tests {
             &snap,
             &scope,
             false,
+            false,
             Some(&hook as &dyn Fn() -> std::io::Result<()>),
             Some(deadline),
         )
@@ -1764,6 +1749,7 @@ mod tests {
             &store,
             &snap,
             &scope,
+            false,
             false,
             Some(&hook2 as &dyn Fn() -> std::io::Result<()>),
             Some(far),

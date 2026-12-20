@@ -630,7 +630,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",
-        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped.",
+        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped. Dirs kept without a content scan count in of_host_do_restore_scan_skipped_total instead.",
+    );
+    r.declare_counter(
+        "of_host_do_restore_scan_skipped_total",
+        "Local DO class dirs kept after a clean same-host switch on quick checks only, without a full content scan.",
     );
     r.declare_counter(
         "of_host_do_transfer_total",
