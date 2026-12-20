@@ -7,7 +7,8 @@
 //! - `cell-op-ack-done-legacy-null.json`: the real on-the-wire shape of an old cell
 //!   (serde output before the fix); the control plane must still accept it during a rolling upgrade;
 //! - `d1-ack-*.json`: the committed `d1-wire-*.json` (real of-sql
-//!   output) normalized by `normalize_execute_body` and wrapped into `CellOpAck`;
+//!   output) normalized by `normalize_execute_body` and wrapped into the
+//!   appropriate op-ack type (`CellOpAck`, or `D1OpAck` for the legacy shape);
 //! - `wf-ack-*.json`: the real normalization of facade results by `whitelist()`;
 //! - `desired-ack-partial.json`: the real serialization of `AckReport`
 //!   (PARTIAL + bounded reason + capabilities).

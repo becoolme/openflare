@@ -2,6 +2,8 @@
 //! of-sql stand-ins, plus one real signed of-sql round trip.
 
 use cell_controller::d1ops::{D1Op, D1OpKind, D1OpsExecutor, D1SqlConfig};
+use cell_controller::execset::{ExecutedSet, SeenSet};
+use cell_controller::wfops::{HttpCellOpsAckSink, HttpCellOpsSource};
 use of_sql::service::ServiceAuth;
 use of_sql::wire::{self, AppState};
 
@@ -181,6 +183,171 @@ async fn execute_without_session_sends_the_same_request_as_before() {
         "a payload without session is byte-for-byte the pre-session request"
     );
     server.abort();
+}
+
+#[derive(Clone)]
+struct CellOpsPlaneState {
+    op_row: serde_json::Value,
+    ack_bodies: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    fail_first_ack: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Generic cell-ops control-plane stand-in. The first ACK POST fails so the
+/// op is redelivered and must be answered from the durable executed journal.
+async fn cell_ops_plane(
+    op_row: serde_json::Value,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::response::IntoResponse;
+
+    async fn fetch(
+        axum::extract::State(state): axum::extract::State<CellOpsPlaneState>,
+    ) -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({"data": {"ops": [state.op_row]}}))
+    }
+
+    async fn ack(
+        axum::extract::State(state): axum::extract::State<CellOpsPlaneState>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        if state
+            .fail_first_ack
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        state.ack_bodies.lock().unwrap().push(body);
+        axum::Json(serde_json::json!({})).into_response()
+    }
+
+    let ack_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let state = CellOpsPlaneState {
+        op_row,
+        ack_bodies: ack_bodies.clone(),
+        fail_first_ack: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new()
+        .route(
+            "/api/internal/clusters/cell-1/of/cell-ops",
+            axum::routing::get(fetch),
+        )
+        .route(
+            "/api/internal/clusters/cell-1/of/cell-ops/ack",
+            axum::routing::post(ack),
+        )
+        .with_state(state);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), ack_bodies, server)
+}
+
+/// Run one generic cell-ops tick with only the D1 executor wired.
+async fn run_d1_cell_ops_tick(
+    source: &HttpCellOpsSource,
+    sink: &HttpCellOpsAckSink,
+    exec: &D1OpsExecutor,
+    seen: &mut SeenSet,
+    executed: &mut ExecutedSet,
+) -> Result<usize, String> {
+    cell_controller::wfops::wfops_tick(
+        source,
+        sink,
+        None,
+        Some(exec),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        seen,
+        executed,
+        None,
+        None,
+        &cell_controller::d1ops::D1OrderGuard::default(),
+        &mut cell_controller::d1ops::D1LongOpTracker::default(),
+        8,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn execute_bookmark_survives_failed_ack_replay_on_cell_ops() {
+    const BOOKMARK: &str = "0000000000000001-000000000000002a-0123456789abcdef";
+    let (engine_base, engine_requests, engine_server) =
+        recording_execute_server(Some(BOOKMARK)).await;
+    let db = "b".repeat(26);
+    let op_row = serde_json::json!({
+        "id": "op-replay",
+        "seq": 42,
+        "kind": "EXECUTE",
+        "workerId": "w1",
+        "resourceKey": db,
+        "payload": {"sql": "select 1", "session": "first-primary"},
+        "expiresAt": 9999999999i64
+    });
+    let (plane_base, ack_bodies, plane_server) = cell_ops_plane(op_row).await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec_at(&engine_base, &dir, 2);
+    let journal_path = dir.path().join("executed.json");
+    let source = HttpCellOpsSource::new(
+        &plane_base,
+        "cell-1",
+        "t",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    let sink = HttpCellOpsAckSink::new(
+        &plane_base,
+        "cell-1",
+        "t",
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+
+    // First delivery executes and journals the outcome, then the ACK POST
+    // fails. This is the crash-before-ack shape: nothing is marked seen.
+    let mut seen = SeenSet::default();
+    let mut executed = ExecutedSet::load(journal_path.clone());
+    let first = run_d1_cell_ops_tick(&source, &sink, &exec, &mut seen, &mut executed).await;
+    assert!(
+        first.as_ref().unwrap_err().contains("ack status 500"),
+        "{first:?}"
+    );
+    assert_eq!(engine_requests.lock().unwrap().len(), 1);
+    drop(executed);
+
+    // Reload the journal as a restarted process would. The redelivered op is
+    // ACKed from that record: no second engine call, bookmark intact.
+    let mut seen = SeenSet::default();
+    let mut executed = ExecutedSet::load(journal_path);
+    let second = run_d1_cell_ops_tick(&source, &sink, &exec, &mut seen, &mut executed).await;
+    assert_eq!(second.unwrap(), 1);
+    assert_eq!(
+        engine_requests.lock().unwrap().len(),
+        1,
+        "redelivery must not execute the write twice"
+    );
+    let bodies = ack_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    let ack = &bodies[0]["acks"][0];
+    assert_eq!(ack["seq"], serde_json::json!(42));
+    assert_eq!(ack["status"], serde_json::json!("DONE"));
+    assert_eq!(ack["bookmark"], serde_json::json!(BOOKMARK));
+    engine_server.abort();
+    plane_server.abort();
 }
 
 #[tokio::test]
