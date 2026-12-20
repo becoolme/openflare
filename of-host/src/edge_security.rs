@@ -346,33 +346,49 @@ impl Visitor<'_> {
 struct Buckets {
     map: HashMap<Key, (Instant, f64)>,
     // Global and per-team bounds. Overflow only recycles the inserting
-    // team's oldest bucket while it is over its own allocation.
+    // team's oldest bucket while it is over its own allocation, and never
+    // a bucket that is still cooling down.
     order: HashMap<String, VecDeque<Key>>,
     teams: VecDeque<String>,
 }
 type Key = (String, String, String, Option<IpAddr>, bool, u32, u32, u32);
+const TEAM_BUCKETS: usize = 10_000;
+const MAX_BUCKETS: usize = 100_000;
+// Buckets examined per insertion when the table is full. Bounds the work
+// done under the lock; buckets passed over rotate to the back of their
+// queue, so the next insertion examines different ones.
+const EVICTION_SCAN: usize = 64;
+#[derive(Debug, PartialEq)]
+enum Take {
+    Allowed,
+    Limited,
+    // Allowed without a bucket, because the table had no room for one.
+    Untracked,
+}
 impl Buckets {
-    fn take(&mut self, key: Key, now: Instant) -> bool {
+    fn take(&mut self, key: Key, now: Instant) -> Take {
         let (_, _, _, _, _, rate, period, burst) = key;
         if !self.map.contains_key(&key) {
             let team = &key.0;
-            if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
-                if let Some(old) = self.order.get_mut(team).and_then(VecDeque::pop_front) {
-                    self.map.remove(&old);
-                }
-            } else if self.map.len() >= 100_000 {
-                if let Some(first) = self.teams.pop_front() {
-                    if let Some(q) = self.order.get_mut(&first) {
-                        if let Some(old) = q.pop_front() {
-                            self.map.remove(&old);
-                        }
-                        if q.is_empty() {
-                            self.order.remove(&first);
-                        } else {
-                            self.teams.push_back(first);
-                        }
-                    }
-                }
+            let mut budget = EVICTION_SCAN;
+            let room = if self
+                .order
+                .get(team)
+                .is_some_and(|q| q.len() >= TEAM_BUCKETS)
+            {
+                self.evict_from(team, &mut budget, now)
+            } else if self.map.len() >= MAX_BUCKETS {
+                self.evict_any(&mut budget, now)
+            } else {
+                true
+            };
+            // Every bucket examined is still cooling down. Evicting one
+            // would hand its key a fresh burst before its penalty ends, and
+            // refusing the new key would let a flood of addresses lock out
+            // unrelated clients. So this one request passes without a
+            // bucket, and the key's next request tries again.
+            if !room {
+                return Take::Untracked;
             }
             self.order
                 .entry(team.clone())
@@ -383,16 +399,70 @@ impl Buckets {
                 .push_back(key.clone());
         }
         let (last, tokens) = self.map.entry(key).or_insert((now, burst as f64));
-        *tokens = (*tokens
-            + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
-            .min(burst as f64);
+        *tokens = refilled(*tokens, *last, now, rate, period, burst);
         *last = now;
         if *tokens < 1.0 {
-            return false;
+            return Take::Limited;
         }
         *tokens -= 1.0;
-        true
+        Take::Allowed
     }
+    // A cooling bucket would refuse its key's next request. Dropping it
+    // would reset the key to a full burst, so eviction skips it.
+    fn cooling(&self, key: &Key, now: Instant) -> bool {
+        let (_, _, _, _, _, rate, period, burst) = *key;
+        self.map
+            .get(key)
+            .is_some_and(|&(last, tokens)| refilled(tokens, last, now, rate, period, burst) < 1.0)
+    }
+    // Evict the team's oldest bucket that is not cooling, examining at most
+    // `budget` buckets. Returns whether one was evicted.
+    fn evict_from(&mut self, team: &str, budget: &mut usize, now: Instant) -> bool {
+        let Some(mut q) = self.order.remove(team) else {
+            return false;
+        };
+        let mut evicted = false;
+        let mut left = q.len();
+        while *budget > 0 && left > 0 {
+            *budget -= 1;
+            left -= 1;
+            let Some(old) = q.pop_front() else { break };
+            if self.cooling(&old, now) {
+                q.push_back(old);
+            } else {
+                self.map.remove(&old);
+                evicted = true;
+                break;
+            }
+        }
+        if q.is_empty() {
+            self.teams.retain(|t| t != team);
+        } else {
+            self.order.insert(team.to_string(), q);
+        }
+        evicted
+    }
+    // Global pressure: take teams round-robin, as before, and evict the
+    // first bucket that is not cooling, sharing one scan budget.
+    fn evict_any(&mut self, budget: &mut usize, now: Instant) -> bool {
+        for _ in 0..self.teams.len() {
+            let Some(team) = self.teams.pop_front() else {
+                break;
+            };
+            self.teams.push_back(team.clone());
+            if self.evict_from(&team, budget, now) {
+                return true;
+            }
+            if *budget == 0 {
+                break;
+            }
+        }
+        false
+    }
+}
+fn refilled(tokens: f64, last: Instant, now: Instant, rate: u32, period: u32, burst: u32) -> f64 {
+    (tokens + now.saturating_duration_since(last).as_secs_f64() * rate as f64 / period as f64)
+        .min(burst as f64)
 }
 // The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
 // count as IPv4, and IPv6 is masked to its /64 prefix, because one host
@@ -434,22 +504,32 @@ impl Engine {
                 {
                     continue;
                 }
-                if limit
-                    && self.buckets.lock().unwrap_or_else(|e| e.into_inner()).take(
-                        (
-                            team.into(),
-                            resource.into(),
-                            r.id.clone(),
-                            v.ip.map(rate_limit_ip),
-                            r.simulate,
-                            r.rate,
-                            r.period,
-                            r.burst,
-                        ),
-                        Instant::now(),
-                    )
-                {
-                    continue;
+                if limit {
+                    let key = (
+                        team.into(),
+                        resource.into(),
+                        r.id.clone(),
+                        v.ip.map(rate_limit_ip),
+                        r.simulate,
+                        r.rate,
+                        r.period,
+                        r.burst,
+                    );
+                    let taken = self
+                        .buckets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take(key, Instant::now());
+                    if taken == Take::Untracked {
+                        crate::metrics::registry().inc(
+                            "of_host_edge_rate_limit_untracked_total",
+                            &[("tenant_id", team)],
+                            1.0,
+                        );
+                    }
+                    if taken != Take::Limited {
+                        continue;
+                    }
                 }
                 let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
                 if events.len() < 512 {
@@ -539,11 +619,14 @@ mod tests {
             60,
             1,
         );
-        assert!(b.take(k.clone(), now));
-        assert!(!b.take(k.clone(), now));
-        assert!(b.take(k.clone(), now + std::time::Duration::from_secs(1)));
+        assert_eq!(b.take(k.clone(), now), Take::Allowed);
+        assert_eq!(b.take(k.clone(), now), Take::Limited);
+        assert_eq!(
+            b.take(k.clone(), now + std::time::Duration::from_secs(1)),
+            Take::Allowed
+        );
         k.1 = "other".into();
-        assert!(b.take(k, now));
+        assert_eq!(b.take(k, now), Take::Allowed);
     }
     #[test]
     fn edge_security_match_fields_and_unknowns() {
@@ -913,38 +996,130 @@ mod tests {
         assert_eq!(check(&engine, "203.0.113.10"), Some(429));
     }
 
+    fn bucket(team: &str, n: u32, burst: u32) -> Key {
+        (
+            team.into(),
+            "w".into(),
+            "r".into(),
+            Some(IpAddr::V4(n.into())),
+            false,
+            1,
+            60,
+            burst,
+        )
+    }
+
     #[test]
     fn edge_security_team_pressure_preserves_other_buckets() {
         let mut b = Buckets::default();
         let now = Instant::now();
-        let other: Key = (
-            "other".into(),
-            "w".into(),
-            "r".into(),
-            None,
-            false,
-            1,
-            60,
-            1,
-        );
-        assert!(b.take(other.clone(), now));
-        for n in 0..10002 {
-            assert!(b.take(
-                (
-                    "busy".into(),
-                    "w".into(),
-                    "r".into(),
-                    Some(IpAddr::V4(n.into())),
-                    false,
-                    1,
-                    60,
-                    1
-                ),
-                now
-            ));
+        let other = bucket("other", 0, 1);
+        assert_eq!(b.take(other.clone(), now), Take::Allowed);
+        for n in 0..10_002 {
+            assert_eq!(b.take(bucket("busy", n, 2), now), Take::Allowed);
         }
-        assert_eq!(b.map.len(), 10001);
-        assert!(!b.take(other, now));
+        assert_eq!(b.map.len(), 10_001);
+        assert_eq!(b.take(other, now), Take::Limited);
+    }
+
+    #[test]
+    fn edge_security_team_eviction_keeps_cooling_buckets() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        let limited = bucket("t", u32::MAX, 1);
+        assert_eq!(b.take(limited.clone(), now), Take::Allowed);
+        assert_eq!(b.take(limited.clone(), now), Take::Limited);
+        // Buckets with a token left fill the team's allocation and keep
+        // recycling each other; the cooling bucket stays.
+        for n in 0..10_050 {
+            assert_eq!(b.take(bucket("t", n, 2), now), Take::Allowed);
+        }
+        assert_eq!(b.map.len(), 10_000);
+        assert_eq!(b.take(limited, now), Take::Limited);
+    }
+
+    #[test]
+    fn edge_security_full_cooling_table_admits_new_keys_untracked() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        for n in 0..10_000 {
+            assert_eq!(b.take(bucket("t", n, 1), now), Take::Allowed);
+        }
+        // No bucket can be recycled without ending a cooldown early, so a
+        // new key passes without one, every time, and the table is unchanged.
+        let new = bucket("t", 10_000, 1);
+        for _ in 0..3 {
+            assert_eq!(b.take(new.clone(), now), Take::Untracked);
+        }
+        assert_eq!(b.map.len(), 10_000);
+        for n in 0..10_000 {
+            assert_eq!(b.take(bucket("t", n, 1), now), Take::Limited);
+        }
+        // Once cooldowns end, the key gets a bucket and is limited by it.
+        let later = now + std::time::Duration::from_secs(60);
+        assert_eq!(b.take(new.clone(), later), Take::Allowed);
+        assert_eq!(b.take(new, later), Take::Limited);
+        assert_eq!(b.map.len(), 10_000);
+    }
+
+    #[test]
+    fn edge_security_global_eviction_keeps_cooling_buckets() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        let limited = bucket("a", u32::MAX, 1);
+        assert_eq!(b.take(limited.clone(), now), Take::Allowed);
+        assert_eq!(b.take(limited.clone(), now), Take::Limited);
+        for n in 0..100_100u32 {
+            let team = format!("b{}", n % 11);
+            assert_eq!(b.take(bucket(&team, n, 2), now), Take::Allowed);
+        }
+        assert_eq!(b.map.len(), 100_000);
+        assert_eq!(b.take(limited, now), Take::Limited);
+    }
+
+    #[test]
+    fn edge_security_untracked_requests_pass_and_are_counted() {
+        let team = "edge-untracked-metric-team";
+        let engine = Engine::default();
+        let mut policy = string_rule(Action::Limit, Field::Path, Op::Prefix, "/");
+        (policy.rules[0].rate, policy.rules[0].period) = (1, 3600);
+        let policy = Compiled::new(&policy).unwrap();
+        let target = RouteTarget::Worker(crate::route::WorkerRoute {
+            tenant_id: team.into(),
+            worker_id: "w".into(),
+            ..Default::default()
+        });
+        let req = request("/");
+        let check = |n: u32| {
+            let ip = Some(IpAddr::V4(n.into()));
+            engine.check(
+                &policy,
+                &target,
+                Visitor::new(ip, None, None, "app.example.com", &req),
+            )
+        };
+        let counted = || {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("of_host_edge_rate_limit_untracked_total{") && l.contains(team)
+                })
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .sum::<f64>()
+        };
+        for n in 0..10_000 {
+            assert_eq!(check(n), None);
+        }
+        assert_eq!(counted(), 0.0);
+        assert_eq!(check(10_000), None);
+        assert_eq!(check(10_000), None);
+        assert_eq!(counted(), 2.0);
+        // Tracked addresses stay limited and are not counted.
+        assert_eq!(check(0), Some(429));
+        assert_eq!(counted(), 2.0);
+        // Passing without a bucket is not a rule hit.
+        assert_eq!(engine.drain().len(), 1);
     }
 
     #[test]
