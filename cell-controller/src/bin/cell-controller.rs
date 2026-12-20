@@ -381,6 +381,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // unconditionally on; pre-W7 cells keep `deny_unknown_fields`
         // rejecting the field, and the control plane gates on this bit.
         workflows_cross_worker: true,
+        workflows_queue_admission: cell_controller::prod::workflow_backend_present(&config.pods),
         storage_purge: storage_purge_exec.is_some(),
         cache_purge: cache_purge_exec.is_some(),
         vectorize_purge: storage_purge_exec

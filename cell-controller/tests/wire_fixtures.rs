@@ -587,6 +587,7 @@ fn desired_ack_fixture() {
             d1_cell_ops: true,
             d1_transfer: false,
             workflows_cross_worker: true,
+            workflows_queue_admission: true,
             storage_purge: true,
             cache: true,
             cache_purge: false,
@@ -925,6 +926,36 @@ fn queue_message_retention_capability_is_optional_and_has_the_control_plane_wire
                 case["emits"].as_bool().unwrap()
             );
             assert!(wire.get("queue_message_retention").is_none());
+        }
+    }
+}
+
+#[test]
+fn workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-workflows-queue-admission-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(
+                caps.workflows_queue_admission,
+                case["value"].as_bool().unwrap()
+            );
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("workflowsQueueAdmission").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("workflows_queue_admission").is_none());
         }
     }
 }

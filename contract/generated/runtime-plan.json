@@ -168,6 +168,89 @@
       ]
     },
     {
+      "file": "runtime-ack-workflows-queue-admission-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.workflowsQueueAdmission",
+      "version": 1,
+      "owner": "workflows",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "workflowsQueueAdmission": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-live-metrics.v1.json",
       "schemaVersion": 1,
       "id": "runtime.metrics.live-state",
@@ -5316,6 +5399,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.workflowsQueueAdmission.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.workflowsQueueAdmission.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "workflowsQueueAdmission": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#workflows_queue_admission_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "workflows",
+      "status": "supported"
+    },
+    {
       "id": "runtime.binding.deliveryDelaySeconds.-1",
       "kind": "config-field-input",
       "layer": "rust-unit",
@@ -6471,5 +6692,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "7600e2bbca19c8f34eb666a322404fbb34c73d0a89e58f3e82b7aba42c9f9dd9"
+  "planDigest": "c5d677bf1f88fb8af01cda168c2de46cf93edb037741760fee0a9110d803dbf4"
 }
