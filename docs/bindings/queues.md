@@ -175,13 +175,13 @@ of queues stats <name|queue-id>
 
 The runtime metric `messageRetentionMs` is the effective retention in
 milliseconds. Standalone operators can read it with
-`of queue-metrics --root <dir> --queue-name <name> --json`. Control-plane
-queue settings currently expose `deliveryDelaySeconds` only; that value does
-not extend retention. Control-plane retention mutation/stats and migration
+`of queue-metrics --root <dir> --queue-name <name> --json`. The control-plane
+CLI update command currently exposes `deliveryDelaySeconds` only; that value
+does not extend retention. Control-plane retention mutation/stats and migration
 validation are gated on the cell advertising `queueMessageRetention` and must
 fail closed otherwise.
 
-For that gated rollout, the cell-op kind is `QUEUE_CONFIG`. Its payload
+For that gated path, the cell-op kind is `QUEUE_CONFIG`. Its payload
 carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
 the executor adds the operation id as the wire `requestId` and posts to the
 of-sql `/queues/{id}/configure` operation. The wire operation requires the
