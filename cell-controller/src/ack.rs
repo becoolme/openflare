@@ -191,6 +191,13 @@ pub struct AckCapabilities {
     /// `deny_unknown_fields`. Omitted while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_delivery_delay: bool,
+    /// Queue message retention configuration is understood by this
+    /// generation's of-sql queue backend. The control plane only sends
+    /// `QUEUE_CONFIG` retention operations to cells that claim it.
+    /// Omitted while false; an older control plane strips the unknown
+    /// capability key rather than rejecting the ack (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_message_retention: bool,
     /// `workerLoader` bindings render to the pinned fork's
     /// `workerLoader = (maxWorkers=N)` capnp — a cell on an older
     /// workerd pin would fail to parse the whole worker config, so the

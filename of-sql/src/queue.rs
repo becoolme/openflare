@@ -22,6 +22,12 @@ use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 
+mod retention;
+use retention::{
+    message_retention_ms_of, purge_expired, purge_http_retention, purge_http_transfers,
+    retention_cutoff, retention_cutoff_for,
+};
+
 /// Decimal limits consistent with the miniflare broker (B:50,82,379 verified).
 pub const MSG_MAX_BYTES: usize = 128_000;
 pub const BATCH_MAX_MSGS: usize = 100;
@@ -39,10 +45,13 @@ pub const LEASE_TTL_MAX_MS: i64 = 43_200_000;
 pub const MSG_ID_MAX: usize = 128;
 /// Per-call settlement cap for ack/retry/dead_letter (looser than the batch cap, covering multiple claims).
 pub const SETTLE_MAX: usize = 1_000;
-/// Cloudflare-compatible maximum message retention: four days from enqueue;
-/// dead-letter rows use the same bound from `dead_at`. Expired rows are purged
-/// lazily by queue operations (there is no separate queue storage sweeper).
-pub const MESSAGE_RETENTION_MS: i64 = 4 * 24 * 60 * 60 * 1000;
+/// Cloudflare's default message retention: four days from enqueue.
+/// Dead-letter rows use the same duration from `dead_at`. Queues written
+/// before configurable retention keep this default.
+pub const MESSAGE_RETENTION_DEFAULT_MS: i64 = 4 * 24 * 60 * 60 * 1000;
+/// Cloudflare queue retention bounds: 60 seconds through 14 days.
+pub const MESSAGE_RETENTION_MIN_MS: i64 = 60 * 1000;
+pub const MESSAGE_RETENTION_MAX_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 /// Bounded lazy purge per queue operation: retention must never turn one
 /// request into an unbounded table scan/delete. Read paths still filter by
 /// the cutoff, so a larger expired backlog is not visible or delivered.
@@ -139,6 +148,10 @@ pub struct QueueMetrics {
     /// T37b-r4: row count of the `_of_q_dead` audit table (total dead-lettered/dropped).
     #[serde(default)]
     pub dead_count: i64,
+    /// Effective per-queue retention policy in milliseconds. This is operational
+    /// metadata, not part of the producer-facing Cloudflare metrics shape.
+    #[serde(default)]
+    pub message_retention_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -928,8 +941,10 @@ pub trait QueueBackend: Send + Sync {
         now_ms: i64,
     ) -> Result<u32, QueueError>;
     /// `{backlogCount, backlogBytes, oldestMessageTimestampMs,
-    /// visibleCount, inFlightCount, delayedCount, deadCount}` (T37b-r4
-    /// visibility split; now is injected with the same clock semantics as other ops).
+    /// visibleCount, inFlightCount, delayedCount, deadCount,
+    /// messageRetentionMs}` (T37b-r4 visibility split plus the effective
+    /// operational retention policy; now is injected with the same clock
+    /// semantics as other ops).
     async fn metrics(&self, queue: &QueueId, now_ms: i64) -> Result<QueueMetrics, QueueError>;
     /// Cheap read-only probe for the dispatcher: number of messages the next
     /// `claim` could take right now. It mirrors the claim selection predicate
@@ -1147,7 +1162,7 @@ impl SqliteQueueBackend {
                     [], |row| row.get(0)
                 ).unwrap_or(3);
                 tx.execute("INSERT OR IGNORE INTO _of_q_http_outbox SELECT id,?1 FROM _of_q_messages WHERE \
-                    attempts>?2 AND (lease_id IS NULL OR lease_expiry<=?3) AND created_at>?4 LIMIT 100",params![target,limit,now,retention_cutoff(now)])?;
+                    attempts>?2 AND (lease_id IS NULL OR lease_expiry<=?3) AND created_at>?4 LIMIT 100",params![target,limit,now,retention_cutoff(tx, now)?])?;
             }
             Ok(())
         }).await?;
@@ -1424,7 +1439,7 @@ fn http_transaction(
             }
             let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at),lease_id FROM _of_q_messages WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) AND visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
             let candidates = st
-                .query_map(params![now, max as i64, retention_cutoff(now)], |r| {
+                .query_map(params![now, max as i64, retention_cutoff(tx, now)?], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Vec<u8>>(1)?,
@@ -1513,14 +1528,14 @@ fn http_transaction(
                 Some(counters) => {
                     let expired: i64 = tx.query_row(
                         "SELECT COUNT(*) FROM _of_q_messages WHERE created_at<=?1",
-                        [retention_cutoff(now)],
+                        [retention_cutoff(tx, now)?],
                         |r| r.get(0),
                     )?;
                     (counters.msg_count - expired).max(0)
                 }
                 None => tx.query_row(
                     "SELECT COUNT(*) FROM _of_q_messages WHERE created_at>?1",
-                    params![retention_cutoff(now)],
+                    params![retention_cutoff(tx, now)?],
                     |r| r.get(0),
                 )?,
             };
@@ -1591,7 +1606,7 @@ fn http_transaction(
     Ok(result)
 }
 
-fn validate_msg_id(id: &str) -> Result<(), QueueError> {
+pub(crate) fn validate_msg_id(id: &str) -> Result<(), QueueError> {
     if id.is_empty() || id.len() > MSG_ID_MAX || !id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(QueueError::InvalidInput(
             "message id must be 1-128 printable non-space ASCII".into(),
@@ -1640,83 +1655,6 @@ fn validate_msgs(msgs: &[IncomingMsg], now_ms: i64) -> Result<(), QueueError> {
     }
     if total > BATCH_MAX_BYTES {
         return Err(QueueError::TooLarge);
-    }
-    Ok(())
-}
-
-fn retention_cutoff(now_ms: i64) -> i64 {
-    now_ms.saturating_sub(MESSAGE_RETENTION_MS)
-}
-
-fn purge_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
-    let cutoff = retention_cutoff(now_ms);
-    tx.execute(
-        "DELETE FROM _of_q_messages WHERE id IN \
-           (SELECT id FROM _of_q_messages WHERE created_at <= ?1 \
-            ORDER BY created_at LIMIT ?2)",
-        rusqlite::params![cutoff, PURGE_BATCH as i64],
-    )
-    .map_err(EngineError::Sqlite)?;
-    tx.execute(
-        "DELETE FROM _of_q_dead WHERE id IN \
-           (SELECT id FROM _of_q_dead WHERE dead_at <= ?1 \
-            ORDER BY dead_at LIMIT ?2)",
-        rusqlite::params![cutoff, PURGE_BATCH as i64],
-    )
-    .map_err(EngineError::Sqlite)?;
-    purge_http_transfers(tx, now_ms)?;
-    Ok(())
-}
-
-/// Bounded expiry of DLQ transfer receipts (issue #972). Receipts live on
-/// the *target* queue and were previously purged only when the target
-/// itself ran an HTTP pull operation; a target consumed through the normal
-/// dispatcher claim path accumulated one permanent receipt per forwarded
-/// message. `purge_expired` (send/claim/metrics) and the settlement paths
-/// now run this batch alongside message retention, using the same retention
-/// cutoff and batch bound. The receipt must outlive the forwarded message's
-/// retention window so a racing duplicate forwarder cannot re-enqueue a
-/// consumed message (see `forward_http_dead_letters`).
-fn purge_http_transfers(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
-    if !queue_table_exists(tx, "_of_q_http_transfers")? {
-        return Ok(());
-    }
-    tx.execute(
-        "DELETE FROM _of_q_http_transfers WHERE id IN \
-           (SELECT id FROM _of_q_http_transfers WHERE created_at <= ?1 \
-            ORDER BY created_at,id LIMIT ?2)",
-        params![retention_cutoff(now_ms), PURGE_BATCH as i64],
-    )
-    .map_err(EngineError::Sqlite)?;
-    Ok(())
-}
-
-/// HTTP replay state uses the same lazy retention rule as messages. Every
-/// delete statement selects at most `PURGE_BATCH` rows through the retention
-/// indexes, and the fixed round count keeps the total work of one request
-/// bounded. A larger expired backlog is removed over later operations instead
-/// of turning one request into a table-wide scan/delete.
-fn purge_http_retention(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
-    let cutoff = retention_cutoff(now_ms);
-    for delete in [
-        "DELETE FROM _of_q_http_results WHERE id IN \
-           (SELECT id FROM _of_q_http_results WHERE created_at <= ?1 \
-            ORDER BY created_at,id LIMIT ?2)",
-        "DELETE FROM _of_q_http_receipts WHERE receipt IN \
-           (SELECT receipt FROM _of_q_http_receipts WHERE expires_at <= ?1 \
-            ORDER BY expires_at,receipt LIMIT ?2)",
-        "DELETE FROM _of_q_http_transfers WHERE id IN \
-           (SELECT id FROM _of_q_http_transfers WHERE created_at <= ?1 \
-            ORDER BY created_at,id LIMIT ?2)",
-    ] {
-        for _ in 0..HTTP_PURGE_ROUNDS_PER_OP {
-            let deleted = tx
-                .execute(delete, params![cutoff, PURGE_BATCH as i64])
-                .map_err(EngineError::Sqlite)?;
-            if deleted < PURGE_BATCH {
-                break;
-            }
-        }
     }
     Ok(())
 }
@@ -1873,7 +1811,8 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     // the stored clock, which `adjusted_counters` then advances.
     purge_expired(tx, now_ms)?;
     let counters = adjusted_counters(tx, now_ms)?.expect("counters checked above");
-    let cutoff = retention_cutoff(now_ms);
+    let retention_ms = message_retention_ms_of(tx)?;
+    let cutoff = retention_cutoff_for(now_ms, retention_ms);
     // Retained-window adjustment: the counters classify every present row,
     // including expired rows the bounded purge above could not drain yet.
     // Subtract the expired prefix only -- an indexed range over
@@ -1916,6 +1855,7 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
         in_flight_count: (counters.inflight_count - exp_inflight).max(0),
         delayed_count: (counters.delayed_count - exp_delayed).max(0),
         dead_count: (counters.dead_count - dead_expired).max(0),
+        message_retention_ms: retention_ms,
     })
 }
 
@@ -1926,7 +1866,8 @@ fn metrics_of_scan(
     now_ms: i64,
 ) -> Result<QueueMetrics, EngineError> {
     purge_expired(tx, now_ms)?;
-    let cutoff = retention_cutoff(now_ms);
+    let retention_ms = message_retention_ms_of(tx)?;
+    let cutoff = retention_cutoff_for(now_ms, retention_ms);
     let (backlog_count, backlog_bytes, oldest): (i64, i64, Option<i64>) = tx
         .query_row(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), MIN(created_at) \
@@ -1967,6 +1908,7 @@ fn metrics_of_scan(
         in_flight_count: in_flight,
         delayed_count: delayed,
         dead_count: dead,
+        message_retention_ms: retention_ms,
     })
 }
 
@@ -2038,7 +1980,7 @@ fn http_dlq_sweep_needed_of(
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM _of_q_messages WHERE \
              attempts>?1 AND (lease_id IS NULL OR lease_expiry<=?2) AND created_at>?3)",
-            params![limit, now_ms, retention_cutoff(now_ms)],
+            params![limit, now_ms, retention_cutoff(tx, now_ms)?],
             |r| r.get(0),
         )
         .map_err(EngineError::Sqlite)?;
@@ -2073,7 +2015,7 @@ fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, Engine
     // HTTP-outbox rows, all indexed range counts. The probe stays
     // read-only: `adjusted_counters` applies time transitions in memory.
     if let Some(counters) = adjusted_counters(tx, now_ms)? {
-        let cutoff = retention_cutoff(now_ms);
+        let cutoff = retention_cutoff(tx, now_ms)?;
         let expired_visible: i64 = tx.query_row(
             "SELECT COUNT(*) FROM _of_q_messages WHERE created_at<=?2 \
              AND visible_at<=?1 AND (lease_id IS NULL OR lease_expiry<=?1)",
@@ -2107,7 +2049,9 @@ fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, Engine
            AND (lease_id IS NULL OR lease_expiry<=?1)"
     };
     let n: i64 = tx
-        .query_row(sql, params![now_ms, retention_cutoff(now_ms)], |r| r.get(0))
+        .query_row(sql, params![now_ms, retention_cutoff(tx, now_ms)?], |r| {
+            r.get(0)
+        })
         .map_err(EngineError::Sqlite)?;
     Ok(n.max(0) as u64)
 }
@@ -2275,7 +2219,13 @@ impl QueueBackend for SqliteQueueBackend {
             )?;
             let candidates = st
                 .query_map(
-                    params![lid, expiry, now_ms, max as i64, retention_cutoff(now_ms)],
+                    params![
+                        lid,
+                        expiry,
+                        now_ms,
+                        max as i64,
+                        retention_cutoff(tx, now_ms)?
+                    ],
                     |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -2797,7 +2747,7 @@ mod http_retention_tests {
         // Past the retention window the receipt (created at the forward,
         // now+1000) is expired; the target never runs an HTTP operation,
         // so this plain send is what must purge it.
-        let later = now + 1000 + MESSAGE_RETENTION_MS;
+        let later = now + 1000 + MESSAGE_RETENTION_DEFAULT_MS;
         be.send(&target, &[msg("fresh")], later).await.unwrap();
         assert_eq!(
             transfer_count(&be, &target).await,
@@ -3679,7 +3629,7 @@ mod counters_tests {
         let m = be.metrics(&q, now).await.unwrap();
         assert_eq!(m.backlog_count, 2_101);
         assert_eq!(m.backlog_bytes, 2_101 * 4);
-        let later = now + MESSAGE_RETENTION_MS;
+        let later = now + MESSAGE_RETENTION_DEFAULT_MS;
         let m = be.metrics(&q, later).await.unwrap();
         assert_eq!(m.backlog_count, 0, "expired rows must not be counted");
         assert_eq!(m.backlog_bytes, 0);
