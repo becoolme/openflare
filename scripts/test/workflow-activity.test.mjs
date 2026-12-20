@@ -9,6 +9,7 @@ assert.ok(start > 0 && end > start)
 const Activity = vm.runInNewContext(`(class { ${source.slice(start, end)} })`, {
   ENGINE_STATUS_KEY: 'ENGINE_STATUS',
   OF_ADMISSION_MODE_KEY: 'OF_ADMISSION_MODE',
+  OF_DEFERRED_ADMISSION_ALARM_MS: 30000,
   ABORT_REASONS: { USER_TERMINATE: 'user terminate' },
   ofQueuedAdmission: value => value === 'queue',
   setTimeout,
@@ -180,4 +181,68 @@ test('workflow.admission.missing-persisted-mode-keeps-legacy-reject-semantics', 
   await instance.ofLoadAdmissionMode()
   assert.equal(instance.ofAdmissionMode, 'reject')
   assert.equal(instance.ofUsesQueuedAdmission(), false)
+})
+
+test('workflow.admission.deferred-instance-keeps-a-durable-alarm', async () => {
+  const alarmStart = source.lastIndexOf('  async alarm() {')
+  const alarmEnd = source.indexOf('  /**', alarmStart)
+  assert.ok(alarmStart > end && alarmEnd > alarmStart)
+  const alarmSource = source.slice(alarmStart, alarmEnd)
+    .replaceAll('this.#resumeFromStorageIfNeeded', 'this.resumeFromStorageIfNeeded')
+  const DeferredEngine = vm.runInNewContext(`(class extends Activity { ${alarmSource} })`, {
+    Activity,
+    OF_CONCURRENCY_RELEASE_PENDING: 'RELEASE_PENDING',
+    OF_RETENTION_AT: 'RETENTION_AT',
+  })
+  let alarm = null, state = 'waiting', resumes = 0
+  const instance = new DeferredEngine()
+  instance.ctx = {
+    waitUntil() {},
+    storage: {
+      get: async () => undefined,
+      getAlarm: async () => alarm,
+      setAlarm: async at => { alarm = at },
+    },
+  }
+  instance.env = {
+    COORDINATOR: { idFromName: () => 'workflow', get: () => ({ reacquire: async () => state }) },
+  }
+  instance.ofAdmissionMode = 'queue'
+  instance.resumeFromStorageIfNeeded = async () => { resumes += 1 }
+  instance.priorityQueue = {
+    popPastEntries() {},
+    handleNextAlarm: async () => { alarm = null },
+  }
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
+  const admitted = instance.ofWaitForConcurrencyAdmission('instance-a')
+  await tick()
+  assert.ok(alarm > Date.now(), 'deferral arms a durable alarm')
+
+  // An earlier alarm (a nearer sleep or retry) must not be pushed back.
+  const earlier = Date.now() + 10
+  alarm = earlier
+  instance.ofNotifyAdmission()
+  await tick()
+  assert.equal(alarm, earlier)
+
+  // Delivery resumes the engine and stays armed while still deferred.
+  alarm = null
+  await instance.alarm()
+  assert.equal(resumes, 1)
+  assert.ok(alarm > Date.now())
+
+  // Once queued, the coordinator owns the wakeup again.
+  state = 'queued'
+  alarm = null
+  instance.ofNotifyAdmission()
+  await tick()
+  assert.equal(alarm, null)
+  await instance.alarm()
+  assert.equal(alarm, null)
+
+  state = 'active'
+  instance.ofNotifyAdmission()
+  await admitted
+  assert.equal(instance.ofAdmissionDeferred, false)
 })

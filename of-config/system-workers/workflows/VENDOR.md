@@ -96,7 +96,9 @@ pending outside step execution (`step.sleep`, a retry delay, or
 the coordinator: it reacquires immediately when capacity is free, otherwise
 enters the FIFO scheduler only if another queued row fits under the depth
 bound. A waking instance that finds the bound full stays in `waiting` and
-retries through its admission wait loop until room opens, so it is never
+retries through its admission wait loop until room opens. While deferred it
+keeps an engine alarm armed, because the coordinator only wakes queued rows;
+a process restart therefore still resumes it. It is never
 rejected and waking waves cannot grow queued rows past the bound while new
 creates keep sharing the same bounded queue. Engine init/replay makes the
 same atomic reacquire check before invoking
