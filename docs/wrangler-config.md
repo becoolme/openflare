@@ -185,10 +185,18 @@ of check --config-sandbox=worker ./worker
 (`OF_WORKERD_BIN`) and fails closed without one. It evaluates both
 `cloudflare.config.*` and `wrangler.config.ts` / `wrangler.config.js`.
 Static wrangler files are parsed as before because they are not
-executable configuration. The sandbox uses the separate
-`scripts/load-cloudflare-config-worker.mjs` driver, which is not embedded
-yet: a single-file install must provide it in a `scripts/` directory beside
-the executable or point `OF_CF_CONFIG_SANDBOX_LOADER` at a copy.
+executable configuration.
+
+`of` binaries embed, at build time, the exact worker-sandbox driver and
+its two shim modules. They are materialized together as a
+content-addressed private cache tree, so a single-file install or upgrade
+needs neither a source checkout nor separately installed companion
+scripts, and one component cannot be paired with another version by
+accident. `OF_CF_CONFIG_SANDBOX_LOADER` remains as an explicit
+development override. `@cloudflare/config` is still a project dependency
+for `cloudflare.config.*`: both bundling and trusted-side validation
+resolve it from the worker project, never from the embedded driver's
+cache location.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
@@ -520,6 +528,11 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   is embedded in `of`, content-addressed by exact bytes, and resolves
   `@cloudflare/config` upward from the project config. Fresh installs and
   upgrades no longer depend on a checkout or companion script in that mode.
+- 2026-12-19: the `--config-sandbox=worker` driver and its two shims are
+  embedded in `of` and materialized as one content-addressed tree, so
+  single-file installs no longer depend on companion scripts.
+  `@cloudflare/config` resolution for that mode is anchored at the worker
+  project rather than the driver's cache location.
 - 2026-12-17: split migration classification into CLI build effects,
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute

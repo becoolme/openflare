@@ -60,11 +60,11 @@ import {
   writeSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
+import moduleApi, { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIM = join(HERE, "shims/cloudflare-config-public.mjs");
@@ -105,6 +105,100 @@ const ENV_ALLOW = [
   "COMSPEC",
   "PATHEXT",
 ];
+
+// ── project package resolution ─────────────────────────────────────────
+
+function packageName(specifier) {
+  const parts = specifier.split("/");
+  return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+}
+
+function findProjectPackageJson(specifier, projectDir) {
+  const base = pathToFileURL(join(projectDir, "of-config-sandbox-resolve.js")).href;
+  if (typeof moduleApi.findPackageJSON === "function") {
+    try {
+      const found = moduleApi.findPackageJSON(specifier, base);
+      if (found) return found;
+    } catch {
+      // Fall back to the explicit node_modules walk below.
+    }
+  }
+  const name = packageName(specifier);
+  for (let dir = projectDir; ;) {
+    const candidate = join(dir, "node_modules", name, "package.json");
+    if (existsSync(candidate)) return candidate;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+function resolveConditionalExport(target) {
+  if (typeof target === "string") return target;
+  if (Array.isArray(target)) {
+    for (const entry of target) {
+      const resolved = resolveConditionalExport(entry);
+      if (resolved) return resolved;
+    }
+    return undefined;
+  }
+  if (!target || typeof target !== "object") return undefined;
+  for (const [condition, value] of Object.entries(target)) {
+    if (condition !== "node" && condition !== "import" && condition !== "default") continue;
+    const resolved = resolveConditionalExport(value);
+    if (resolved) return resolved;
+  }
+  return undefined;
+}
+
+function resolveExportsTarget(exportsValue, subpath) {
+  if (exportsValue === undefined || exportsValue === null) return undefined;
+  if (
+    subpath === "." &&
+    (typeof exportsValue === "string" ||
+      Array.isArray(exportsValue) ||
+      !Object.keys(exportsValue).some((key) => key.startsWith(".")))
+  ) {
+    return resolveConditionalExport(exportsValue);
+  }
+  if (typeof exportsValue !== "object" || Array.isArray(exportsValue)) return undefined;
+  return resolveConditionalExport(exportsValue[subpath]);
+}
+
+/**
+ * Resolve an ESM package entry as though imported from the worker project.
+ * `createRequire` cannot be used here: package exports may only carry the
+ * `import` condition, which require-resolution correctly rejects.
+ */
+function resolveProjectModule(projectDir, specifier) {
+  try {
+    const name = packageName(specifier);
+    const rest = specifier.slice(name.length);
+    const subpath = rest === "" ? "." : `.${rest}`;
+    const packageJson = findProjectPackageJson(specifier, projectDir);
+    if (!packageJson) throw new Error("package not found in the project node_modules chain");
+    const packageDir = dirname(packageJson);
+    const pkg = JSON.parse(readFileSync(packageJson, "utf8"));
+    let target = resolveExportsTarget(pkg.exports, subpath);
+    if (target === undefined && pkg.exports === undefined && subpath === ".") {
+      target = typeof pkg.main === "string" ? pkg.main : "./index.js";
+    }
+    if (typeof target !== "string" || !target.startsWith("./") || target.includes("*")) {
+      throw new Error(`unsupported package exports target for ${subpath}`);
+    }
+    const packageReal = realpathSync(packageDir);
+    const targetReal = realpathSync(resolve(packageDir, target));
+    const outside = relative(packageReal, targetReal);
+    if (outside === ".." || outside.startsWith(`..${sep}`) || isAbsolute(outside)) {
+      throw new Error(`package exports target escapes the package for ${subpath}`);
+    }
+    return targetReal;
+  } catch (e) {
+    throw new Error(
+      `${specifier} is not resolvable from the worker project (${e?.code ?? e?.message ?? "error"})`,
+    );
+  }
+}
 
 // ── stderr contract ────────────────────────────────────────────────────
 
@@ -356,6 +450,7 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
         ? { "wrangler$": WRANGLER_SHIM }
         : {
             "@cloudflare/config$": SHIM,
+            "@cloudflare/config/public$": resolveProjectModule(projectDir, "@cloudflare/config/public"),
             ...cfWorkerAliases(source, projectDir, workDir),
           };
   } catch (e) {
@@ -373,6 +468,7 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
   const res = await run(bundler, [], {
     input: JSON.stringify(spec),
     timeoutMs: BUNDLE_TIMEOUT_MS,
+    cwd: projectDir,
   });
   const tookMs = ms(started);
   if (res.timedOut) {
@@ -444,11 +540,21 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
   // dependencies for cache/reload purposes. Files imported from a sibling
   // directory stay in the list (the Node loader tracks them too).
   const workDirReal = realpathSync(workDir);
+  const helperShims = new Set();
+  for (const shim of [SHIM, WRANGLER_SHIM]) {
+    helperShims.add(shim);
+    try {
+      helperShims.add(realpathSync(shim));
+    } catch {
+      // An override driver is not required to carry the stock shims.
+    }
+  }
   const deps = [
     ...new Set(
       dependencies.filter(
         (d) =>
           !d.includes("/node_modules/") &&
+          !helperShims.has(d) &&
           !d.startsWith(`${workDirReal}/`) &&
           !d.startsWith(`${workDir}/`),
       ),
@@ -886,15 +992,25 @@ function projectIssues(issues) {
   return projected;
 }
 
-async function trustedConvert(config, workerIssues) {
-  let api;
+async function trustedConvert(config, workerIssues, projectDir) {
+  let entry;
   try {
-    api = await import("@cloudflare/config");
+    entry = resolveProjectModule(projectDir, "@cloudflare/config");
   } catch (e) {
     return {
       ok: false,
       code: "OF_CONFIG_LOADER_FAILED",
-      message: `@cloudflare/config is not resolvable next to the sandbox driver (${e?.code ?? e?.message ?? "import failed"})`,
+      message: e?.message ?? "@cloudflare/config is not resolvable from the worker project",
+    };
+  }
+  let api;
+  try {
+    api = await import(pathToFileURL(entry).href);
+  } catch (e) {
+    return {
+      ok: false,
+      code: "OF_CONFIG_LOADER_FAILED",
+      message: `@cloudflare/config resolved from the worker project but could not be loaded (${e?.code ?? e?.message ?? "import failed"})`,
     };
   }
   const issues = Array.isArray(workerIssues) ? [...workerIssues] : [];
@@ -1071,7 +1187,7 @@ async function main() {
       }
       raw = payload.config;
     } else {
-      const converted = await trustedConvert(payload.config, payload.issues);
+      const converted = await trustedConvert(payload.config, payload.issues, projectDir);
       if (!converted.ok) {
         if (converted.code === "OF_CONFIG_INVALID") {
           emitError("OF_CONFIG_INVALID", converted.message, { issues: converted.issues });

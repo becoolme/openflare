@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 use of_local::{load_cf_project_config, ConfigSandbox, MetaSource};
 
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
+
 const COMPAT: &str = "2026-09-17";
 
 fn repo_root() -> PathBuf {
@@ -164,13 +167,14 @@ fn spawn_of_check_worker(dir: &Path, tmp: &Path) -> std::process::Child {
 }
 
 /// Every entry under the private temp root. The driver creates exactly one
-/// `of-cfg-sandbox-*` dir per run and removes it, so anything left (of any
-/// name) is residue.
+/// `of-cfg-sandbox-*` dir per run and removes it, so anything left other
+/// than the persistent embedded-resource cache is residue.
 fn leftover_workdirs(root: &Path) -> Vec<String> {
     let mut names = match std::fs::read_dir(root) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("openflare-"))
             .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
@@ -357,6 +361,146 @@ fn of_check_and_dry_run_accept_the_sandbox_flag() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("OF_CONFIG_LOADER_FAILED"), "{stderr}");
     assert!(stderr.contains("workerd"), "{stderr}");
+}
+
+#[test]
+fn sandbox_loader_override_wins_over_embedded_driver() {
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("project");
+    write_project_files(
+        &project_dir,
+        &[
+            (
+                "wrangler.config.js",
+                "export default { name: \"override-probe\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
+            ),
+            ("src.js", "export default {};\n"),
+        ],
+    );
+
+    // The double proves which driver ran. It speaks the loader stdout
+    // contract directly, so neither workerd nor the embedded driver is
+    // needed for this regression.
+    let marker = root.path().join("override-loader-called");
+    let marker_js = serde_json::to_string(&marker.to_string_lossy().into_owned()).unwrap();
+    let loader = root.path().join("override-loader.mjs");
+    std::fs::write(
+        &loader,
+        format!(
+            "import {{ appendFileSync }} from \"node:fs\";\n\
+             appendFileSync({marker_js}, \"called\\n\");\n\
+             process.stdout.write(JSON.stringify({{ raw: {{ name: \"override-probe\", main: \"./src.js\", compatibility_date: \"2025-01-01\" }}, dependencies: [] }}) + \"\\n\");\n"
+        ),
+    )
+    .unwrap();
+
+    let workerd = root.path().join("fake-workerd");
+    std::fs::write(&workerd, "not used by the override\n").unwrap();
+    let bundler = root.path().join("fake-bundler");
+    write_executable::write_executable_script(
+        &bundler,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"ok":{"main_source":"export default {}","chunks":[],"externals":[]}}'
+"#,
+        0o700,
+    );
+
+    // A relative override is resolved before the child changes cwd to the
+    // worker project.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .args([
+            "check",
+            "--json",
+            "--config-sandbox=worker",
+            project_dir.to_str().unwrap(),
+        ])
+        .current_dir(root.path())
+        .env("OF_CF_CONFIG_SANDBOX_LOADER", "override-loader.mjs")
+        .env("OF_WORKERD_BIN", &workerd)
+        .env("OF_BUNDLER", &bundler)
+        .env("HOME", root.path())
+        .output()
+        .expect("spawn of");
+    assert!(
+        out.status.success(),
+        "of check with loader override failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "called\n",
+        "the explicit loader override did not run"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn copied_single_file_binary_uses_embedded_worker_sandbox_tree() {
+    if !require_workerd("copied_single_file_binary_uses_embedded_worker_sandbox_tree") {
+        return;
+    }
+    let install_dir = tempfile::tempdir().unwrap();
+    let copied = install_dir.path().join("of-copied");
+    std::fs::copy(env!("CARGO_BIN_EXE_of"), &copied).unwrap();
+    assert!(copied.is_file());
+
+    let cf_project = project(&[
+        (
+            "cloudflare.config.ts",
+            r#"import { defineConfig } from "@cloudflare/config";
+import * as entrypoint from "./src/index.js" with { type: "cf-worker" };
+export default defineConfig({
+  worker: { name: "embedded-single-cf", compatibilityDate: "2026-09-17", entrypoint },
+});
+"#,
+        ),
+        ("src/index.js", "export default {};\n"),
+    ]);
+    let wrangler_project = wrangler_project(&[
+        (
+            "wrangler.config.ts",
+            "export default { name: \"embedded-single-wrangler\", main: \"./src.js\", compatibility_date: \"2026-09-17\" };\n",
+        ),
+        ("src.js", "export default {};\n"),
+    ]);
+
+    // The copied binary's own directory and cwd contain no helper scripts.
+    // Successful evaluation therefore exercises the embedded driver and the
+    // shims materialized next to it, not files resolved from a checkout.
+    let workerd = std::fs::canonicalize(workerd().unwrap()).unwrap();
+    let bundler = std::fs::canonicalize(bundler().unwrap()).unwrap();
+    for (project_dir, context) in [
+        (cf_project.path(), "cloudflare.config.ts"),
+        (wrangler_project.path(), "wrangler.config.ts"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(&copied)
+            .args([
+                "check",
+                "--json",
+                "--config-sandbox=worker",
+                project_dir.to_str().unwrap(),
+            ])
+            .current_dir(install_dir.path())
+            .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("OF_WORKERD_BIN", &workerd)
+            .env("OF_BUNDLER", &bundler)
+            .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+            .env("HOME", install_dir.path())
+            .output()
+            .expect("spawn copied of");
+        assert!(
+            out.status.success(),
+            "copied of failed for {context}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], true, "copied of report for {context}");
+        assert_no_sandbox_residue(tmp.path(), context);
+    }
 }
 
 #[test]

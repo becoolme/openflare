@@ -190,8 +190,10 @@ These are not tied to one binding.
   checkouts either.
   `--config-sandbox=worker` optionally moves both `cloudflare.config.*`
   and `wrangler.config.*` evaluation into a workerd dynamic worker (no
-  host FS, no network, 5 s wall-clock deadline) with the same result;
-  `node` remains the default and worker mode fails closed without workerd.
+  host FS, no network, 5 s wall-clock deadline) with the same result.
+  The worker-sandbox driver and both shims are embedded in `of`, so this
+  mode needs no checkout or companion script either; `node` remains the
+  default and worker mode fails closed without workerd.
   [`docs/wrangler-config.md`](wrangler-config.md) ·
   [sandbox design](config-sandbox-spike.md)
 
@@ -238,6 +240,9 @@ Runtime failures visible at ingress carry platform codes documented in
   is embedded in `of`, so fresh installs and upgrades evaluate programmatic
   Cloudflare configs in that mode without a checkout or companion script.
   The helper resolves `@cloudflare/config` upward from the project config.
+- 2026-12-19: the `--config-sandbox=worker` driver and both shims are
+  embedded in `of`, so fresh single-file installs can use worker mode
+  without companion scripts.
 - 2026-12-16: `--config-sandbox=worker` evaluates `wrangler.config.ts` /
   `.js` in the workerd sandbox; Node mode prints a stderr warning before
   evaluating executable configs and warns against running `of check` on

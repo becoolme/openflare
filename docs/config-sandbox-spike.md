@@ -13,9 +13,11 @@ access files and the network under the invoking user; never run
 
 Code:
 
-- `scripts/load-cloudflare-config-worker.mjs` — production driver
+- `scripts/load-cloudflare-config-worker.mjs` — production driver source
   (bundle → dynamic worker → JSON → trusted zod/convert for
-  `cloudflare.config.*`, or raw wrangler object for `wrangler.config.*`);
+  `cloudflare.config.*`, or raw wrangler object for `wrangler.config.*`),
+  embedded in `of` and materialized with its two shims as one
+  content-addressed tree;
 - `scripts/load-cloudflare-config.mjs` — the `cloudflare.config.*` Node
   loader (default path, unchanged);
 - `scripts/load-wrangler-config.mjs` — the embedded `wrangler.config.*`
@@ -44,7 +46,7 @@ evaluation step without changing the resulting `RawConfig`.
  cloudflare.config.ts (project code, untrusted)
         │
         │ 1. of-bundler (rolldown, platform=neutral, ESM)
-        │    alias @cloudflare/config$  -> scripts/shims/cloudflare-config-public.mjs
+        │    alias @cloudflare/config$  -> embedded cloudflare-config shim
         │    alias <cf-worker spec>$   -> generated module exporting the path
         ▼
  ESM modules (main + dynamic chunks)
@@ -103,7 +105,7 @@ worker mode, never Node mode.
 | --- | --- |
 | workerd binary | `OF_WORKERD_BIN`; no fallback to the Node path. The binary must support `workerLoader`; the driver runs it with `--experimental` |
 | bundler | resolved like every other bundle (`OF_BUNDLER`, embedded, in-repo, co-installed) and passed to the driver |
-| sandbox driver override | `OF_CF_CONFIG_SANDBOX_LOADER` (tests/ops) |
+| sandbox driver | embedded in `of` and materialized with both shims as one verified tree; `OF_CF_CONFIG_SANDBOX_LOADER` remains a tests/ops override |
 | one-evaluation deadline | `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms, default **5000 ms** |
 | whole-helper deadline | `OF_CF_CONFIG_LOADER_TIMEOUT_MS`, 100..600000 ms, default **60000 ms**; worker mode raises it to `sandbox deadline + 45 s` when that is larger |
 | config source cap | 256 KiB |
@@ -334,9 +336,12 @@ job instead of turning the suite into silent skips.
   run against real projects; `worker` is opt-in per command.
 - **workerd must be installed wherever deploys run.** It is the same
   pinned binary `of serve` uses, but the sandbox does not download it.
-- **Package pinning.** A project that pins a different
-  `@cloudflare/config` version than `of` may see `defineConfig`/schema
-  drift; the sandbox uses `of`'s copy (documented above).
+- **Package version drift.** Evaluation-time definitions and trusted-side
+  validation both resolve `@cloudflare/config` from the worker project,
+  but the dynamic-worker's definition resolver is mirrored inside the
+  driver. A project that pins a version with different nested-definition
+  normalization semantics can therefore produce a shape the project
+  package's own Node loader would not produce.
 - **No partial fallback.** A config that needs Node-only APIs fails in
   worker mode; it is not retried in Node (fail closed).
 - **Dependencies are reported but not consumed.** Watch/reload still
@@ -364,6 +369,10 @@ job instead of turning the suite into silent skips.
 
 ## Changelog
 
+- 2026-12-19: the sandbox driver and both shims are embedded in `of` and
+  materialized together, making worker mode available to single-file
+  installs. `@cloudflare/config` validation/conversion now resolves the
+  package from the worker project instead of the driver's location.
 - 2026-12-16: the sandbox driver evaluates `wrangler.config.ts` / `.js`
   (`--format wrangler`) as well as `cloudflare.config.*`; Node mode emits
   a stderr warning naming the file before executable config evaluation.
