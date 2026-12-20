@@ -52,6 +52,7 @@ pub mod bundle_http;
 pub mod cache;
 pub mod cdn_cgi;
 pub mod cgroup;
+pub mod cold_start;
 pub mod config;
 pub mod container_provision;
 pub mod container_registry;

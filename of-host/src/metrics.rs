@@ -175,6 +175,10 @@ fn declare_all(r: &Registry) {
         "of_worker_cron_invocations_total",
         "Cron trigger deliveries by outcome.",
     );
+    r.declare_counter(
+        "of_worker_cold_starts_total",
+        "Worker generation launches with no warm generation for that worker.",
+    );
     // ---- per-tenant (one process may serve several workers) ----
     r.declare_gauge(
         "of_tenant_cpu_seconds_total",

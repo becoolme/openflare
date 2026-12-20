@@ -99,8 +99,9 @@ read-only `R2_STATS` cell op; the cell returns a bounded list-scan aggregate.
 
 ## What is intentionally still null
 
-- Per-worker CPU/cold starts: the runtime reports CPU per tenant process and
-  launches per pod; attributing either to a worker would be fake precision.
+- Per-worker CPU: the runtime reports CPU per tenant process; attributing it
+  to a worker would be fake precision. Per-worker cold starts are measured by
+  the meter batch (see [metering](metering.md)).
 - Queue `delivered`: lives in the cell-controller's local registry and is not
   part of the pod scrape yet.
 - Workflow instance state counters (running/waiting/completed): the engine has
