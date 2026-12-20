@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 use of_local::{load_cf_project_config, ConfigSandbox, MetaSource};
 
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
+
 const COMPAT: &str = "2026-09-17";
 
 fn repo_root() -> PathBuf {
@@ -164,13 +167,14 @@ fn spawn_of_check_worker(dir: &Path, tmp: &Path) -> std::process::Child {
 }
 
 /// Every entry under the private temp root. The driver creates exactly one
-/// `of-cfg-sandbox-*` dir per run and removes it, so anything left (of any
-/// name) is residue.
+/// `of-cfg-sandbox-*` dir per run and removes it, so anything left other
+/// than the persistent embedded-resource cache is residue.
 fn leftover_workdirs(root: &Path) -> Vec<String> {
     let mut names = match std::fs::read_dir(root) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("openflare-"))
             .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
@@ -243,6 +247,68 @@ fn assert_no_sandbox_residue(root: &Path, context: &str) {
         "{context}: sandbox residue under {}: temp dirs {dirs:?}; workerd processes {procs:#?}",
         root.display()
     );
+}
+
+fn embedded_sandbox_trees(tmp: &Path) -> Vec<PathBuf> {
+    let mut trees = Vec::new();
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return trees;
+    };
+    for entry in entries.flatten() {
+        let cache_dir = entry.path();
+        if !cache_dir.is_dir()
+            || !cache_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("openflare-"))
+        {
+            continue;
+        }
+        if let Ok(cache_entries) = std::fs::read_dir(cache_dir) {
+            trees.extend(
+                cache_entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("of-cf-config-sandbox-loader-"))
+                    }),
+            );
+        }
+    }
+    trees.sort();
+    trees
+}
+
+fn assert_embedded_sandbox_tree(tmp: &Path, context: &str) {
+    let trees = embedded_sandbox_trees(tmp);
+    assert_eq!(
+        trees.len(),
+        1,
+        "{context}: copied binary must materialize exactly one embedded worker-sandbox tree"
+    );
+    let tree = &trees[0];
+    for (materialized, source) in [
+        (
+            "load-cloudflare-config-worker.mjs",
+            "scripts/load-cloudflare-config-worker.mjs",
+        ),
+        (
+            "shims/cloudflare-config-public.mjs",
+            "scripts/shims/cloudflare-config-public.mjs",
+        ),
+        (
+            "shims/wrangler-config-public.mjs",
+            "scripts/shims/wrangler-config-public.mjs",
+        ),
+    ] {
+        assert_eq!(
+            std::fs::read(tree.join(materialized)).unwrap(),
+            std::fs::read(repo_root().join(source)).unwrap(),
+            "{context}: materialized {materialized} must be byte-exact"
+        );
+    }
 }
 
 struct EnvGuard {
@@ -340,7 +406,10 @@ fn of_check_and_dry_run_accept_the_sandbox_flag() {
     );
 
     // Worker mode without a workerd binary fails closed (no silent Node
-    // fallback).
+    // fallback). Point the download cache at an empty directory as well:
+    // a developer machine may legitimately have the pinned workerd cached,
+    // in which case the binary is not missing at all.
+    let empty_cache = tempfile::tempdir().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
         .args([
             "check",
@@ -349,14 +418,174 @@ fn of_check_and_dry_run_accept_the_sandbox_flag() {
         ])
         .current_dir(repo_root())
         .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+        .env("OF_CACHE_DIR", empty_cache.path())
         .env_remove("OF_WORKERD_BIN")
-        .env_remove("OF_WORKERD_BIN")
+        .env_remove("OF_CF_CONFIG_SANDBOX_LOADER")
         .output()
         .expect("spawn of");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("OF_CONFIG_LOADER_FAILED"), "{stderr}");
     assert!(stderr.contains("workerd"), "{stderr}");
+}
+
+#[test]
+fn sandbox_loader_override_wins_over_embedded_driver() {
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("project");
+    write_project_files(
+        &project_dir,
+        &[
+            (
+                "wrangler.config.js",
+                "export default { name: \"override-probe\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
+            ),
+            ("src.js", "export default {};\n"),
+        ],
+    );
+
+    // The double proves which driver ran. It speaks the loader stdout
+    // contract directly, so neither workerd nor the embedded driver is
+    // needed for this regression.
+    let marker = root.path().join("override-loader-called");
+    let marker_js = serde_json::to_string(&marker.to_string_lossy().into_owned()).unwrap();
+    let loader = root.path().join("override-loader.mjs");
+    std::fs::write(
+        &loader,
+        format!(
+            "import {{ appendFileSync }} from \"node:fs\";\n\
+             appendFileSync({marker_js}, \"called\\n\");\n\
+             process.stdout.write(JSON.stringify({{ raw: {{ name: \"override-probe\", main: \"./src.js\", compatibility_date: \"2025-01-01\" }}, dependencies: [] }}) + \"\\n\");\n"
+        ),
+    )
+    .unwrap();
+
+    let workerd = root.path().join("fake-workerd");
+    std::fs::write(&workerd, "not used by the override\n").unwrap();
+    let bundler = root.path().join("fake-bundler");
+    write_executable::write_executable_script(
+        &bundler,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"ok":{"main_source":"export default {}","chunks":[],"externals":[]}}'
+"#,
+        0o700,
+    );
+
+    // A relative override is resolved before the child changes cwd to the
+    // worker project.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .args([
+            "check",
+            "--json",
+            "--config-sandbox=worker",
+            project_dir.to_str().unwrap(),
+        ])
+        .current_dir(root.path())
+        .env("OF_CF_CONFIG_SANDBOX_LOADER", "override-loader.mjs")
+        .env("OF_WORKERD_BIN", &workerd)
+        .env("OF_BUNDLER", &bundler)
+        .env("HOME", root.path())
+        .output()
+        .expect("spawn of");
+    assert!(
+        out.status.success(),
+        "of check with loader override failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "called\n",
+        "the explicit loader override did not run"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn copied_single_file_binary_uses_embedded_worker_sandbox_tree() {
+    if !require_workerd("copied_single_file_binary_uses_embedded_worker_sandbox_tree") {
+        return;
+    }
+    let install_dir = tempfile::tempdir().unwrap();
+    let copied = install_dir.path().join("of-copied");
+    std::fs::copy(env!("CARGO_BIN_EXE_of"), &copied).unwrap();
+    assert!(copied.is_file());
+    let home = tempfile::tempdir().unwrap();
+
+    let cf_project = project(&[
+        (
+            "cloudflare.config.ts",
+            r#"import { defineConfig } from "@cloudflare/config";
+import * as entrypoint from "./src/index.js" with { type: "cf-worker" };
+export default defineConfig({
+  worker: { name: "embedded-single-cf", compatibilityDate: "2026-09-17", entrypoint },
+});
+"#,
+        ),
+        ("src/index.js", "export default {};\n"),
+    ]);
+    let wrangler_project = wrangler_project(&[
+        (
+            "wrangler.config.ts",
+            "export default { name: \"embedded-single-wrangler\", main: \"./src.js\", compatibility_date: \"2026-09-17\" };\n",
+        ),
+        ("src.js", "export default {};\n"),
+    ]);
+
+    // The copied binary's own directory and cwd contain no helper scripts,
+    // and the child starts with an empty environment. The cache-tree
+    // assertions below prove the embedded driver and shims are materialized
+    // byte-exactly without companion files.
+    let workerd = std::fs::canonicalize(workerd().unwrap()).unwrap();
+    let bundler = std::fs::canonicalize(bundler().unwrap()).unwrap();
+    assert_eq!(
+        std::fs::read_dir(install_dir.path()).unwrap().count(),
+        1,
+        "the copied binary must be the only file in its install directory"
+    );
+    for (project_dir, context) in [
+        (cf_project.path(), "cloudflare.config.ts"),
+        (wrangler_project.path(), "wrangler.config.ts"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(&copied)
+            .args([
+                "check",
+                "--json",
+                "--config-sandbox=worker",
+                project_dir.to_str().unwrap(),
+            ])
+            .current_dir(install_dir.path())
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").expect("PATH is required to find node"),
+            )
+            .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("OF_WORKERD_BIN", &workerd)
+            .env("OF_BUNDLER", &bundler)
+            .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+            .env("HOME", home.path())
+            .env("OF_CONFIG_HOME", home.path().join("of-config"))
+            .output()
+            .expect("spawn copied of");
+        assert!(
+            out.status.success(),
+            "copied of failed for {context}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], true, "copied of report for {context}");
+        assert_no_sandbox_residue(tmp.path(), context);
+        assert_embedded_sandbox_tree(tmp.path(), context);
+    }
+    assert_eq!(
+        std::fs::read_dir(install_dir.path()).unwrap().count(),
+        1,
+        "worker-sandbox evaluation must not create companion files beside the copied binary"
+    );
 }
 
 #[test]

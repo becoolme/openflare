@@ -163,13 +163,15 @@ These are not tied to one binding.
   the bare hostname attaches to the worker; `enabled = false` disables).
   Wildcard custom domains and zone management are not carried.
 - **Programmatic `cloudflare.config.ts` / `.js`** is evaluated by Node
-  through Cloudflare's official `@cloudflare/config` loader: the `cf`
-  format is converted to wrangler keys and then follows the normal table
-  exactly (no second mapping). Requirements and limits: Node >= 22.15
-  with `module.registerHooks` must be installed, and the project must
-  resolve `@cloudflare/config`; `--env` is the config's evaluation
-  `mode` (the format has no `[env.*]` blocks and no `[dev]` table); the
-  loader is a *restricted* child process (fixed cwd, cleared env
+  through Cloudflare's official `@cloudflare/config` loader, using the
+  version-matched Node helper embedded in `of`: the `cf` format is converted
+  to wrangler keys and then follows the normal table exactly (no second
+  mapping). Requirements and limits: Node >= 22.15 with
+  `module.registerHooks` must be installed, and the project must resolve
+  `@cloudflare/config`; in this default Node mode no companion loader script
+  needs to be installed. `--env` is the config's evaluation `mode` (the
+  format has no `[env.*]` blocks and no `[dev]` table); the loader is a
+  *restricted* child process (fixed cwd, cleared env
   allowlist, 60 s deadline, capped stdout/stderr) but **not a sandbox** —
   a config file is arbitrary Node code with the invoking user's
   filesystem and network access. `cf-worker` entrypoints are never
@@ -188,8 +190,13 @@ These are not tied to one binding.
   checkouts either.
   `--config-sandbox=worker` optionally moves both `cloudflare.config.*`
   and `wrangler.config.*` evaluation into a workerd dynamic worker (no
-  host FS, no network, 5 s wall-clock deadline) with the same result;
-  `node` remains the default and worker mode fails closed without workerd.
+  host FS, no network, 5 s wall-clock deadline) with the same result.
+  The worker-sandbox driver and both shims are embedded in `of`, so this
+  mode needs no checkout or companion script either; `node` remains the
+  default and worker mode fails closed without workerd. The host-side
+  driver imports the worker project's `@cloudflare/config` for validation
+  and conversion, so worker mode is not a supply-chain sandbox for that
+  package.
   [`docs/wrangler-config.md`](wrangler-config.md) ·
   [sandbox design](config-sandbox-spike.md)
 
@@ -201,7 +208,7 @@ Any unrecognized wrangler key fails the deploy with
 Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
-(`dispatch_namespaces`), `mtls_certificates`, and the legacy
+(`dispatch_namespaces`), and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
 replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 + full-tree module discovery — is supported).
@@ -232,6 +239,13 @@ Runtime failures visible at ingress carry platform codes documented in
 
 ## Changelog
 
+- 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
+  is embedded in `of`, so fresh installs and upgrades evaluate programmatic
+  Cloudflare configs in that mode without a checkout or companion script.
+  The helper resolves `@cloudflare/config` upward from the project config.
+- 2026-12-19: the `--config-sandbox=worker` driver and both shims are
+  embedded in `of`, so fresh single-file installs can use worker mode
+  without companion scripts.
 - 2026-12-16: `--config-sandbox=worker` evaluates `wrangler.config.ts` /
   `.js` in the workerd sandbox; Node mode prints a stderr warning before
   evaluating executable configs and warns against running `of check` on

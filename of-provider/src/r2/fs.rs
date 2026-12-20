@@ -26,6 +26,7 @@ use crate::limits::{
 };
 use async_trait::async_trait;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::wire::{
@@ -88,7 +89,11 @@ fn read_object_with_header_len_and_cap(
     body: bool,
     max_body_bytes: Option<u64>,
 ) -> std::io::Result<Option<StoredObjectRead>> {
-    let mut f = match std::fs::File::open(path) {
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -2083,6 +2088,8 @@ impl FsR2Inner {
 
 #[cfg(test)]
 mod object_lock_tests;
+#[cfg(test)]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {

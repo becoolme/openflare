@@ -394,7 +394,7 @@ impl InternalFlag {
 /// SQL_LENGTH 100KB / VARIABLE_NUMBER 100 (Cloudflare's public limits,
 /// the doc marks them as pending online verification -- implemented as such for now).
 /// Returns InternalFlag: the authorizer bypass switch for engine-internal statements.
-pub fn configure(conn: &Connection) -> Result<InternalFlag, EngineError> {
+pub fn configure(conn: &mut Connection) -> Result<InternalFlag, EngineError> {
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 100 * 1024)?;
     conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100)?;
@@ -584,12 +584,12 @@ pub fn looks_like_vacuum(sql: &str) -> bool {
 
 /// Deadline-aware progress handler: checks every ~10k VDBE ops,
 /// returning true on expiry (interrupting the current statement).
-pub fn arm_deadline(conn: &Connection, deadline: std::time::Instant) {
+pub fn arm_deadline(conn: &mut Connection, deadline: std::time::Instant) {
     conn.progress_handler(10_000, Some(move || std::time::Instant::now() >= deadline))
         .expect("progress_handler install");
 }
 
-pub fn disarm_deadline(conn: &Connection) {
+pub fn disarm_deadline(conn: &mut Connection) {
     conn.progress_handler(0, None::<fn() -> bool>)
         .expect("progress_handler clear");
 }

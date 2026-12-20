@@ -16,8 +16,10 @@
 //! no `Option` fields, so an unknown or missing member fails closed at typed
 //! decode time, before [`ComputeDesired::validate`] runs.
 
+pub use crate::container_service_binding::ContainerServiceBinding;
 use crate::envelope::{verify, ExpectedScope, RevisionGuard, TrustedKey, Verified};
 use crate::error::SnapshotError;
+pub use crate::mtls_binding::MtlsCertificateBinding;
 use crate::names::{is_lower_hex, valid_identifier};
 use crate::strict::MAX_SAFE_INTEGER;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -1017,19 +1019,10 @@ pub enum BindingDesired {
     /// container port on the SAME tenant network. Rendered as an
     /// `external` service to the runner's per-port unix socket.
     ContainerService(ContainerServiceBinding),
-}
-
-/// `{"type":"containerService"}` — see [`BindingDesired::ContainerService`].
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContainerServiceBinding {
-    /// Binding name (`env.<name>`), JS identifier.
-    pub name: String,
-    /// Target standalone container; same tenant AND same `networkId`.
-    pub container_id: String,
-    /// Target port name; absent = the container's first http port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port_name: Option<String>,
+    /// `{"type":"mtlsCertificate"}` — client-certificate fetch; the
+    /// snapshot carries only the certificate reference and rotation fence
+    /// (key material rides the render-inputs credential channel).
+    MtlsCertificate(MtlsCertificateBinding),
 }
 
 /// `{"type":"browser"}` — see [`BindingDesired::Browser`]. `name` is the
@@ -3315,6 +3308,7 @@ impl WorkerDesired {
                 // field beyond the access grant; upstream selection and
                 // credentials are provider config, never signed state.
                 BindingDesired::Ai(_) => {}
+                BindingDesired::MtlsCertificate(m) => crate::mtls_binding::validate(m)?,
                 BindingDesired::ContainerService(cs) => {
                     // Target/network checked in ComputeDesired::validate
                     // (needs tenant scope).
@@ -3667,6 +3661,7 @@ impl BindingDesired {
             Self::Ai(b) => &b.name,
             Self::Browser(b) => &b.name,
             Self::ContainerService(b) => &b.name,
+            Self::MtlsCertificate(b) => &b.name,
         }
     }
 
@@ -3697,6 +3692,7 @@ impl BindingDesired {
             Self::SendEmail(b) => Some(&b.permissions),
             Self::Vectorize(b) => Some(&b.permissions),
             Self::Ai(b) => Some(&b.permissions),
+            Self::MtlsCertificate(b) => Some(&b.permissions),
             Self::Var(_)
             | Self::Json(_)
             | Self::Secret(_)

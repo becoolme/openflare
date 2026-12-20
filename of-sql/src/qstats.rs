@@ -1093,33 +1093,30 @@ mod tests {
     #[test]
     fn classify_maps_primary_codes() {
         use crate::engine::EngineError;
-        let mk = |code: rusqlite::ErrorCode| {
+        let mk = |code| {
             EngineError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code,
-                    extended_code: 0,
-                },
+                rusqlite::ffi::Error::new(code),
                 None,
             ))
         };
         assert_eq!(
-            classify_error(&mk(rusqlite::ErrorCode::ConstraintViolation)),
+            classify_error(&mk(rusqlite::ffi::SQLITE_CONSTRAINT)),
             ErrorClass::Constraint
         );
         assert_eq!(
-            classify_error(&mk(rusqlite::ErrorCode::DatabaseBusy)),
+            classify_error(&mk(rusqlite::ffi::SQLITE_BUSY)),
             ErrorClass::Busy
         );
         assert_eq!(
-            classify_error(&mk(rusqlite::ErrorCode::OperationInterrupted)),
+            classify_error(&mk(rusqlite::ffi::SQLITE_INTERRUPT)),
             ErrorClass::Timeout
         );
         assert_eq!(
-            classify_error(&mk(rusqlite::ErrorCode::Unknown)),
+            classify_error(&mk(rusqlite::ffi::SQLITE_ERROR)),
             ErrorClass::Syntax
         );
         assert_eq!(
-            classify_error(&mk(rusqlite::ErrorCode::ReadOnly)),
+            classify_error(&mk(rusqlite::ffi::SQLITE_READONLY)),
             ErrorClass::Other
         );
         assert_eq!(classify_error(&EngineError::Timeout), ErrorClass::Timeout);

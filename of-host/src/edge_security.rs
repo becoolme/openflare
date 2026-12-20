@@ -1,22 +1,22 @@
 //! HTTP-only rules, evaluated before dispatch or cache access.
 //!
-//! Path and query conditions do not match the request-target spelling
-//! byte-for-byte. The request text is canonicalized once before comparison:
-//! percent triplets are decoded (any hex case), the decoded bytes must be
-//! UTF-8, paths are rooted, duplicate `/` characters are collapsed, and dot
-//! segments are then resolved. Query order, repeated keys and `+` characters
-//! are left unchanged. Condition values are already canonical plaintext and
-//! are not rewritten: write `/admin`, not `/%61dmin`. A malformed percent
-//! triplet or invalid UTF-8 has no canonical form; it matches every
-//! condition on that malformed field so a negative condition cannot become
-//! a bypass for a restrictive rule.
+//! Path and query conditions do not compare the request-target spelling
+//! byte for byte. Percent triplets are decoded once on both sides, so a rule
+//! may be written as `/admin` or `/%61dmin`. Query order, repeated keys and
+//! `+` characters are left unchanged.
+//!
+//! Upstreams disagree on how a path resolves, so a path has up to three
+//! canonical forms (see `canonical_paths`) and a condition holds when it
+//! holds for any of them. A malformed percent triplet or invalid UTF-8 has no
+//! canonical form and matches every condition on that field. Both choices
+//! fail closed, which is sound because every action restricts or observes.
 use crate::route::RouteTarget;
 use axum::extract::Request;
 use of_config::Cidr;
 use snapshot_protocol::edge::{Action, Condition, Field, Op, Policy, Rule};
 use std::{
     collections::{HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
@@ -35,6 +35,10 @@ pub struct Compiled {
     policy: Policy,
     nets: HashMap<String, Vec<Cidr>>,
     inline: HashMap<String, Cidr>,
+    // Path and query condition values in canonical form, keyed by the value
+    // as written in the rule.
+    paths: HashMap<String, String>,
+    queries: HashMap<String, String>,
 }
 impl Compiled {
     pub fn new(policy: &Policy) -> Result<Self, CompileError> {
@@ -47,12 +51,24 @@ impl Compiled {
             nets.insert(name.clone(), parsed);
         }
         let mut inline = HashMap::new();
+        let mut paths = HashMap::new();
+        let mut queries = HashMap::new();
         for rule in &policy.rules {
             for group in &rule.groups {
                 for condition in group {
                     if condition.field == Field::Ip && condition.op != Op::Missing {
                         let cidr = network(&condition.value).ok_or(CompileError)?;
                         inline.insert(condition.value.clone(), cidr);
+                    }
+                    let value = &condition.value;
+                    match condition.field {
+                        Field::Path => {
+                            paths.insert(value.clone(), path_value(value));
+                        }
+                        Field::Query => {
+                            queries.insert(value.clone(), decoded_or_raw(value));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -61,6 +77,8 @@ impl Compiled {
             inline,
             policy: policy.clone(),
             nets,
+            paths,
+            queries,
         })
     }
 }
@@ -93,7 +111,7 @@ fn host_equals(host: &str, value: &str) -> bool {
 enum CanonicalText {
     Missing,
     Invalid,
-    Valid(String),
+    Valid(Vec<String>),
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -125,58 +143,93 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-// Canonical request paths are rooted, have no duplicate separators and have
-// dot segments resolved after one percent-decoding pass. `*` is the valid
-// asterisk-form request target, not a path, and is left alone.
-fn normalize_path(decoded: &str) -> String {
-    if decoded.is_empty() {
-        return "/".into();
-    }
-    if decoded == "*" {
-        return decoded.into();
-    }
-    let mut collapsed = String::with_capacity(decoded.len() + 1);
-    if !decoded.starts_with('/') {
-        collapsed.push('/');
-    }
-    let mut last_was_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !last_was_slash {
-                collapsed.push(ch);
-            }
-            last_was_slash = true;
-        } else {
-            collapsed.push(ch);
-            last_was_slash = false;
+fn collapse_slashes(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch != '/' || !out.ends_with('/') {
+            out.push(ch);
         }
-    }
-    let trailing_slash =
-        collapsed.ends_with('/') || collapsed.ends_with("/.") || collapsed.ends_with("/..");
-    let mut segments = Vec::new();
-    for segment in collapsed.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            _ => segments.push(segment),
-        }
-    }
-    let mut out = String::from("/");
-    out.push_str(&segments.join("/"));
-    if trailing_slash && !out.ends_with('/') {
-        out.push('/');
     }
     out
 }
 
-fn canonical_path(raw: &str) -> Option<String> {
-    percent_decode(raw).map(|decoded| normalize_path(&decoded))
+// Remove `.` and `..` segments. `is_dots` says how many dots a segment
+// stands for, if any. Empty segments count as segments, as in URL parsing.
+fn resolve_dots(path: &str, dots: fn(&str) -> Option<u8>) -> String {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut open = false;
+    for segment in path.split('/') {
+        open = true;
+        match dots(segment) {
+            Some(1) => {}
+            Some(_) => {
+                kept.pop();
+            }
+            None => {
+                kept.push(segment);
+                open = false;
+            }
+        }
+    }
+    // A trailing dot segment names a directory: `/a/b/..` is `/a/`.
+    if open {
+        kept.push("");
+    }
+    format!("/{}", kept.join("/"))
 }
 
-fn canonical_query(raw: &str) -> Option<String> {
-    percent_decode(raw)
+fn plain_dots(segment: &str) -> Option<u8> {
+    match segment {
+        "." => Some(1),
+        ".." => Some(2),
+        _ => None,
+    }
+}
+
+// URL parsing treats `%2e` in a dot segment like `.`.
+fn url_dots(segment: &str) -> Option<u8> {
+    if segment.len() > 6 {
+        return None;
+    }
+    plain_dots(&segment.to_ascii_lowercase().replace("%2e", "."))
+}
+
+// The forms an upstream may resolve a path to:
+//
+// 1. The URL parser (`new URL(request.url).pathname`) followed by the asset
+//    router: `\` separates segments, dot segments are removed before
+//    decoding and repeated slashes are collapsed last.
+// 2. Form 1 with the dot segments that decoding revealed (`..%2f`) removed.
+// 3. Decode, collapse slashes, then remove dot segments, as file servers and
+//    reverse proxies do. Unlike form 1, `/a//../b` is `/b` rather than `/a/b`.
+//
+// `*` is the asterisk-form request target, not a path.
+fn canonical_paths(raw: &str) -> Option<Vec<String>> {
+    if raw == "*" {
+        return Some(vec![raw.into()]);
+    }
+    let decoded = percent_decode(raw)?;
+    let url = percent_decode(&resolve_dots(&raw.replace('\\', "/"), url_dots))?;
+    let url = collapse_slashes(&url);
+    let mut forms = vec![
+        resolve_dots(&url, plain_dots),
+        resolve_dots(&collapse_slashes(&decoded), plain_dots),
+        url,
+    ];
+    forms.sort();
+    forms.dedup();
+    Some(forms)
+}
+
+fn decoded_or_raw(value: &str) -> String {
+    percent_decode(value).unwrap_or_else(|| value.into())
+}
+
+// Dot segments in a rule value stay as written, because `contains` values are
+// fragments rather than whole paths.
+fn path_value(value: &str) -> String {
+    collapse_slashes(&decoded_or_raw(&value.replace('\\', "/")))
 }
 
 pub struct Visitor<'a> {
@@ -210,7 +263,7 @@ impl<'a> Visitor<'a> {
 impl Visitor<'_> {
     fn path(&self) -> &CanonicalText {
         self.path.get_or_init(|| {
-            canonical_path(self.req.uri().path())
+            canonical_paths(self.req.uri().path())
                 .map_or(CanonicalText::Invalid, CanonicalText::Valid)
         })
     }
@@ -218,7 +271,9 @@ impl Visitor<'_> {
     fn query(&self) -> &CanonicalText {
         self.query.get_or_init(|| match self.req.uri().query() {
             None => CanonicalText::Missing,
-            Some(raw) => canonical_query(raw).map_or(CanonicalText::Invalid, CanonicalText::Valid),
+            Some(raw) => percent_decode(raw).map_or(CanonicalText::Invalid, |query| {
+                CanonicalText::Valid(vec![query])
+            }),
         })
     }
 
@@ -229,15 +284,22 @@ impl Visitor<'_> {
             Op::Contains => s.contains(value),
             _ => s == value,
         };
-        // A request whose path or query cannot be canonicalized is treated
-        // as matching every condition on that field. Rules are restrictive
-        // or observational, so malformed encodings can never become a
-        // negative-match bypass.
-        if (c.field == Field::Path && self.path() == &CanonicalText::Invalid)
-            || (c.field == Field::Query && self.query() == &CanonicalText::Invalid)
-        {
-            return true;
-        }
+        // Path and query: true when any canonical form satisfies the
+        // operator, and always true without a canonical form.
+        let canonical = |text: &CanonicalText, values: &HashMap<String, String>| {
+            let value = values.get(value).map_or(value, String::as_str);
+            match text {
+                CanonicalText::Invalid => true,
+                CanonicalText::Missing => c.op == Op::Missing,
+                CanonicalText::Valid(forms) => forms.iter().any(|s| match c.op {
+                    Op::Missing => false,
+                    Op::Not => s != value,
+                    Op::Prefix => s.starts_with(value),
+                    Op::Contains => s.contains(value),
+                    Op::Is => s == value,
+                }),
+            }
+        };
         let found = match c.field {
             Field::Ip => self
                 .ip
@@ -256,14 +318,8 @@ impl Visitor<'_> {
                 text(self.host)
             }),
             Field::Method => Some(text(self.req.method().as_str())),
-            Field::Path => match self.path() {
-                CanonicalText::Valid(path) => Some(text(path)),
-                CanonicalText::Missing | CanonicalText::Invalid => None,
-            },
-            Field::Query => match self.query() {
-                CanonicalText::Valid(query) => Some(text(query)),
-                CanonicalText::Missing | CanonicalText::Invalid => None,
-            },
+            Field::Path => return canonical(self.path(), &policy.paths),
+            Field::Query => return canonical(self.query(), &policy.queries),
             Field::Header | Field::Agent => {
                 let name = if c.field == Field::Agent {
                     "user-agent"
@@ -338,6 +394,15 @@ impl Buckets {
         true
     }
 }
+// The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
+// count as IPv4, and IPv6 is masked to its /64 prefix, because one host
+// usually holds a whole /64 and could otherwise rotate through it.
+fn rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        v4 => v4,
+    }
+}
 #[derive(Default)]
 pub struct Engine {
     buckets: Mutex<Buckets>,
@@ -345,7 +410,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().unwrap())
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
     }
     pub fn check(&self, p: &Compiled, t: &RouteTarget, v: Visitor<'_>) -> Option<u16> {
         let team = t.tenant_id();
@@ -370,12 +435,12 @@ impl Engine {
                     continue;
                 }
                 if limit
-                    && self.buckets.lock().unwrap().take(
+                    && self.buckets.lock().unwrap_or_else(|e| e.into_inner()).take(
                         (
                             team.into(),
                             resource.into(),
                             r.id.clone(),
-                            v.ip,
+                            v.ip.map(rate_limit_ip),
                             r.simulate,
                             r.rate,
                             r.period,
@@ -386,7 +451,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut events = self.events.lock().unwrap();
+                let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
                 if events.len() < 512 {
                     let time = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -524,32 +589,41 @@ mod tests {
 
     #[test]
     fn edge_security_canonicalizes_paths_and_queries() {
-        let path_cases: &[(&str, &str)] = &[
-            ("/", "/"),
-            ("", "/"),
-            ("*", "*"),
-            ("/admin", "/admin"),
-            ("/%61dmin", "/admin"),
-            ("/%2eenv", "/.env"),
-            ("/%2E%2e%2Fadmin", "/admin"),
-            ("/%2fadmin", "/admin"),
-            ("/foo/../admin", "/admin"),
-            ("/foo/../../admin", "/admin"),
-            ("/foo/./admin/", "/foo/admin/"),
-            ("//admin", "/admin"),
-            ("/foo//admin//", "/foo/admin/"),
-            ("foo/../admin", "/admin"),
-            ("/%e4%b8%ad", "/\u{4e2d}"),
+        let path_cases: &[(&str, &[&str])] = &[
+            ("/", &["/"]),
+            ("", &["/"]),
+            ("*", &["*"]),
+            ("//", &["/"]),
+            ("/..", &["/"]),
+            ("/admin", &["/admin"]),
+            ("/%61dmin", &["/admin"]),
+            ("/%2eenv", &["/.env"]),
+            ("/%2E%2e%2Fadmin", &["/../admin", "/admin"]),
+            ("/%2fadmin", &["/admin"]),
+            ("/foo/../admin", &["/admin"]),
+            ("/foo/../../admin", &["/admin"]),
+            ("/foo/%2e%2E/admin", &["/admin"]),
+            ("/foo/./admin/", &["/foo/admin/"]),
+            ("/a/b/..", &["/a/"]),
+            ("/a/b/.", &["/a/b/"]),
+            ("//admin", &["/admin"]),
+            ("/foo//admin//", &["/foo/admin/"]),
+            // A URL parser removes the empty segment, a proxy that merges
+            // slashes first removes `foo`.
+            ("/foo//../admin", &["/admin", "/foo/admin"]),
+            ("/a%2f..%2fadmin", &["/a/../admin", "/admin"]),
+            ("/a\\..\\admin", &["/a\\..\\admin", "/admin"]),
+            ("/%e4%b8%ad", &["/\u{4e2d}"]),
         ];
         for (raw, expected) in path_cases {
             assert_eq!(
-                canonical_path(raw).as_deref(),
-                Some(*expected),
+                canonical_paths(raw).unwrap_or_default(),
+                *expected,
                 "path {raw:?}"
             );
         }
         for raw in ["/%", "/%2", "/%zz", "/%ff", "/%c3%28"] {
-            assert_eq!(canonical_path(raw), None, "path {raw:?}");
+            assert_eq!(canonical_paths(raw), None, "path {raw:?}");
         }
 
         let query_cases: &[(&str, &str)] = &[
@@ -561,13 +635,13 @@ mod tests {
         ];
         for (raw, expected) in query_cases {
             assert_eq!(
-                canonical_query(raw).as_deref(),
+                percent_decode(raw).as_deref(),
                 Some(*expected),
                 "query {raw:?}"
             );
         }
         for raw in ["%", "%2", "q=%zz", "q=%ff", "q=%c3%28"] {
-            assert_eq!(canonical_query(raw), None, "query {raw:?}");
+            assert_eq!(percent_decode(raw), None, "query {raw:?}");
         }
     }
 
@@ -629,13 +703,42 @@ mod tests {
     }
 
     #[test]
-    fn edge_security_condition_values_are_canonical_plaintext() {
-        let policy = string_rule(Action::Block, Field::Path, Op::Is, "/%61dmin");
-        let compiled = Compiled::new(&policy).unwrap();
-        let engine = Engine::default();
-        assert_eq!(status(&engine, &compiled, "/admin"), None);
-        assert_eq!(status(&engine, &compiled, "/%61dmin"), None);
-        assert_eq!(status(&engine, &compiled, "/%2561dmin"), Some(403));
+    fn edge_security_condition_values_may_be_encoded() {
+        let blocked = |field, op, value: &str, uri: &str| {
+            let compiled = Compiled::new(&string_rule(Action::Block, field, op, value)).unwrap();
+            status(&Engine::default(), &compiled, uri) == Some(403)
+        };
+        for uri in ["/caf%C3%A9", "/caf%c3%a9", "/%63af%C3%A9"] {
+            assert!(blocked(Field::Path, Op::Is, "/caf%C3%A9", uri), "{uri}");
+        }
+        assert!(blocked(Field::Path, Op::Contains, "%2Fsecret", "/a/secret"));
+        assert!(blocked(Field::Query, Op::Is, "q=a%20b", "/?q=a%20b"));
+        // Only one layer is decoded, and a value that is not valid percent
+        // encoding is taken literally.
+        assert!(!blocked(Field::Path, Op::Is, "/admin", "/%2561dmin"));
+        assert!(blocked(Field::Query, Op::Contains, "100%", "/?q=100%25"));
+    }
+
+    #[test]
+    fn edge_security_path_conditions_hold_for_any_upstream_form() {
+        let blocked = |op, value: &str, uri: &str| {
+            let policy = string_rule(Action::Block, Field::Path, op, value);
+            let compiled = Compiled::new(&policy).unwrap();
+            status(&Engine::default(), &compiled, uri) == Some(403)
+        };
+        // Both resolutions of one ambiguous path are covered.
+        for value in ["/admin", "/foo/admin"] {
+            assert!(blocked(Op::Is, value, "/foo//../admin"), "{value}");
+            assert!(blocked(Op::Prefix, value, "/foo//../admin"), "{value}");
+            // A negative condition passes only when every form equals it.
+            assert!(blocked(Op::Not, value, "/foo//../admin"), "{value}");
+        }
+        assert!(blocked(Op::Is, "/admin", "/x\\..\\admin"));
+        assert!(!blocked(Op::Not, "/admin", "/x/%2e%2e/%61dmin"));
+        assert!(!blocked(Op::Missing, "", "/admin"));
+        for uri in ["/ADMIN", "/x/admin", "/administrator", "/admin/.."] {
+            assert!(!blocked(Op::Is, "/admin", uri), "{uri}");
+        }
     }
 
     #[test]
@@ -765,6 +868,49 @@ mod tests {
                 "host {host:?}, op {op:?}, value {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn edge_security_rate_limit_keys_canonicalize_and_mask_ipv6() {
+        let target = RouteTarget::Container(crate::route::ContainerRoute {
+            tenant_id: "t".into(),
+            container_id: "app".into(),
+            port_name: "web".into(),
+        });
+        let policy: Policy = serde_json::from_value(serde_json::json!({
+            "lists": {},
+            "rules": [{
+                "id": "r", "action": "limit", "resource": "", "port": "", "host": "",
+                "rate": 1, "period": 60, "burst": 1, "simulate": false, "groups": []
+            }]
+        }))
+        .unwrap();
+        let compiled = Compiled::new(&policy).unwrap();
+        let req = Request::new(axum::body::Body::empty());
+        let check = |engine: &Engine, ip: &str| {
+            engine.check(
+                &compiled,
+                &target,
+                Visitor::new(
+                    Some(ip.parse().unwrap()),
+                    None,
+                    None,
+                    "app.example.com",
+                    &req,
+                ),
+            )
+        };
+        let engine = Engine::default();
+        assert_eq!(check(&engine, "2001:db8:1:2::1"), None);
+        assert_eq!(
+            check(&engine, "2001:db8:1:2:abcd:ef01:2345:6789"),
+            Some(429)
+        );
+        assert_eq!(check(&engine, "2001:db8:1:3::1"), None);
+
+        let engine = Engine::default();
+        assert_eq!(check(&engine, "::ffff:203.0.113.10"), None);
+        assert_eq!(check(&engine, "203.0.113.10"), Some(429));
     }
 
     #[test]

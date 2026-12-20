@@ -20,6 +20,10 @@ struct Fake {
 }
 
 async fn serve_on(listener: TcpListener) -> Fake {
+    serve_with_ping_delay(listener, Duration::ZERO).await
+}
+
+async fn serve_with_ping_delay(listener: TcpListener, ping_delay: Duration) -> Fake {
     let port = listener.local_addr().unwrap().port();
     let accepts = Arc::new(AtomicUsize::new(0));
     let kill = Arc::new(tokio::sync::Notify::new());
@@ -44,6 +48,7 @@ async fn serve_on(listener: TcpListener) -> Fake {
                             let mut out = Vec::new();
                             for cmd in text.split('*').filter(|c| !c.trim().is_empty()) {
                                 if cmd.contains("PING") {
+                                    tokio::time::sleep(ping_delay).await;
                                     out.extend_from_slice(b"+PONG\r\n");
                                 } else {
                                     out.extend_from_slice(b"+OK\r\n");
@@ -154,6 +159,31 @@ async fn hung_server_times_out_and_probe_is_bounded() {
     assert_eq!(p.probe().await.unwrap_err(), ProviderError::KvUnavailable);
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     h.abort();
+}
+
+/// The provider's command timeout is the only bound on a reply: the client
+/// library's 500 ms default must not cut it short on either constructor.
+#[tokio::test]
+async fn slow_reply_within_the_command_timeout_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let f = serve_with_ping_delay(listener, Duration::from_millis(800)).await;
+    let url = format!("redis://127.0.0.1:{}/", f.port);
+    let dial = Duration::from_secs(2);
+
+    let lazy = KvrocksKvProvider::lazy(&url, dial)
+        .unwrap()
+        .with_timeout(Duration::from_secs(5))
+        .without_read_retry();
+    lazy.probe().await.unwrap();
+    lazy.probe().await.unwrap();
+    assert_eq!(f.accepts.load(Ordering::SeqCst), 1, "no redial");
+
+    let fixed = KvrocksKvProvider::connect(&url, dial, Duration::from_secs(5))
+        .await
+        .unwrap()
+        .without_read_retry();
+    fixed.probe().await.unwrap();
+    f.handle.abort();
 }
 
 #[tokio::test]

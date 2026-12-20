@@ -30,6 +30,8 @@ pub const LABEL_PORTS: &str = "openflare.ports";
 /// Backup op owning a short-lived helper container, so a sweep can tell it
 /// apart from an instance and match it to the op that created it.
 pub const LABEL_BACKUP_OP: &str = "openflare.backup.op";
+/// Digest of the read-only mediated-exec helper mounted into this instance.
+pub const LABEL_EXEC_HELPER: &str = "openflare.exec-helper";
 
 pub fn encode_ports(ports: &[super::model::PortDesired]) -> String {
     ports

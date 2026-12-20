@@ -45,7 +45,7 @@ use crate::error::ProviderError;
 use crate::limits::{KV_MAX_KEY_BYTES, KV_MAX_LIST_LIMIT, KV_MAX_VALUE_BYTES};
 use async_trait::async_trait;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, ErrorKind, RedisError};
+use redis::{AsyncCommands, AsyncConnectionConfig, RedisError};
 use std::time::Duration;
 
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
@@ -161,7 +161,7 @@ fn map_redis(write: bool, error: &RedisError) -> ProviderError {
     // A connection-level failure on a mutation is ambiguous — the command
     // may have committed before the link dropped. Deterministic server
     // errors (the command was parsed and rejected) are known failures.
-    if write && matches!(error.kind(), ErrorKind::IoError) {
+    if write && error.is_io_error() {
         ProviderError::KvResultUnknown
     } else {
         ProviderError::KvUnavailable
@@ -171,6 +171,16 @@ fn map_redis(write: bool, error: &RedisError) -> ProviderError {
 /// RV-R71: minimum gap between two connect attempts after a failure, so
 /// a down kvrocks costs one bounded dial per window, not one per request.
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// The client library caps connects at 1 s and replies at 500 ms by
+/// default. Both bounds belong to this provider (`connect_timeout` and
+/// `with_timeout`), so the library caps are off: a reply slower than
+/// 500 ms must not turn into an unknown write outcome and a redial.
+fn connection_config() -> AsyncConnectionConfig {
+    AsyncConnectionConfig::new()
+        .set_connection_timeout(None)
+        .set_response_timeout(None)
+}
 
 #[derive(Debug)]
 struct ManagedState {
@@ -197,7 +207,7 @@ struct Managed {
 enum ConnSource {
     /// Caller-owned connection (tests, one-shot purge executor).
     Fixed(MultiplexedConnection),
-    Managed(Managed),
+    Managed(Box<Managed>),
 }
 
 impl Managed {
@@ -214,7 +224,8 @@ impl Managed {
         }
         let dial = tokio::time::timeout(
             self.connect_timeout,
-            self.client.get_multiplexed_tokio_connection(),
+            self.client
+                .get_multiplexed_async_connection_with_config(&connection_config()),
         )
         .await;
         match dial {
@@ -341,7 +352,7 @@ impl KvrocksKvProvider {
     pub fn lazy(url: &str, connect_timeout: Duration) -> Result<Self, ProviderError> {
         let client = redis::Client::open(url).map_err(|_| ProviderError::KvUnavailable)?;
         Ok(Self {
-            src: ConnSource::Managed(Managed {
+            src: ConnSource::Managed(Box::new(Managed {
                 client,
                 connect_timeout,
                 state: tokio::sync::Mutex::new(ManagedState {
@@ -349,7 +360,7 @@ impl KvrocksKvProvider {
                     next_gen: 0,
                     last_failure: None,
                 }),
-            }),
+            })),
             timeout: Duration::from_secs(10),
             retry_reads: true,
             migration: std::sync::Mutex::new(SweepProgress::default()),
@@ -393,7 +404,7 @@ impl KvrocksKvProvider {
         match tokio::time::timeout(self.timeout, op(conn)).await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => {
-                if e.is_connection_dropped() || matches!(e.kind(), ErrorKind::IoError) {
+                if e.is_connection_dropped() || e.is_io_error() {
                     self.invalidate(generation).await;
                 }
                 Err(map_redis(write, &e))
@@ -447,10 +458,13 @@ impl KvrocksKvProvider {
         command_timeout: Duration,
     ) -> Result<Self, ProviderError> {
         let client = redis::Client::open(url).map_err(|_| ProviderError::KvUnavailable)?;
-        let conn = tokio::time::timeout(connect_timeout, client.get_multiplexed_tokio_connection())
-            .await
-            .map_err(|_| ProviderError::KvUnavailable)?
-            .map_err(|_| ProviderError::KvUnavailable)?;
+        let conn = tokio::time::timeout(
+            connect_timeout,
+            client.get_multiplexed_async_connection_with_config(&connection_config()),
+        )
+        .await
+        .map_err(|_| ProviderError::KvUnavailable)?
+        .map_err(|_| ProviderError::KvUnavailable)?;
         Ok(Self::new(conn).with_timeout(command_timeout))
     }
 
@@ -878,7 +892,7 @@ impl KvrocksKvProvider {
             .run(false, move |mut conn| {
                 let ekey = ekey.clone();
                 async move {
-                    conn.hget(&ekey, (FIELD_VALUE, FIELD_EXPIRES, FIELD_META))
+                    conn.hmget(&ekey, (FIELD_VALUE, FIELD_EXPIRES, FIELD_META))
                         .await
                 }
             })
@@ -918,7 +932,7 @@ impl KvrocksKvProvider {
                     async move {
                         let mut pipe = redis::pipe();
                         for key in &ekeys {
-                            pipe.hget(key, (FIELD_EXPIRES, FIELD_META));
+                            pipe.hmget(key, (FIELD_EXPIRES, FIELD_META));
                         }
                         pipe.query_async(&mut conn).await
                     }
@@ -1200,7 +1214,7 @@ impl KvrocksKvProvider {
                         async move {
                             let mut pipe = redis::pipe();
                             for key in &ekeys {
-                                pipe.hget(key, (FIELD_EXPIRES, FIELD_META));
+                                pipe.hmget(key, (FIELD_EXPIRES, FIELD_META));
                             }
                             pipe.query_async(&mut conn).await
                         }

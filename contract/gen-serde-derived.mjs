@@ -8,8 +8,16 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 
 const root = process.cwd()
-const sourcePath = path.join(root, 'snapshot-protocol/src/compute_desired.rs')
-const source = fs.readFileSync(sourcePath, 'utf8')
+// The wire schema lives in `compute_desired.rs` plus the binding modules it
+// re-exports; the snapshot covers all of them so a type moved into its own
+// module stays in the reviewed surface.
+const sourceFiles = [
+  'snapshot-protocol/src/compute_desired.rs',
+  'snapshot-protocol/src/container_service_binding.rs',
+  'snapshot-protocol/src/mtls_binding.rs',
+]
+const sources = sourceFiles.map((file) => fs.readFileSync(path.join(root, file), 'utf8'))
+const source = sources.join('\n')
 function blocks(kind) {
   const out = []
   const re = new RegExp(`((?:\\s*#\\[[\\s\\S]*?\\]\\s*)*)pub\\s+${kind}\\s+([A-Za-z0-9_]+)[^{]*\\{`, 'g')
@@ -64,7 +72,7 @@ const enums = blocks('enum').map(({ name, attrs, body }) => ({
 }))
 const snapshot = {
   schemaVersion: 1,
-  source: 'snapshot-protocol/src/compute_desired.rs',
+  source: sourceFiles.join(', '),
   sourceSha256: createHash('sha256').update(source).digest('hex'),
   structs: structs.sort((a, b) => a.name.localeCompare(b.name)),
   enums: enums.sort((a, b) => a.name.localeCompare(b.name)),

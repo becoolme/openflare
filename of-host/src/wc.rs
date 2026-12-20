@@ -871,7 +871,7 @@ impl Store {
 
     /// Look up a matching, fresh entry. Expired entries are removed.
     pub fn get(&self, base: &str, req: &HeaderMap, now: SystemTime) -> Lookup {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(keys) = inner.base_index.get(base).cloned() else {
             return Lookup::Miss;
         };
@@ -912,7 +912,7 @@ impl Store {
             return false;
         }
         let tenant = base.split('\u{1f}').next().unwrap_or("");
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let tenant_used = *inner.tenant_bytes.get(tenant).unwrap_or(&0);
         if tenant_used.saturating_add(size) > MAX_TENANT_BYTES {
             inner.evict_tenant(tenant, size);
@@ -1053,7 +1053,7 @@ impl Store {
     }
 
     pub fn purge_tags(&self, tenant: &str, tags: &[String]) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut targets = HashSet::new();
         let want: HashSet<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
         for (tag, keys) in &inner.tags {
@@ -1073,7 +1073,7 @@ impl Store {
     }
 
     pub fn purge_prefix(&self, tenant: &str, prefix: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let tenant_prefix = format!("{tenant}\u{1f}");
         let keys: Vec<String> = inner
             .entries
@@ -1091,7 +1091,7 @@ impl Store {
 
     /// Purge every entry of one worker (all versions/entrypoints/paths).
     pub fn purge_worker(&self, tenant: &str, worker: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prefix = format!("{tenant}\u{1f}{worker}\u{1f}");
         let keys: Vec<String> = inner
             .entries
@@ -1107,7 +1107,7 @@ impl Store {
     }
 
     pub fn purge_all(&self, tenant: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prefix = format!("{tenant}\u{1f}");
         let keys: Vec<String> = inner
             .entries
@@ -1123,7 +1123,7 @@ impl Store {
     }
 
     pub fn stats(&self) -> (usize, usize, usize) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.entries.len(), inner.global_bytes, inner.tags.len())
     }
 }
@@ -1384,7 +1384,7 @@ pub struct FlightGuard {
 
 impl Flights {
     pub fn enter(&self, key: &str) -> FlightEntry {
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = map.get(key) {
             return FlightEntry::Follower(n.clone());
         }
@@ -1403,8 +1403,8 @@ impl Flights {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        let n = self.flights.inner.lock().unwrap().remove(&self.key);
-        if let Some(n) = n {
+        let mut flights = self.flights.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = flights.remove(&self.key) {
             n.notify_waiters();
         }
     }

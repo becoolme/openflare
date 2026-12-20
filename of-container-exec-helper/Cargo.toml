@@ -1,0 +1,13 @@
+[package]
+name = "of-container-exec-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Trusted read-only filesystem helper for mediated container exec"
+license = "MIT"
+
+[dependencies]
+chrono = "0.4.45"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

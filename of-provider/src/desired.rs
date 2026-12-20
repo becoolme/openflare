@@ -223,6 +223,10 @@ fn binding_resource(binding: &BindingDesired) -> BindingResource {
         BindingDesired::Ai(b) => BindingResource::Ai {
             name: b.name.clone(),
         },
+        BindingDesired::MtlsCertificate(b) => BindingResource::MtlsCertificate {
+            id: b.certificate_id.clone(),
+            revision: b.certificate_revision,
+        },
         // Var/secret/service bindings have no provider-backed resource;
         // they never reach this protocol, so map them to a sentinel
         // that always mismatches on resource comparison.

@@ -41,14 +41,16 @@ pub enum Field {
     /// `prefix` and `contains` compare the value literally.
     Host,
     /// Path after one percent-decoding pass, duplicate-slash collapsing,
-    /// and dot-segment resolution. Condition values are canonical plaintext.
-    /// Malformed encodings fail closed in the runtime matcher.
+    /// and dot-segment resolution. Where upstreams resolve a path
+    /// differently, the condition holds if it holds for any resolution.
+    /// Values are percent-decoded too. Malformed request encodings match
+    /// every condition.
     Path,
     Method,
     Agent,
     Header,
-    /// Query after one percent-decoding pass. Condition values are canonical
-    /// plaintext. Malformed encodings fail closed in the runtime matcher.
+    /// Query after one percent-decoding pass, which values also get.
+    /// Malformed request encodings match every condition.
     Query,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy)]

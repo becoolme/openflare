@@ -1,7 +1,7 @@
 // load-cloudflare-config.mjs -- evaluate a `cloudflare.config.ts`/`.js` file
 // with Cloudflare's own loader and print the wrangler-shaped config as JSON.
 //
-//   node scripts/load-cloudflare-config.mjs <configPath> [--mode M] [--preview]
+//   node --experimental-import-meta-resolve scripts/load-cloudflare-config.mjs <configPath> [--mode M] [--preview]
 //
 // stdout (exit 0):
 //   {"raw": <wrangler RawConfig>, "dependencies": ["<abs path>", ...]}
@@ -24,6 +24,7 @@
 
 import { readFileSync, writeSync } from "node:fs";
 import { extname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_ISSUES = 20;
@@ -110,6 +111,17 @@ function nodeIsSupported() {
   return major > MIN_NODE[0] || (major === MIN_NODE[0] && minor >= MIN_NODE[1]);
 }
 
+// Bare-specifier imports inside this helper would normally resolve beside
+// the helper, not beside the config. `of` starts Node with
+// --experimental-import-meta-resolve, whose parentURL argument lets us use
+// Node's complete package-resolution algorithm as if the config itself had
+// imported @cloudflare/config. That keeps the project dependency authoritative
+// even when this helper was materialized into of's embedded-resource cache.
+function importCloudflareConfig(configPath) {
+  const parent = pathToFileURL(configPath).href;
+  return import(import.meta.resolve("@cloudflare/config", parent));
+}
+
 async function main() {
   const { configPath, mode, isPreview } = parseArgs(process.argv.slice(2));
   const absolute = isAbsolute(configPath) ? configPath : resolve(process.cwd(), configPath);
@@ -137,11 +149,11 @@ async function main() {
 
   let api;
   try {
-    api = await import("@cloudflare/config");
+    api = await importCloudflareConfig(absolute);
   } catch (error) {
     emitError(
       "OF_CONFIG_LOADER_FAILED",
-      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project (${error?.code ?? error?.message ?? "import failed"})`,
+      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project or one of its parent directories (${error?.code ?? error?.message ?? "import failed"})`,
     );
     process.exit(3);
   }

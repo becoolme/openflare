@@ -49,10 +49,11 @@ with `of.toml` is rejected because that format has no environment blocks.
 `of` evaluates the `cf` CLI's programmatic config through Cloudflare's
 own loader instead of shipping an evaluator:
 
-1. `scripts/load-cloudflare-config.mjs` imports `@cloudflare/config`,
+1. The embedded copy of `scripts/load-cloudflare-config.mjs` resolves and
+   imports `@cloudflare/config` from the config file's directory upward,
    calls `registerConfigHooks()` and `loadAndParseConfig(path, { mode,
-   isPreview })`, then `convertToWranglerConfig(result.data)` and prints
-   `{raw, dependencies}` as JSON.
+   isPreview })`, converts the parsed config with `convertToWranglerConfig`,
+   and prints `{raw, dependencies}` as JSON.
 2. `project_cfg.rs` reads that raw wrangler document and feeds it through
    the **same** `resolve_env` → `normalize_wrangler_config` path a
    `wrangler.toml` takes. There is no second mapping table: every key,
@@ -68,13 +69,18 @@ above. A lower-precedence file next to it is not read or evaluated.
   (Node >= 22.15) and, for a `.ts` config, Node's built-in TypeScript
   type stripping (Node >= 22.18; this repo pins Node 24).
 - **`@cloudflare/config` must be resolvable from the config file**, i.e.
-  installed in the project, exactly like the `cf` CLI expects. The repo
-  root carries it as a devDependency for tests and local use; standalone
-  installs must ship `node_modules` next to the project or the loader
-  fails with `OF_CONFIG_LOADER_FAILED`.
-- The helper script itself is resolved from `OF_CF_CONFIG_LOADER`, then
-  a `scripts/load-cloudflare-config.mjs` found by walking up from the
-  `of` executable (repo `target/<profile>/of` → repo root).
+  installed in the project or one of its parent directories, exactly like
+  the `cf` CLI expects. The repo root carries it as a devDependency for
+  tests and local examples. `of` does not embed `@cloudflare/config`
+  itself, so a project missing that dependency fails with
+  `OF_CONFIG_LOADER_FAILED`.
+- For the default Node evaluation mode, `of` binaries embed the exact
+  `scripts/load-cloudflare-config.mjs` they were built from and materialize
+  it to a private, content-addressed cache file at run time. A fresh
+  single-file install and `of upgrade` therefore need neither a source
+  checkout nor a separately installed companion script, and an upgrade
+  cannot reuse an older loader by accident. `OF_CF_CONFIG_LOADER` remains
+  as an explicit development override.
 
 ### `--env` is the eval `mode`
 
@@ -166,8 +172,8 @@ as an offline gate only for trusted trees.
 Pass `--config-sandbox=worker` to evaluate the same config in a workerd
 dynamic worker instead: the bundled config gets no host filesystem, no
 outbound network and no inherited env beyond an explicit allowlist, and
-validation/`convertToWranglerConfig` stay on the trusted side. The
-resulting `RawConfig` and the wrangler normalization below are identical.
+validation/`convertToWranglerConfig` run in a second dynamic worker with
+the same restrictions. The resulting `RawConfig` and the wrangler normalization below are identical.
 
 ```sh
 OF_WORKERD_BIN=/path/to/workerd \
@@ -180,6 +186,20 @@ of check --config-sandbox=worker ./worker
 `cloudflare.config.*` and `wrangler.config.ts` / `wrangler.config.js`.
 Static wrangler files are parsed as before because they are not
 executable configuration.
+
+`of` binaries embed, at build time, the exact worker-sandbox driver and
+its two shim modules. They are materialized together as a
+content-addressed private cache tree, so a single-file install or upgrade
+needs neither a source checkout nor separately installed companion
+scripts, and one component cannot be paired with another version by
+accident. `OF_CF_CONFIG_SANDBOX_LOADER` remains as an explicit
+development override. `@cloudflare/config` is still a project dependency
+for `cloudflare.config.*`: evaluation, validation and conversion all
+resolve it from the worker project, never from the embedded driver's
+cache location. The host-side driver only resolves and bundles that
+package; its code runs inside workerd, like the config. The resulting
+config is still whatever the project and its packages produce, so review
+it before deploying an untrusted checkout.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
@@ -197,7 +217,7 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | thrown import / missing `@cloudflare/config` / unsupported Node (exit 3) | `OF_CONFIG_LOADER_FAILED` |
 | helper exceeded the deadline | `OF_CONFIG_LOADER_TIMEOUT` |
 | helper printed invalid JSON or no `raw` object | `OF_CONFIG_LOADER_FAILED` |
-| helper script or `OF_CF_CONFIG_LOADER` target missing | `OF_CONFIG_LOADER_FAILED` |
+| `OF_CF_CONFIG_LOADER` target missing or embedded helper cannot be materialized | `OF_CONFIG_LOADER_FAILED` |
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
@@ -217,7 +237,7 @@ through the same `resolve_env` → `normalize_wrangler_config` path as every
 other wrangler file. In `--config-sandbox=worker` mode the same module is
 bundled and evaluated in a workerd dynamic worker (with a Workers-safe
 `defineConfig` shim for `import { defineConfig } from "wrangler"`), then
-validated and normalized on the trusted side. Named `env` blocks therefore
+validated and normalized by `of` itself. Named `env` blocks therefore
 work the same way they do in static wrangler files.
 
 Requirements and packaging:
@@ -297,6 +317,7 @@ means the documented strict subset.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
+| `mtls_certificates` | partial — client-certificate outbound fetch; per-entry keys `binding`, `certificate_id` (26 lowercase alphanumeric characters); key material never in toml — the provider reads it from the render-inputs credential channel (`mtls-certificates.json`). `env.<binding>.fetch()` relays through `facade-mtls` and the provider, which presents the certificate; redirects pass through unhandled and the egress policy applies. See [mTLS certificates](bindings/mtls-certificates.md) | `project_cfg.rs` `mtls_certificates` arm |
 | `pg` | supported — of-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
@@ -486,7 +507,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 
 That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
-`mtls_certificates`, `pipelines`, `dispatch_namespaces`,
+`pipelines`, `dispatch_namespaces`,
 `wasm_modules`, `text_blobs`, `data_blobs`, `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,
@@ -506,6 +527,15 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
+  is embedded in `of`, content-addressed by exact bytes, and resolves
+  `@cloudflare/config` upward from the project config. Fresh installs and
+  upgrades no longer depend on a checkout or companion script in that mode.
+- 2026-12-19: the `--config-sandbox=worker` driver and its two shims are
+  embedded in `of` and materialized as one content-addressed tree, so
+  single-file installs no longer depend on companion scripts.
+  `@cloudflare/config` resolution for that mode is anchored at the worker
+  project rather than the driver's cache location.
 - 2026-12-17: split migration classification into CLI build effects,
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute
@@ -532,7 +562,7 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 - 2026-11-23: `of deploy` / `of check` accept
   `--config-sandbox=worker`, which evaluates the config in a workerd
   dynamic worker (no host FS/network, 5 s wall-clock deadline) and keeps
-  validation/conversion on the trusted side; `node` remains the default.
+  validation/conversion in a second isolated worker; `node` remains the default.
   See [config-sandbox-spike.md](config-sandbox-spike.md).
 - 2026-11-22: `cloudflare.config.ts` / `.js` (the `cf` CLI programmatic
   format) is now evaluated through Cloudflare's official

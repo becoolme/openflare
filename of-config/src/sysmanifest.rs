@@ -32,7 +32,7 @@ use crate::manifest::{valid_compat_date, valid_module_name, ModuleType};
 pub const FACADE_MANIFEST_SCHEMA_VERSION: u32 = 3;
 
 /// Service names whose endpoints fill [`FacadeRefs`].
-const REQUIRED_FACADES: [&str; 13] = [
+const REQUIRED_FACADES: [&str; 14] = [
     "facade-kv",
     "facade-r2",
     "facade-assets",
@@ -46,6 +46,7 @@ const REQUIRED_FACADES: [&str; 13] = [
     "facade-vectorize",
     "facade-browser",
     "facade-ai",
+    "facade-mtls",
 ];
 
 /// Service name of the T6 egress worker — required since T6: it is the
@@ -485,6 +486,7 @@ pub fn parse_facade_manifest(json: &str) -> Result<FacadeManifest, ConfigError> 
         vectorize: endpoint(REQUIRED_FACADES[10], "facades.required")?,
         browser: endpoint(REQUIRED_FACADES[11], "facades.required")?,
         ai: endpoint(REQUIRED_FACADES[12], "facades.required")?,
+        mtls: endpoint(REQUIRED_FACADES[13], "facades.required")?,
     };
     let egress = endpoint(EGRESS_SERVICE, "egress.required")?;
     let deny_outbound = endpoint(DENY_OUTBOUND_SERVICE, "denyOutbound.required")?;

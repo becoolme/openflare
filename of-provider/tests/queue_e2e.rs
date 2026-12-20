@@ -110,6 +110,7 @@ fn svc_with_queue(queue_client: Option<Arc<QueueClient>>, f: &Fixture) -> Arc<Te
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     })
 }
 
@@ -378,6 +379,7 @@ async fn permission_denied_read_only_binding() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (st, _) = call(
         svc.clone(),
