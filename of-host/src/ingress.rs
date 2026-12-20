@@ -2028,13 +2028,8 @@ async fn proxy_inner(
         if let Some(r) = &record {
             cf.merge_geo(r);
         }
-        let visitor = crate::edge_security::Visitor {
-            ip,
-            country: cf.country.as_deref(),
-            asn: cf.asn,
-            host: &host,
-            req: &req,
-        };
+        let visitor =
+            crate::edge_security::Visitor::new(ip, cf.country.as_deref(), cf.asn, &host, &req);
         if let Some(status) = state.traffic.security.check(policy, target, visitor) {
             return Ok((
                 if status == 429 {
