@@ -16,18 +16,68 @@ pub struct Rule {
     pub host: String,
     pub port: String,
     pub action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_by: Option<CountBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitigation_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip_rules: Vec<String>,
     pub simulate: bool,
     pub rate: u32,
     pub period: u32,
     pub burst: u32,
     pub groups: Vec<Vec<Condition>>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
     Block,
     Log,
     Limit,
+    Skip,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy, Default, Hash)]
+#[serde(rename_all = "camelCase")]
+pub enum CountBy {
+    #[default]
+    Ip,
+    IpHost,
+    IpPath,
+    IpHostPath,
+    Identity,
+}
+impl Rule {
+    pub fn order(&self) -> (bool, u16) {
+        (self.action == Action::Limit, self.priority.unwrap_or(1000))
+    }
+    fn valid_options(&self, index: usize, rules: &[Rule]) -> bool {
+        if self.priority.is_some_and(|v| v > 10000)
+            || self.mitigation_seconds.is_some_and(|v| v > 86400)
+            || (self.action != Action::Limit
+                && (self.count_by.is_some() || self.mitigation_seconds.is_some()))
+        {
+            return false;
+        }
+        if self.action != Action::Skip {
+            return self.skip_rules.is_empty();
+        }
+        // Exceptions are explicit, forward-only and cannot override inherited rules.
+        let mut unique = std::collections::HashSet::new();
+        !self.groups.is_empty()
+            && (1..=100).contains(&self.skip_rules.len())
+            && self.skip_rules.iter().all(|id| {
+                unique.insert(id)
+                    && rules.iter().enumerate().any(|(j, target)| {
+                        target.id == *id
+                            && target.action != Action::Skip
+                            && self.resource == target.resource
+                            && (self.order(), index) < (target.order(), j)
+                    })
+            })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy)]
 #[serde(rename_all = "camelCase")]
@@ -44,13 +94,16 @@ pub enum Field {
     /// and dot-segment resolution. Where upstreams resolve a path
     /// differently, the condition holds if it holds for any resolution.
     /// Values are percent-decoded too. Malformed request encodings match
-    /// every condition.
+    /// every condition. A `skip` rule lifts other rules, so there the
+    /// condition must hold for every resolution and malformed encodings
+    /// match none.
     Path,
     Method,
     Agent,
     Header,
     /// Query after one percent-decoding pass, which values also get.
-    /// Malformed request encodings match every condition.
+    /// Malformed request encodings match every condition, but none in a
+    /// `skip` rule.
     Query,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy)]
@@ -155,8 +208,9 @@ impl Policy {
             && self.lists.iter().all(|(id, v)| {
                 identifier(id) && (1..=512).contains(&v.len()) && v.iter().all(|s| valid_network(s))
             })
-            && self.rules.iter().all(|r| {
-                identifier(&r.id)
+            && self.rules.iter().enumerate().all(|(i, r)| {
+                r.valid_options(i, &self.rules)
+                    && identifier(&r.id)
                     && seen.insert(&r.id)
                     && !self.lists.contains_key(&r.id)
                     && r.resource.len() <= 256

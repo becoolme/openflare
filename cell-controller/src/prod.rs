@@ -830,6 +830,61 @@ pub fn queue_dispatch_deps(
     Ok(Some(dispatcher))
 }
 
+/// Build the read-only object store for the AE query executor from
+/// `[objstore]`. Returns Ok(None) when the section is absent — the kind
+/// then has no executor (fail closed by omission, not by error).
+pub fn build_objstore_sections(
+    objstore: Option<&ObjstoreToml>,
+) -> Result<Option<std::sync::Arc<dyn of_objstore::ObjectStore>>, String> {
+    let Some(o) = objstore else {
+        return Ok(None);
+    };
+    match o.backend.as_deref() {
+        Some("fs") => {
+            let fs = o.fs.as_ref().ok_or("objstore.fs missing")?;
+            let store = of_objstore::FsStore::new(fs.root.clone())
+                .map_err(|e| format!("objstore fs: {e}"))?;
+            tracing::info!(root = %fs.root.display(), "objstore backend = fs");
+            Ok(Some(std::sync::Arc::new(store)))
+        }
+        Some("s3") => {
+            let s3 = o.s3.as_ref().ok_or("objstore.s3 missing")?;
+            let access = of_securefs::load_service_secret(
+                &s3.access_key_file,
+                of_securefs::SecretPurpose::Credential,
+            )
+            .map_err(|e| format!("objstore s3 access key file: {e}"))?;
+            let secret = of_securefs::load_service_secret(
+                &s3.secret_key_file,
+                of_securefs::SecretPurpose::Credential,
+            )
+            .map_err(|e| format!("objstore s3 secret key file: {e}"))?;
+            let cfg = of_objstore::S3StoreConfig {
+                endpoint: s3.endpoint.clone(),
+                region: s3.region.clone(),
+                bucket: s3.bucket.clone(),
+                access_key: String::from_utf8_lossy(&access.into_bytes())
+                    .trim()
+                    .to_string(),
+                secret_key: of_objstore::sigv4::SecretString::new(
+                    String::from_utf8_lossy(&secret.into_bytes())
+                        .trim()
+                        .to_string(),
+                ),
+                timeout: std::time::Duration::from_millis(s3.timeout_ms),
+                conditional_writes: s3.conditional_writes,
+                retries: 2,
+                prefix: s3.prefix.clone().unwrap_or_default(),
+            };
+            let store = of_objstore::S3Store::new(cfg).map_err(|e| format!("objstore s3: {e}"))?;
+            tracing::info!(endpoint = %s3.endpoint, bucket = %s3.bucket, "objstore backend = s3");
+            Ok(Some(std::sync::Arc::new(store)))
+        }
+        Some(other) => Err(format!("objstore backend '{other}' unsupported")),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{default_holder_from, workflow_backend_present, SHARED_CRON_HOLDER};

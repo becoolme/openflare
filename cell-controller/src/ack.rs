@@ -90,6 +90,10 @@ pub struct AckReport {
 pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_security: bool,
+    /// Every live host enforces v2 policy fields. The controller derives
+    /// this from the hosts' `/readyz` answers; a configured value is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_security_v2: bool,
     /// Cron delivery wired (pods + single-replica lease).
     pub cron: bool,
     /// ASSETS materialization available (host asset sync + provider).
@@ -423,6 +427,14 @@ pub struct AckCapabilities {
     /// this generation. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_stopped_state: bool,
+    /// `{"type":"mtlsCertificate"}` bindings and the tenant `mtls`
+    /// render-inputs credential payload are both understood by this cell
+    /// generation. A pre-mTLS cell rejects the signed binding variant at
+    /// snapshot parse or drops the credential payload, so the control plane
+    /// only admits mTLS certificate bindings onto cells that claim it.
+    /// Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mtls_certificates: bool,
     /// `WorkerDesired.trafficSplit` weighted version routing is
     /// understood: the cell serves each listed version and chooses per
     /// request by percentage. A cell omitting this bit causes the

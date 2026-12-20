@@ -158,54 +158,15 @@ pub struct WindowIn {
 pub struct CollectionIn {
     #[serde(default)]
     pub security_events: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub security_counts: Vec<serde_json::Value>,
     pub version: u32,
     #[serde(default)]
     pub windows: Vec<WindowIn>,
 }
 
-// ---- plane wire format (`trafficReportSchema`) ----
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PathOut {
-    pub path: String,
-    pub requests: u64,
-    pub bytes_out: u64,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct CountryOut {
-    pub country: String,
-    pub requests: u64,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowOut {
-    pub hostname: String,
-    pub bucket_start_ms: u64,
-    pub requests: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-    pub status: BTreeMap<&'static str, u64>,
-    pub methods: BTreeMap<&'static str, u64>,
-    pub visitors: Vec<String>,
-    pub approximate: bool,
-    pub paths: Vec<PathOut>,
-    pub countries: Vec<CountryOut>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TrafficReport {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub security_events: Vec<serde_json::Value>,
-    pub schema_version: u32,
-    pub cell_id: String,
-    pub generated_at_ms: u64,
-    pub windows: Vec<WindowOut>,
-}
+mod report;
+pub use report::{CountryOut, PathOut, TrafficReport, WindowOut};
 
 // ---- validation mirroring the plane schema ----
 
@@ -1251,13 +1212,16 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
                 Ok(mut collection) => {
                     result.collected += 1;
                     // Samples never participate in the retryable minute counters.
-                    if !collection.security_events.is_empty() {
+                    if !collection.security_events.is_empty()
+                        || !collection.security_counts.is_empty()
+                    {
                         let report = TrafficReport {
                             schema_version: 1,
                             cell_id: self.cell_id.clone(),
                             generated_at_ms: now_ms,
                             windows: vec![],
                             security_events: std::mem::take(&mut collection.security_events),
+                            security_counts: std::mem::take(&mut collection.security_counts),
                         };
                         if let Err(error) = self.sink.push(&report).await {
                             tracing::warn!(%error,"security samples dropped");
@@ -1294,6 +1258,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             }
             let report = TrafficReport {
                 security_events: vec![],
+                security_counts: vec![],
                 schema_version: 1,
                 cell_id: self.cell_id.clone(),
                 generated_at_ms: now_ms,
@@ -1398,6 +1363,7 @@ mod tests {
     fn collection(minute_ms: u64, hosts: Vec<HostIn>) -> CollectionIn {
         CollectionIn {
             security_events: vec![],
+            security_counts: vec![],
             version: 1,
             windows: vec![WindowIn {
                 minute_start: minute_ms / 1_000,
@@ -1614,6 +1580,7 @@ mod tests {
                 Some(c) => Ok(c),
                 None => Ok(CollectionIn {
                     security_events: vec![],
+                    security_counts: vec![],
                     version: 1,
                     windows: vec![],
                 }),
@@ -1640,7 +1607,7 @@ mod tests {
     #[tokio::test]
     async fn edge_security_samples_ship_without_completed_windows() {
         let source=FakeSource {data:Mutex::new(BTreeMap::from([("pod".into(),vec![
-            serde_json::from_value(serde_json::json!({"version":1,"securityEvents":[{"rule":"test"}],"windows":[]})).unwrap()
+            serde_json::from_value(serde_json::json!({"version":1,"securityCounts":[{"count":600}],"securityEvents":[{"rule":"test"}],"windows":[]})).unwrap()
         ])]))};
         let sink = Arc::new(FakeSink {
             fail: Mutex::new(false),
@@ -1652,6 +1619,10 @@ mod tests {
         shipper.tick(NOW).await;
         let reports = sink.reports.lock().unwrap();
         assert_eq!(reports.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&reports[0]).unwrap()["securityCounts"][0]["count"],
+            600
+        );
         assert_eq!(
             serde_json::to_value(&reports[0]).unwrap()["securityEvents"][0]["rule"],
             "test"
@@ -1671,6 +1642,7 @@ mod tests {
             vec![
                 CollectionIn {
                     security_events: vec![],
+                    security_counts: vec![],
                     version: 1,
                     windows: vec![],
                 },

@@ -970,7 +970,12 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
             plc_a.clone(),
             &fx.dir.path().join("snap-tmp"),
         ),
-        test_params(),
+        // Enough time for a clean exit on a slow machine: a killed
+        // generation is scanned in full.
+        of_host::supervisor::SupervisorParams {
+            kill_grace: Duration::from_secs(5),
+            ..test_params()
+        },
     );
     wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
 
@@ -999,6 +1004,36 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
     let (st0, _, _) = http_get(ig.addr, "wf.test", "/status?id=x", &[]).await;
     assert!(st0 != 503, "gen1 must serve before the switch: {st0}");
 
+    // Commit a baseline, then write past it: the switch must keep the
+    // newer local data, and after a clean exit of the real workerd it
+    // must do so without a full content scan (#1298).
+    let create = || async {
+        let (st, _, body) = http_get(ig.addr, "wf.test", "/create", &[]).await;
+        assert_eq!(st, 200, "create failed: {body}");
+        body.split('"').nth(3).expect("instance id").to_string()
+    };
+    let mut ids = vec![create().await];
+    let scope = of_host::do_placement::PlacementScope {
+        tenant: "t1".into(),
+        worker: WORKER_ID.into(),
+        class_key: WF_UKEY.into(),
+        class_dir: r1.tenant_dir.join(WORKER_ID).join(WF_UKEY),
+    };
+    let epoch = plc_a.record(&scope).unwrap().expect("gen-1 lease").epoch;
+    of_host::do_snapshot::upload_snapshot(
+        &store,
+        &plc_a,
+        &scope,
+        of_host::do_placement::PlacementEpoch(epoch),
+        1,
+        &fx.dir.path().join("baseline-tmp"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .expect("baseline snapshot");
+    ids.push(create().await);
+
+    let skipped_before = scans_skipped();
     // Apply gen-2 → serialized DO switch begins.
     let r2 = render_wf_spec(&fx, 2, WF_MODULE, "2026-09-08");
     h1.send(SupervisorCmd::Apply(Box::new(r2.spec))).await;
@@ -1025,8 +1060,202 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
         statuses.len() > 2,
         "switch gap collapsed — hold window untested"
     );
+    for id in &ids {
+        let (st, _, body) = http_get(ig.addr, "wf.test", &format!("/status?id={id}"), &[]).await;
+        assert_eq!(st, 200, "instance {id} lost by the switch: {body}");
+    }
+    assert_eq!(
+        scans_skipped() - skipped_before,
+        1,
+        "a clean switch must skip the content scan"
+    );
     ig.stop().await;
     h1.send(SupervisorCmd::Stop).await;
     wait_state(&rt, TenantState::Stopped, Duration::from_secs(15)).await;
     h1.join().await;
+}
+
+/// Writes a checkable payload in every step. A resumed run replays the
+/// stored results, so each restart re-reads and verifies everything the
+/// instance wrote before it.
+const WF_MODULE_WRITER: &str = r#"import { WorkflowEntrypoint } from "cloudflare:workers";
+const STEPS = 300;
+const payload = (i) => `${i}:`.padEnd(4096, String.fromCharCode(97 + (i % 26)));
+export class OrderFlow extends WorkflowEntrypoint {
+  async run(event, step) {
+    for (let i = 0; i < STEPS; i++) {
+      const got = await step.do(`s${i}`, async () => { await scheduler.wait(60); return payload(i); });
+      if (got !== payload(i)) throw new Error(`step ${i} came back damaged`);
+    }
+    return `verified-${STEPS}`;
+  }
+}
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (url.pathname === "/create") { const i = await env.WF.create(); return Response.json({ id: i.id }); }
+    if (url.pathname === "/status") { const i = await env.WF.get(url.searchParams.get("id")); return Response.json(await i.status()); }
+    return new Response("nf", { status: 404 });
+  }
+};
+"#;
+
+/// Full `PRAGMA integrity_check` over every database under `dir`;
+/// returns how many were checked.
+fn assert_databases_sound(dir: &Path, when: &str) -> usize {
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            checked += assert_databases_sound(&p, when);
+        } else if p.extension().is_some_and(|e| e == "sqlite") {
+            let c = rusqlite::Connection::open_with_flags(
+                &p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            c.busy_timeout(Duration::from_secs(5)).unwrap();
+            let ok: String = c
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("{when}: {}: {e}", p.display()));
+            assert_eq!(ok, "ok", "{when}: {}", p.display());
+            checked += 1;
+        }
+    }
+    checked
+}
+
+/// Switches that skipped the content scan so far in this process. The tests
+/// share the counter, so compare two readings taken under the test lock.
+fn scans_skipped() -> u64 {
+    of_host::metrics::registry()
+        .render()
+        .lines()
+        .find_map(|l| l.strip_prefix("of_host_do_restore_scan_skipped_total{tenant=\"t1\"} "))
+        .map_or(0, |v| v.trim().parse::<f64>().unwrap() as u64)
+}
+
+/// #1298: repeated switches while a real workerd keeps writing. No
+/// switch scans the content, so this test does: every database must
+/// stay sound and every stored step must read back as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires OF_WORKERD_BIN"]
+async fn repeated_switches_under_writes_keep_databases_sound() {
+    // Raise for a longer soak.
+    let rounds: u64 = std::env::var("OF_SWITCH_SOAK_ROUNDS")
+        .map_or(6, |v| v.parse().expect("OF_SWITCH_SOAK_ROUNDS"));
+    init_logs();
+    let _wd_guard = WORKERD_TEST_LOCK.lock().await;
+    let fx = Fixture::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE_WRITER, "2026-09-08");
+    let plc = holder("soak", store.clone());
+    let h = of_host::supervisor::spawn_supervisor(
+        TenantRuntime::new("t1"),
+        r1.spec,
+        deps(store.clone(), plc.clone(), &fx.dir.path().join("snap-tmp")),
+        test_params(),
+    );
+    let rt = h.runtime();
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
+    let get = |path: String| {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], worker_port(&rt)));
+        async move { http_get(addr, "wf.test", &path, &[]).await }
+    };
+
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let (st, _, body) = get("/create".into()).await;
+        assert_eq!(st, 200, "create failed: {body}");
+        ids.push(body.split('"').nth(3).expect("instance id").to_string());
+    }
+    let scope = of_host::do_placement::PlacementScope {
+        tenant: "t1".into(),
+        worker: WORKER_ID.into(),
+        class_key: WF_UKEY.into(),
+        class_dir: r1.tenant_dir.join(WORKER_ID).join(WF_UKEY),
+    };
+    let snapshot = |seq: u64| {
+        let epoch = plc.record(&scope).unwrap().expect("lease").epoch;
+        of_host::do_snapshot::upload_snapshot(
+            &store,
+            &plc,
+            &scope,
+            of_host::do_placement::PlacementEpoch(epoch),
+            seq,
+            &fx.dir.path().join("soak-tmp"),
+            of_host::do_placement_store::SnapKind::Periodic,
+            None,
+        )
+        .expect("snapshot")
+    };
+    let skipped_before = scans_skipped();
+
+    for round in 1..=rounds {
+        snapshot(round);
+        // Write past the snapshot, then switch mid-write.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let next = render_wf_spec(&fx, round + 1, WF_MODULE_WRITER, "2026-09-08").spec;
+        let digest = next.config_digest.clone();
+        h.send(SupervisorCmd::Apply(Box::new(next))).await;
+        let t0 = std::time::Instant::now();
+        while rt.state() != TenantState::Ready
+            || rt.serving_digest().as_deref() != Some(digest.as_str())
+        {
+            assert!(
+                t0.elapsed() < Duration::from_secs(40),
+                "round {round}: switch stuck in {:?}",
+                rt.state()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let n = assert_databases_sound(&scope.class_dir, &format!("round {round}"));
+        assert!(n >= ids.len(), "round {round}: only {n} databases");
+        // The first status call wakes each engine so it resumes writing.
+        for id in &ids {
+            let (st, _, body) = get(format!("/status?id={id}")).await;
+            assert_eq!(st, 200, "round {round}: {id} lost: {body}");
+            assert!(!body.contains("errored"), "round {round}: {id}: {body}");
+        }
+        eprintln!(
+            "round {round}: switched in {:?}, {n} databases sound",
+            t0.elapsed()
+        );
+    }
+    // A generation that does not exit cleanly is scanned in full, so not
+    // every round has to skip, but the skip path must have been used.
+    let skips = scans_skipped() - skipped_before;
+    eprintln!("{skips} of {rounds} switches skipped the scan");
+    assert!(skips > 0, "no switch took the path under test");
+
+    let t0 = std::time::Instant::now();
+    for id in &ids {
+        loop {
+            let (_, _, body) = get(format!("/status?id={id}")).await;
+            if body.contains("verified-300") {
+                break;
+            }
+            assert!(!body.contains("errored"), "{id}: {body}");
+            assert!(
+                t0.elapsed() < Duration::from_secs(150),
+                "{id} stuck: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    // A snapshot taken now passes the full verification of a restore.
+    let snap = snapshot(rounds + 1);
+    let copy = of_host::do_placement::PlacementScope {
+        class_dir: fx.dir.path().join("restored").join(WF_UKEY),
+        ..scope.clone()
+    };
+    std::fs::create_dir_all(copy.class_dir.parent().unwrap()).unwrap();
+    assert!(of_host::do_snapshot::restore_snapshot(&store, &snap, &copy, false, None).unwrap());
+    assert!(assert_databases_sound(&copy.class_dir, "restored copy") >= ids.len());
+
+    h.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(15)).await;
+    h.join().await;
+    assert_databases_sound(&scope.class_dir, "after stop");
 }

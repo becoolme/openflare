@@ -9,23 +9,31 @@
 //! canonical forms (see `canonical_paths`) and a condition holds when it
 //! holds for any of them. A malformed percent triplet or invalid UTF-8 has no
 //! canonical form and matches every condition on that field. Both choices
-//! fail closed, which is sound because every action restricts or observes.
+//! fail closed for actions that restrict or observe.
+//!
+//! A `Skip` rule lifts restrictions, so failing closed is the reverse: its
+//! condition must hold for every canonical form, and a value without one
+//! matches no condition.
 use crate::route::RouteTarget;
 use axum::extract::Request;
 use of_config::Cidr;
-use snapshot_protocol::edge::{Action, Condition, Field, Op, Policy, Rule};
+use sha2::{Digest, Sha256};
+use snapshot_protocol::edge::{Action, Condition, CountBy, Field, Op, Policy, Rule};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     net::{IpAddr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::Instant,
 };
 
+mod buckets;
+use buckets::{Buckets, Dimension, Take};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileError;
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid network in edge security policy")
+        f.write_str("invalid edge security policy")
     }
 }
 impl std::error::Error for CompileError {}
@@ -42,6 +50,9 @@ pub struct Compiled {
 }
 impl Compiled {
     pub fn new(policy: &Policy) -> Result<Self, CompileError> {
+        if !policy.valid() {
+            return Err(CompileError);
+        }
         let mut nets = HashMap::new();
         for (name, values) in &policy.lists {
             let mut parsed = Vec::with_capacity(values.len());
@@ -73,9 +84,12 @@ impl Compiled {
                 }
             }
         }
+        let mut policy = policy.clone();
+        // Stable ordering preserves the v1 firewall-before-limits contract.
+        policy.rules.sort_by_key(Rule::order);
         Ok(Self {
             inline,
-            policy: policy.clone(),
+            policy,
             nets,
             paths,
             queries,
@@ -233,6 +247,7 @@ fn path_value(value: &str) -> String {
 }
 
 pub struct Visitor<'a> {
+    pub identity: Option<&'a str>,
     pub ip: Option<IpAddr>,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
@@ -255,12 +270,58 @@ impl<'a> Visitor<'a> {
             asn,
             host,
             req,
+            identity: None,
             path: OnceLock::new(),
             query: OnceLock::new(),
         }
     }
+
+    /// The user asserted by a trusted identity proxy, if any.
+    pub fn with_identity(mut self, identity: Option<&'a str>) -> Self {
+        self.identity = identity;
+        self
+    }
 }
 impl Visitor<'_> {
+    fn dimension(&self, rule: &Rule) -> Dimension {
+        let by = rule.count_by.unwrap_or_default();
+        let mut ip = self.ip.map(rate_limit_ip);
+        let hash = match by {
+            CountBy::Ip => None,
+            CountBy::Identity => self.identity.map(|value| {
+                ip = None;
+                Sha256::digest(value.as_bytes()).into()
+            }),
+            _ => {
+                let mut digest = Sha256::new();
+                if matches!(by, CountBy::IpHost | CountBy::IpHostPath) {
+                    digest.update(self.host.as_bytes());
+                }
+                digest.update([0]);
+                if matches!(by, CountBy::IpPath | CountBy::IpHostPath) {
+                    // Canonical, so respelling a path does not open a new
+                    // bucket. Paths without a canonical form share one.
+                    match self.path() {
+                        CanonicalText::Valid(forms) => {
+                            for form in forms {
+                                digest.update(form.as_bytes());
+                                digest.update([0]);
+                            }
+                        }
+                        _ => digest.update([1]),
+                    }
+                }
+                Some(digest.finalize().into())
+            }
+        };
+        Dimension {
+            by,
+            ip,
+            hash,
+            cooldown: rule.mitigation_seconds.unwrap_or_default(),
+        }
+    }
+
     fn path(&self) -> &CanonicalText {
         self.path.get_or_init(|| {
             canonical_paths(self.req.uri().path())
@@ -277,7 +338,8 @@ impl Visitor<'_> {
         })
     }
 
-    fn matches(&self, c: &Condition, policy: &Compiled) -> bool {
+    // `lifts` is set for a rule that lifts restrictions; see the module docs.
+    fn matches(&self, c: &Condition, policy: &Compiled, lifts: bool) -> bool {
         let value = c.value.as_str();
         let text = |s: &str| match c.op {
             Op::Prefix => s.starts_with(value),
@@ -285,19 +347,27 @@ impl Visitor<'_> {
             _ => s == value,
         };
         // Path and query: true when any canonical form satisfies the
-        // operator, and always true without a canonical form.
+        // operator, and always true without a canonical form. With `lifts`,
+        // every form must satisfy it, and no canonical form is no match.
         let canonical = |text: &CanonicalText, values: &HashMap<String, String>| {
             let value = values.get(value).map_or(value, String::as_str);
             match text {
-                CanonicalText::Invalid => true,
+                CanonicalText::Invalid => !lifts,
                 CanonicalText::Missing => c.op == Op::Missing,
-                CanonicalText::Valid(forms) => forms.iter().any(|s| match c.op {
-                    Op::Missing => false,
-                    Op::Not => s != value,
-                    Op::Prefix => s.starts_with(value),
-                    Op::Contains => s.contains(value),
-                    Op::Is => s == value,
-                }),
+                CanonicalText::Valid(forms) => {
+                    let holds = |s: &String| match c.op {
+                        Op::Missing => false,
+                        Op::Not => s != value,
+                        Op::Prefix => s.starts_with(value),
+                        Op::Contains => s.contains(value),
+                        Op::Is => s == value,
+                    };
+                    if lifts {
+                        forms.iter().all(holds)
+                    } else {
+                        forms.iter().any(holds)
+                    }
+                }
             }
         };
         let found = match c.field {
@@ -342,58 +412,6 @@ impl Visitor<'_> {
         }
     }
 }
-#[derive(Default)]
-struct Buckets {
-    map: HashMap<Key, (Instant, f64)>,
-    // Global and per-team bounds. Overflow only recycles the inserting
-    // team's oldest bucket while it is over its own allocation.
-    order: HashMap<String, VecDeque<Key>>,
-    teams: VecDeque<String>,
-}
-type Key = (String, String, String, Option<IpAddr>, bool, u32, u32, u32);
-impl Buckets {
-    fn take(&mut self, key: Key, now: Instant) -> bool {
-        let (_, _, _, _, _, rate, period, burst) = key;
-        if !self.map.contains_key(&key) {
-            let team = &key.0;
-            if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
-                if let Some(old) = self.order.get_mut(team).and_then(VecDeque::pop_front) {
-                    self.map.remove(&old);
-                }
-            } else if self.map.len() >= 100_000 {
-                if let Some(first) = self.teams.pop_front() {
-                    if let Some(q) = self.order.get_mut(&first) {
-                        if let Some(old) = q.pop_front() {
-                            self.map.remove(&old);
-                        }
-                        if q.is_empty() {
-                            self.order.remove(&first);
-                        } else {
-                            self.teams.push_back(first);
-                        }
-                    }
-                }
-            }
-            self.order
-                .entry(team.clone())
-                .or_insert_with(|| {
-                    self.teams.push_back(team.clone());
-                    VecDeque::new()
-                })
-                .push_back(key.clone());
-        }
-        let (last, tokens) = self.map.entry(key).or_insert((now, burst as f64));
-        *tokens = (*tokens
-            + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
-            .min(burst as f64);
-        *last = now;
-        if *tokens < 1.0 {
-            return false;
-        }
-        *tokens -= 1.0;
-        true
-    }
-}
 // The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
 // count as IPv4, and IPv6 is masked to its /64 prefix, because one host
 // usually holds a whole /64 and could otherwise rotate through it.
@@ -404,13 +422,47 @@ fn rate_limit_ip(ip: IpAddr) -> IpAddr {
     }
 }
 #[derive(Default)]
+struct Observations {
+    samples: Vec<serde_json::Value>,
+    totals: HashMap<Series, i32>,
+}
+#[derive(Hash, PartialEq, Eq)]
+struct Series {
+    team: String,
+    resource: String,
+    host: String,
+    rule: String,
+    action: Action,
+    simulate: bool,
+    country: Option<String>,
+    asn: Option<u32>,
+    minute: u64,
+}
+impl Series {
+    fn event(&self, time: u64) -> serde_json::Value {
+        serde_json::json!({"team":self.team,"resource":self.resource,"host":self.host,"rule":self.rule,
+           "action":self.action,"simulate":self.simulate,"country":self.country,"asn":self.asn,"time":time})
+    }
+}
+#[derive(Default)]
 pub struct Engine {
     buckets: Mutex<Buckets>,
-    events: Mutex<Vec<serde_json::Value>>,
+    events: Mutex<Observations>,
 }
 impl Engine {
-    pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
+    pub fn drain(&self) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let observations =
+            std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()));
+        let totals = observations
+            .totals
+            .into_iter()
+            .map(|(key, count)| {
+                let mut event = key.event(key.minute * 60000);
+                event["count"] = count.into();
+                event
+            })
+            .collect();
+        (observations.samples, totals)
     }
     pub fn check(&self, p: &Compiled, t: &RouteTarget, v: Visitor<'_>) -> Option<u16> {
         let team = t.tenant_id();
@@ -423,49 +475,85 @@ impl Engine {
                 "",
             ),
         };
-        // An enforced deny takes precedence over throttling, regardless of creation order.
-        for limit in [false, true] {
-            for r in &p.policy.rules {
-                if (r.action == Action::Limit) != limit || !applies(r, resource, port, v.host) {
+        let mut skipped = std::collections::HashSet::new();
+        for r in &p.policy.rules {
+            if skipped.contains(&r.id) || !applies(r, resource, port, v.host) {
+                continue;
+            }
+            let limit = r.action == Action::Limit;
+            let lifts = r.action == Action::Skip;
+            if !r.groups.is_empty()
+                && !r
+                    .groups
+                    .iter()
+                    .any(|g| g.iter().all(|c| v.matches(c, p, lifts)))
+            {
+                continue;
+            }
+            if limit {
+                // Hash paths and identities outside the shared bucket lock.
+                let key = (
+                    team.into(),
+                    resource.into(),
+                    r.id.clone(),
+                    v.dimension(r),
+                    r.simulate,
+                    r.rate,
+                    r.period,
+                    r.burst,
+                );
+                let taken = self
+                    .buckets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(key, Instant::now());
+                if taken == Take::Untracked {
+                    crate::metrics::registry().inc(
+                        "of_host_edge_rate_limit_untracked_total",
+                        &[("tenant_id", team)],
+                        1.0,
+                    );
+                }
+                if taken != Take::Limited {
                     continue;
                 }
-                if !r.groups.is_empty()
-                    && !r.groups.iter().any(|g| g.iter().all(|c| v.matches(c, p)))
-                {
-                    continue;
-                }
-                if limit
-                    && self.buckets.lock().unwrap_or_else(|e| e.into_inner()).take(
-                        (
-                            team.into(),
-                            resource.into(),
-                            r.id.clone(),
-                            v.ip.map(rate_limit_ip),
-                            r.simulate,
-                            r.rate,
-                            r.period,
-                            r.burst,
-                        ),
-                        Instant::now(),
-                    )
-                {
-                    continue;
-                }
+            }
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let series = Series {
+                team: team.into(),
+                resource: resource.into(),
+                host: v.host.into(),
+                rule: r.id.clone(),
+                action: r.action,
+                simulate: r.simulate,
+                country: v.country.map(str::to_owned),
+                asn: v.asn,
+                minute: time / 60000,
+            };
+            {
                 let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
-                if events.len() < 512 {
-                    let time = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    events.push(serde_json::json!({
-                        "team":team,"resource":resource,"host":v.host,"rule":r.id,
-                        "action":r.action,"simulate":r.simulate,"country":v.country,"asn":v.asn,
-                        "time":time
-                    }));
+                if events.samples.len() < 512 {
+                    events.samples.push(series.event(time));
                 }
-                if !r.simulate && r.action != Action::Log {
-                    return Some(if limit { 429 } else { 403 });
+                // Keep counting known series after the distinct-series cap.
+                // Stay within the signed 32-bit wire bound even on stalled collection.
+                if let Some(count) = events.totals.get_mut(&series) {
+                    *count = count.saturating_add(1);
+                } else if events.totals.len() < 2048 {
+                    events.totals.insert(series, 1);
                 }
+            }
+            if r.simulate {
+                continue;
+            }
+            match r.action {
+                Action::Log => {}
+                Action::Skip => skipped.extend(r.skip_rules.iter()),
+                Action::Limit => return Some(429),
+                Action::Block => return Some(403),
             }
         }
         None
@@ -501,6 +589,10 @@ mod tests {
                 rate: 1,
                 period: 60,
                 burst: 1,
+                priority: None,
+                count_by: None,
+                mitigation_seconds: None,
+                skip_rules: vec![],
                 groups: vec![vec![Condition {
                     field,
                     op,
@@ -526,26 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn edge_security_bucket_refills_and_isolates() {
-        let mut b = Buckets::default();
-        let now = Instant::now();
-        let mut k: Key = (
-            "t".into(),
-            "app".into(),
-            "rule".into(),
-            None,
-            false,
-            60,
-            60,
-            1,
-        );
-        assert!(b.take(k.clone(), now));
-        assert!(!b.take(k.clone(), now));
-        assert!(b.take(k.clone(), now + std::time::Duration::from_secs(1)));
-        k.1 = "other".into();
-        assert!(b.take(k, now));
-    }
-    #[test]
     fn edge_security_match_fields_and_unknowns() {
         let req = Request::builder()
             .uri("/login?q=1")
@@ -570,6 +642,7 @@ mod tests {
                     name: "X-Tag".into(),
                 },
                 &p,
+                false,
             )
         };
         assert!(check(Field::Host, Op::Is, "*.example.org"));
@@ -735,7 +808,9 @@ mod tests {
         }
         assert!(blocked(Op::Is, "/admin", "/x\\..\\admin"));
         assert!(!blocked(Op::Not, "/admin", "/x/%2e%2e/%61dmin"));
-        assert!(!blocked(Op::Missing, "", "/admin"));
+        // A path is never missing, so such a policy is refused.
+        let missing = string_rule(Action::Block, Field::Path, Op::Missing, "");
+        assert!(Compiled::new(&missing).is_err());
         for uri in ["/ADMIN", "/x/admin", "/administrator", "/admin/.."] {
             assert!(!blocked(Op::Is, "/admin", uri), "{uri}");
         }
@@ -796,6 +871,7 @@ mod tests {
                         value: value.into(),
                     },
                     &empty,
+                    false,
                 ),
                 "{field:?} {op:?} must fail closed"
             );
@@ -818,7 +894,7 @@ mod tests {
                 "name": ""
             }))
             .unwrap();
-            Visitor::new(None, None, None, host, &req).matches(&condition, &policy)
+            Visitor::new(None, None, None, host, &req).matches(&condition, &policy, false)
         };
         let cases: &[(&str, &str, &str, bool)] = &[
             // A wildcard host pattern matches subdomains at any depth, but
@@ -914,43 +990,54 @@ mod tests {
     }
 
     #[test]
-    fn edge_security_team_pressure_preserves_other_buckets() {
-        let mut b = Buckets::default();
-        let now = Instant::now();
-        let other: Key = (
-            "other".into(),
-            "w".into(),
-            "r".into(),
-            None,
-            false,
-            1,
-            60,
-            1,
-        );
-        assert!(b.take(other.clone(), now));
-        for n in 0..10002 {
-            assert!(b.take(
-                (
-                    "busy".into(),
-                    "w".into(),
-                    "r".into(),
-                    Some(IpAddr::V4(n.into())),
-                    false,
-                    1,
-                    60,
-                    1
-                ),
-                now
-            ));
+    fn edge_security_untracked_requests_pass_and_are_counted() {
+        let team = "edge-untracked-metric-team";
+        let engine = Engine::default();
+        let mut policy = string_rule(Action::Limit, Field::Path, Op::Prefix, "/");
+        (policy.rules[0].rate, policy.rules[0].period) = (1, 3600);
+        let policy = Compiled::new(&policy).unwrap();
+        let target = RouteTarget::Worker(crate::route::WorkerRoute {
+            tenant_id: team.into(),
+            worker_id: "w".into(),
+            ..Default::default()
+        });
+        let req = request("/");
+        let check = |n: u32| {
+            let ip = Some(IpAddr::V4(n.into()));
+            engine.check(
+                &policy,
+                &target,
+                Visitor::new(ip, None, None, "app.example.com", &req),
+            )
+        };
+        let counted = || {
+            crate::metrics::registry()
+                .render()
+                .lines()
+                .filter(|l| {
+                    l.starts_with("of_host_edge_rate_limit_untracked_total{") && l.contains(team)
+                })
+                .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                .sum::<f64>()
+        };
+        for n in 0..10_000 {
+            assert_eq!(check(n), None);
         }
-        assert_eq!(b.map.len(), 10001);
-        assert!(!b.take(other, now));
+        assert_eq!(counted(), 0.0);
+        assert_eq!(check(10_000), None);
+        assert_eq!(check(10_000), None);
+        assert_eq!(counted(), 2.0);
+        // Tracked addresses stay limited and are not counted.
+        assert_eq!(check(0), Some(429));
+        assert_eq!(counted(), 2.0);
+        // Passing without a bucket is not a rule hit.
+        assert_eq!(engine.drain().0.len(), 1);
     }
 
     #[test]
     fn edge_security_scope_and_geo() {
         let mut p:Policy=serde_json::from_value(serde_json::json!({"lists":{"office":["192.0.2.0/24"]},"rules":[{
- "id":"a","action":"block","resource":"app","port":"web","host":"example.com","rate":1,"period":1,"burst":1,"simulate":false,
+ "id":"a","action":"block","resource":"app","port":"","host":"example.com","rate":1,"period":1,"burst":1,"simulate":false,
  "groups":[[{"field":"list","name":"","op":"is","value":"office"},{"field":"asn","name":"","op":"is","value":"123"},{"field":"country","name":"","op":"not","value":"US"}]]}]})).unwrap();
         let t = RouteTarget::Container(crate::route::ContainerRoute {
             tenant_id: "t".into(),
@@ -971,8 +1058,8 @@ mod tests {
         assert_eq!(check(&p, Some("CA"), "example.com"), Some(403));
         p.rules[0].simulate = true;
         assert_eq!(check(&p, Some("CA"), "example.com"), None);
-        assert_eq!(engine.drain().len(), 2);
-        assert!(engine.drain().is_empty());
+        assert_eq!(engine.drain().0.len(), 2);
+        assert!(engine.drain().0.is_empty());
     }
 
     fn ip_policy(list: &[&str], inline: Option<&str>) -> Policy {
@@ -985,7 +1072,7 @@ mod tests {
             }),
         };
         serde_json::from_value(serde_json::json!({
-            "lists": {"office": list},
+            "lists": if list.is_empty(){serde_json::json!({})}else{serde_json::json!({"office": list})},
             "rules": [{
                 "id": "r", "action": "block", "resource": "", "port": "", "host": "",
                 "rate": 1, "period": 60, "burst": 1, "simulate": false,
@@ -1066,5 +1153,159 @@ mod tests {
         }))
         .unwrap();
         assert!(Compiled::new(&missing).is_ok());
+    }
+
+    fn test_policy(action: &str) -> Policy {
+        serde_json::from_value(serde_json::json!({"lists":{},"rules":[{"id":"base","resource":"app","host":"","port":"","rate":1,"period":60,"burst":1,"groups":[],"simulate":false,"action":action}]})).unwrap()
+    }
+    fn hit(
+        engine: &Engine,
+        p: &Policy,
+        host: &str,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Option<u16> {
+        let target = RouteTarget::Container(crate::route::ContainerRoute {
+            tenant_id: "t".into(),
+            container_id: "app".into(),
+            port_name: "web".into(),
+        });
+        let mut req = Request::new(axum::body::Body::empty());
+        *req.uri_mut() = path.parse().unwrap();
+        engine.check(
+            &Compiled::new(p).unwrap(),
+            &target,
+            Visitor::new("192.0.2.1".parse().ok(), None, None, host, &req).with_identity(identity),
+        )
+    }
+    #[test]
+    fn dimensions_ignore_queries_and_fall_back_to_ip() {
+        for (by, other_host, other_path) in [
+            (CountBy::Ip, Some(429), Some(429)),
+            (CountBy::IpHost, None, Some(429)),
+            (CountBy::IpPath, Some(429), None),
+            (CountBy::IpHostPath, None, None),
+        ] {
+            let mut p = test_policy("limit");
+            p.rules[0].count_by = Some(by);
+            let e = Engine::default();
+            assert_eq!(hit(&e, &p, "a", "/one", None), None);
+            assert_eq!(hit(&e, &p, "a", "/one?q=2", None), Some(429));
+            assert_eq!(hit(&e, &p, "b", "/one", None), other_host);
+            assert_eq!(hit(&e, &p, "a", "/two", None), other_path);
+        }
+        let mut p = test_policy("limit");
+        p.rules[0].count_by = Some(CountBy::Identity);
+        let e = Engine::default();
+        for who in [Some("alice"), Some("bob"), None] {
+            assert_eq!(hit(&e, &p, "a", "/", who), None);
+            assert_eq!(hit(&e, &p, "b", "/other", who), Some(429));
+        }
+        assert!(!format!("{:?}", e.drain()).contains("alice"));
+    }
+    #[test]
+    fn skip_only_affects_selected_later_rules_when_enforced() {
+        let mut p = test_policy("block");
+        let skip = serde_json::json!({"id":"skip","resource":"app","action":"skip","skipRules":["base"],"priority":5,"host":"","port":"","rate":1,"period":60,"burst":1,"simulate":false,"groups":[[{"field":"path","name":"","op":"is","value":"/ok"}]]});
+        p.rules.push(serde_json::from_value(skip).unwrap());
+        let e = Engine::default();
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+        assert_eq!(hit(&e, &p, "a", "/other", None), Some(403));
+        p.rules[1].simulate = true;
+        assert_eq!(hit(&e, &p, "a", "/ok", None), Some(403));
+        p.rules[1].simulate = false;
+        p.rules[0].priority = Some(5);
+        assert!(Compiled::new(&p).is_err());
+        p.rules[0].priority = None;
+        p.rules[1].resource.clear();
+        assert!(Compiled::new(&p).is_err());
+        p.rules[1].resource = "app".into();
+        let mut limit = test_policy("limit").rules.remove(0);
+        limit.id = "quota".into();
+        limit.priority = Some(0);
+        p.rules.push(limit);
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+        assert_eq!(hit(&e, &p, "a", "/ok", None), Some(429));
+        p.rules[1].skip_rules.push("quota".into());
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+    }
+    #[test]
+    fn skip_needs_every_canonical_path_to_match() {
+        let mut p = test_policy("block");
+        for (n, field, op, value) in [
+            (0, "path", "prefix", "/public"),
+            (1, "path", "not", "/admin"),
+            (2, "query", "is", "a=1"),
+        ] {
+            let skip = serde_json::json!({"id":"skip","resource":"app","action":"skip","skipRules":["base"],"host":"","port":"","rate":1,"period":60,"burst":1,"simulate":false,"groups":[[{"field":field,"name":"","op":op,"value":value}]]});
+            p.rules.truncate(1);
+            p.rules.insert(0, serde_json::from_value(skip).unwrap());
+            let e = Engine::default();
+            let (lifted, kept): (&str, &[&str]) = match n {
+                0 => ("/public/a", &["/public%", "/public/%2e%2e/admin", "/x"]),
+                1 => ("/other", &["/admin", "/%61dmin", "/other%zz"]),
+                _ => ("/?a=1", &["/?a=%", "/?a=2", "/"]),
+            };
+            assert_eq!(hit(&e, &p, "a", lifted, None), None, "{field} {op}");
+            for path in kept {
+                assert_eq!(hit(&e, &p, "a", path, None), Some(403), "{path}");
+            }
+            p.rules.remove(0);
+        }
+    }
+    #[test]
+    fn path_dimension_ignores_spelling_and_shares_an_ipv6_prefix() {
+        let mut p = test_policy("limit");
+        p.rules[0].count_by = Some(CountBy::IpPath);
+        let e = Engine::default();
+        assert_eq!(hit(&e, &p, "a", "/login", None), None);
+        for path in ["/%6cogin", "//login", "/x/../login"] {
+            assert_eq!(hit(&e, &p, "a", path, None), Some(429), "{path}");
+        }
+        assert_eq!(hit(&e, &p, "a", "/login%zz", None), None);
+        assert_eq!(hit(&e, &p, "a", "/other%zz", None), Some(429));
+        let req = request("/login");
+        let dimension =
+            |ip: &str| Visitor::new(ip.parse().ok(), None, None, "a", &req).dimension(&p.rules[0]);
+        assert!(dimension("2001:db8:1:2::1") == dimension("2001:db8:1:2:abcd::1"));
+        assert!(dimension("2001:db8:1:2::1") != dimension("2001:db8:1:3::1"));
+    }
+    #[test]
+    fn saturated_series_remains_reportable() {
+        let engine = Engine::default();
+        let p = test_policy("block");
+        hit(&engine, &p, "a", "/", None);
+        *engine
+            .events
+            .lock()
+            .unwrap()
+            .totals
+            .values_mut()
+            .next()
+            .unwrap() = i32::MAX;
+        hit(&engine, &p, "a", "/", None);
+        let counts = engine.drain().1;
+        assert!(counts.iter().any(|row| row["count"] == i32::MAX));
+        assert!(counts
+            .iter()
+            .all(|row| row["count"].as_i64().unwrap() <= i32::MAX as i64));
+    }
+    #[test]
+    fn aggregates_continue_when_samples_are_full() {
+        let e = Engine::default();
+        let p = test_policy("block");
+        for _ in 0..600 {
+            assert_eq!(hit(&e, &p, "a", "/", None), Some(403));
+        }
+        let (samples, counts) = e.drain();
+        assert_eq!(samples.len(), 512);
+        assert_eq!(
+            counts
+                .iter()
+                .map(|x| x["count"].as_u64().unwrap())
+                .sum::<u64>(),
+            600
+        );
+        assert!(e.drain().1.is_empty());
     }
 }

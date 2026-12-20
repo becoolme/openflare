@@ -2,7 +2,9 @@
 //! `D1OpsExecutor::stats` calls a real `of-sql` app with ServiceAuth on,
 //! seeds one D1 table + one queue message, and verifies the returned shape.
 
-use of_sql::queue::{IncomingMsg, QueueBackend, QueueId, SqliteQueueBackend};
+use of_sql::queue::{
+    IncomingMsg, QueueBackend, QueueId, SqliteQueueBackend, MESSAGE_RETENTION_DEFAULT_MS,
+};
 use of_sql::service::ServiceAuth;
 use of_sql::wire::{self, AppState, TrustedCallCtx};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -94,5 +96,10 @@ async fn report_stats_round_trip_through_of_sql_auth() {
     );
     assert_eq!(value["databases"][1]["error"]["code"], "OF_INVALID_REQUEST");
     assert_eq!(value["queues"][0]["metrics"]["backlogCount"], 1, "{value}");
+    assert_eq!(
+        value["queues"][0]["metrics"]["messageRetentionMs"],
+        serde_json::json!(MESSAGE_RETENTION_DEFAULT_MS),
+        "the data plane reports its runtime default retention: {value}"
+    );
     assert_eq!(value["queues"][1]["error"]["code"], "OF_INVALID_REQUEST");
 }

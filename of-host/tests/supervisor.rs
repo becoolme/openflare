@@ -474,6 +474,11 @@ async fn exclusion_rebuild_serves_siblings_and_marks_bad_worker() {
         .find(|f| f.tenant == "ta")
         .expect("tenant failure reported");
     assert_eq!(f.worker_ids, vec!["wbad".to_string()]);
+    // The controller reads this to decide what the cell supports.
+    assert_eq!(
+        serde_json::to_value(&view).unwrap()["capabilities"],
+        serde_json::json!({"edgeSecurityV2": true})
+    );
     host.shutdown_all(Duration::from_secs(15)).await;
 }
 

@@ -654,11 +654,15 @@ alias, and the aliases are mutually exclusive. Delivery delay is an integer
 0-86400 seconds. Create is plane-idempotent for an existing same-team name.
 `update` is a direct PATCH and requires one delivery-delay option. Queue ids
 are random per incarnation: after a completed purge, recreating the same name
-does not reuse the old physical queue id. Wrangler's `--jurisdiction` and
-`--message-retention-period-secs` create/update options are outside the
-current OpenFlare plane schema and fail as unknown options rather than being
-silently dropped. The runtime retention range is no longer fixed at four days;
-control-plane retention mutation remains a separate gated rollout. Wrangler's
+does not reuse the old physical queue id. Wrangler's `--jurisdiction`
+create/update option is outside the current OpenFlare plane schema and fails
+as an unknown option rather than being silently dropped.
+The equivalent retention setting is supported by the plane API, but
+`--message-retention-period-secs` is not part of this CLI's queue create/update
+surface, so it likewise fails as an unknown option rather than being silently
+dropped. The runtime retention range is no longer fixed at four days;
+control-plane retention mutation is gated on the cell's `queueMessageRetention`
+capability. Wrangler's
 Worker-consumer `queues consumer add|remove <queue> <script>` management
 commands are likewise not plane-native CLI operations here: OpenFlare deploy
 treats the declared consumer set in worker configuration as authoritative.

@@ -158,6 +158,21 @@ of pinning the old one until their session ends. Each force-closed socket
 increments `of_host_ws_force_closed_total`. Ordinary in-flight requests
 still drain normally up to the cap.
 
+**Checking the local data.** When a class has a committed snapshot, its local
+directory is checked against that snapshot before the new generation launches.
+The full check reads the databases listed in the snapshot from end to end, so
+its cost grows with the stored data. `of-host` skips that scan
+only when the previous generation held the same placement lease, was the last
+writer of the directory, stopped on request with exit status 0 (not
+force-killed), and left no unfinished replay. Each listed database then gets a quick
+check: the file exists, its header is valid, and its length covers every page
+the header counts. A database that fails the quick check sends the directory
+through the full check. The full check also still runs after a crash, a forced
+kill, a host restart, a takeover by another host, a class transfer, and when a
+launch is retried. `of_host_do_restore_scan_skipped_total` counts the skipped
+scans. Damage inside a page, with an intact header and length, is not noticed
+by the quick check.
+
 Each serialized switch closes with one structured host log line,
 `"serialized DO switch summary"`, reporting `total_ms` (gate open to
 install/abandon), per-stage `drain_ms`, `waituntil_ms`,
@@ -216,6 +231,23 @@ Sizing guidance:
   fast failure over latency.
 
 ## Snapshot, WAL and writer lineage
+
+Only the two newest snapshots of a class are kept, so the host checks each
+copy before it commits it. A damaged database is never committed: the earlier
+snapshots stay, the host logs `do snapshot NOT committed: the local database
+is damaged` and counts `of_host_do_snapshot_damaged_total`. The class keeps
+serving, but its backup stops advancing until the database is repaired or
+restored, so alert on this counter. A class that is moving to another host
+stays on its source host.
+
+The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. The quick
+check always runs to the end; it takes under a second for a 1 GB database. The
+full check is limited to 60 seconds per snapshot, or 5 seconds for the final
+snapshot of a class that is leaving the host, because the class is down then.
+If the full check runs out of time, the snapshot is committed after the quick
+check alone and `of_host_do_snapshot_check_unfinished_total` goes up. Such a
+snapshot can still hold an index that disagrees with its table, which a restore
+rejects. Periodic checks read a private copy and do not block the class.
 
 The durable boundary for a class in the object store is the last
 **committed snapshot**, plus — when `[doWal]` replication is enabled — the

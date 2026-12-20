@@ -68,6 +68,16 @@ struct PodReadyz {
     /// pod-level evidence.
     #[serde(default, rename = "tenantFailures")]
     tenant_failures: Vec<RawTenantFailure>,
+    /// Absent on older hosts, which then support none of these.
+    #[serde(default)]
+    capabilities: PodCapabilities,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PodCapabilities {
+    #[serde(default)]
+    edge_security_v2: bool,
 }
 
 /// Raw tenant-failure entry off the wire — sanitized before it can
@@ -124,6 +134,21 @@ mod reason_tests {
             sanitize_reason(Some("switch-failed".into())).as_deref(),
             Some("switch-failed")
         );
+    }
+
+    #[test]
+    fn readyz_edge_security_v2_is_opt_in() {
+        for (body, expected) in [
+            (r#"{"ready":true,"revision":3}"#, false),
+            (r#"{"ready":true,"revision":3,"capabilities":{}}"#, false),
+            (
+                r#"{"ready":true,"revision":3,"capabilities":{"edgeSecurityV2":true,"later":1}}"#,
+                true,
+            ),
+        ] {
+            let r: PodReadyz = serde_json::from_str(body).unwrap();
+            assert_eq!(r.capabilities.edge_security_v2, expected, "{body}");
+        }
     }
 
     #[test]
@@ -440,6 +465,7 @@ impl PodChannel for FileEnvelopePodChannel {
                 loaded_digest: r.payload_digest,
                 reason: sanitize_reason(r.reason),
                 tenant_failures: sanitize_tenant_failures(r.tenant_failures),
+                edge_security_v2: r.capabilities.edge_security_v2,
             }),
             Err(_) => Err(PodError::ProbeFailed),
         }

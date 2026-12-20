@@ -2,6 +2,89 @@
   "schemaVersion": 1,
   "definitions": [
     {
+      "file": "runtime-ack-mtls-certificates-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.mtlsCertificates",
+      "version": 1,
+      "owner": "mtls-certificates",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-ack-queue-retention-capability.v1.json",
       "schemaVersion": 1,
       "id": "runtime.ack.queueMessageRetention",
@@ -245,6 +328,131 @@
             "cron": false,
             "assets": false,
             "workflowsQueueAdmission": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
+      "file": "runtime-cell-report-queue-retention.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.cellReport.queueMessageRetention",
+      "version": 1,
+      "owner": "queues",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "custom-retention",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 60000
+          },
+          "accept": true,
+          "value": 60000,
+          "emits": true
+        },
+        {
+          "id": "runtime-default-retention",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 345600000
+          },
+          "accept": true,
+          "value": 345600000,
+          "emits": true
+        },
+        {
+          "id": "absent",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0
+          },
+          "accept": true,
+          "value": null,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": null
+          },
+          "accept": false
+        },
+        {
+          "id": "fraction",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": 60000.5
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": "60000"
+          },
+          "accept": false
+        },
+        {
+          "id": "boolean",
+          "input": {
+            "deliveredCount": 0,
+            "backlogCount": 0,
+            "backlogBytes": 0,
+            "oldestMessageTimestampMs": null,
+            "visibleCount": 0,
+            "inFlightCount": 0,
+            "delayedCount": 0,
+            "deadCount": 0,
+            "messageRetentionMs": true
           },
           "accept": false
         }
@@ -5123,6 +5331,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.mtlsCertificates.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
       "id": "runtime.ack.queueMessageRetention.absent",
       "input": {
         "cron": false,
@@ -5646,6 +5992,186 @@
         "kind": "pinned-protocol"
       },
       "owner": "runtime",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.absent",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0
+      },
+      "accept": true,
+      "value": null,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.boolean",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": true
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.custom-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000
+      },
+      "accept": true,
+      "value": 60000,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.fraction",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 60000.5
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.null",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.runtime-default-retention",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": 345600000
+      },
+      "accept": true,
+      "value": 345600000,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellReport.queueMessageRetention.string",
+      "input": {
+        "deliveredCount": 0,
+        "backlogCount": 0,
+        "backlogBytes": 0,
+        "oldestMessageTimestampMs": null,
+        "visibleCount": 0,
+        "inFlightCount": 0,
+        "delayedCount": 0,
+        "deadCount": 0,
+        "messageRetentionMs": "60000"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "cell-report-queue-stats-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#cell_report_queue_message_retention_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/report_queue.rs#QueueStats"
+      },
+      "owner": "queues",
       "status": "supported"
     },
     {
@@ -6692,5 +7218,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "c5d677bf1f88fb8af01cda168c2de46cf93edb037741760fee0a9110d803dbf4"
+  "planDigest": "4e5e0888804d6e72bc658dc9bd401ba7a4cb55109cecf2251696e7af2f61e4c1"
 }

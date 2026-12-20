@@ -108,6 +108,11 @@ fn declare_all(r: &Registry) {
         "of_host_traffic_analytics_dropped_windows_total",
         "Traffic analytics minute windows dropped before collection because their slot was reused.",
     );
+    // ---- edge rules ----
+    r.declare_counter(
+        "of_host_edge_rate_limit_untracked_total",
+        "Requests a rate-limit rule let through without counting them, because the bucket table was full of cooling buckets.",
+    );
     // ---- per-worker ----
     r.declare_counter(
         "of_worker_requests_total",
@@ -439,6 +444,16 @@ fn declare_all(r: &Registry) {
         "DO snapshot commit attempts by outcome (ok/failed/final/final-          failed/final-retry-failed/final-retried-ok/final-fenced/            final-exhausted/final-dir-missing).",
     );
     r.declare_counter(
+        "of_host_do_snapshot_damaged_total",
+        "DO snapshots not committed because the local database is damaged \
+         (earlier snapshots are kept).",
+    );
+    r.declare_counter(
+        "of_host_do_snapshot_check_unfinished_total",
+        "DO snapshots committed although integrity_check ran out of time \
+         (the page structure was checked).",
+    );
+    r.declare_counter(
         "of_host_do_replaced_backup_prune_failures_total",
         "Replaced-backup generations skipped during pruning because \
          removal or sizing failed (retried on the next rotation pass).",
@@ -521,6 +536,10 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_prewarm_total",
         "Prewarm episodes by outcome (ok|failed|skipped|expired).",
+    );
+    r.declare_counter(
+        "of_host_limit_restarts_total",
+        "Restarts caused by a resource limit, by reason (rss|rss_ceiling|memory_pressure|memory_unknown|fds).",
     );
     // ---- scale to zero (doc/platform/workers-runtime-scale-to-zero.md §7) ----
     r.declare_counter(
@@ -625,7 +644,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_local_newer_total",
-        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped.",
+        "Local DO class dirs that differ from the committed snapshot but are healthy (post-snapshot writes) — kept, restore skipped. Dirs kept without a content scan count in of_host_do_restore_scan_skipped_total instead.",
+    );
+    r.declare_counter(
+        "of_host_do_restore_scan_skipped_total",
+        "Local DO class dirs kept after a clean same-host switch on quick checks only, without a full content scan.",
     );
     r.declare_counter(
         "of_host_do_transfer_total",
