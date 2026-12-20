@@ -41,8 +41,7 @@ const MTLS_PROVIDER_PREFIX = "/internal/bindings/v1/mtls/";
 
 // Hop-by-hop headers (RFC 9110 §7.6.1) plus `host`/`content-length`:
 // the provider rebuilds framing and authority from the target URL, so
-// these are never the tenant's to set. `connection`-appointed extra
-// tokens cannot be honored upstream — strip them with the fixed list.
+// these are never the tenant's to set.
 const HOP_BY_HOP = new Set([
   "connection",
   "keep-alive",
@@ -112,14 +111,28 @@ function denied(code: string, detail?: string): Response {
   );
 }
 
+/** Header names nominated by all `Connection` values, lowercased. */
+function connectionTokens(headers: Headers): Set<string> {
+  const tokens = new Set<string>();
+  headers.forEach((value, key) => {
+    if (key.toLowerCase() !== "connection") return;
+    for (const part of value.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (token.length > 0) tokens.add(token);
+    }
+  });
+  return tokens;
+}
+
 /** Tenant headers minus hop-by-hop/framing and internal namespaces. */
 function upstreamHeaders(headers: Headers): Headers {
+  const nominated = connectionTokens(headers);
   const out = new Headers();
   let count = 0;
   let bytes = 0;
   headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (HOP_BY_HOP.has(lower)) return;
+    if (HOP_BY_HOP.has(lower) || nominated.has(lower)) return;
     if (INTERNAL_PREFIXES.some((p) => lower.startsWith(p))) return;
     count += 1;
     bytes += key.length + value.length;
@@ -135,10 +148,11 @@ function upstreamHeaders(headers: Headers): Headers {
  * strips its internal namespaces, but defense in depth: never hand the
  * tenant `x-of-*`/`x-open-compute-*` or hop-by-hop bytes back. */
 function downstreamHeaders(headers: Headers): Headers {
+  const nominated = connectionTokens(headers);
   const out = new Headers();
   headers.forEach((value, key) => {
     const lower = key.toLowerCase();
-    if (HOP_BY_HOP.has(lower)) return;
+    if (HOP_BY_HOP.has(lower) || nominated.has(lower)) return;
     if (INTERNAL_PREFIXES.some((p) => lower.startsWith(p))) return;
     out.append(key, value);
   });
@@ -177,13 +191,12 @@ export class MtlsCertificate extends WorkerEntrypoint {
     if (!isMethodToken(method) || FORBIDDEN_METHODS.has(method)) {
       throw bindingError("MTLS_METHOD_INVALID");
     }
-    const headers = new Headers(source?.headers);
-    if (init?.headers !== undefined) {
-      // init headers REPLACE the input's, per the fetch spec's request
-      // constructor merge semantics for the fields it carries.
-      const override = new Headers(init.headers as HeadersInit);
-      override.forEach((value, key) => headers.set(key, value));
-    }
+    // init headers REPLACE the input's, per the fetch spec's request
+    // constructor semantics for the fields it carries.
+    const headers =
+      init?.headers !== undefined
+        ? new Headers(init.headers as HeadersInit)
+        : new Headers(source?.headers);
     const body = init?.body !== undefined ? init.body : source?.body ?? null;
     if ((method === "GET" || method === "HEAD") && body !== null && body !== undefined) {
       throw bindingError("MTLS_BODY_NOT_ALLOWED");

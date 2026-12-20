@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+mod cf_sandbox_loader_embed;
 mod project_cfg_util;
 mod workflows;
 
@@ -184,9 +185,9 @@ const CF_CONFIG_LOADER_TIMEOUT_ENV: &str = "OF_CF_CONFIG_LOADER_TIMEOUT_MS";
 const CF_CONFIG_LOADER_TIMEOUT_MS: u64 = 60_000;
 const CF_CONFIG_LOADER_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
 /// Node helper for the `--config-sandbox=worker` path: bundles the config,
-/// evaluates it in a workerd dynamic worker, validates and converts on the
-/// trusted side. Same stdout/stderr contract as the Node loader.
-const CF_CONFIG_SANDBOX_LOADER_SCRIPT: &str = "scripts/load-cloudflare-config-worker.mjs";
+/// evaluates it in a workerd dynamic worker, validates and converts in a
+/// second one. The driver and its shims are embedded in
+/// `cf_sandbox_loader_embed`; the override remains for development.
 const CF_CONFIG_SANDBOX_LOADER_ENV: &str = "OF_CF_CONFIG_SANDBOX_LOADER";
 /// Wall-clock deadline for ONE dynamic-worker evaluation (bounded; default
 /// 5 s). The child-process deadline above still bounds the whole helper
@@ -430,7 +431,7 @@ pub enum MetaSource {
 /// `Node` is the historical default: Cloudflare's own loader runs in a
 /// restricted (but unsandboxed) Node child process. `Worker` runs the same
 /// loader contract inside a workerd dynamic worker (no host filesystem, no
-/// outbound network) and keeps validation/conversion on the trusted side.
+/// outbound network) and validates/converts in a second one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConfigSandbox {
     /// `scripts/load-cloudflare-config.mjs` (default; unchanged behaviour).
@@ -1234,6 +1235,12 @@ fn run_config_sandbox(
     let timeout = cf_sandbox_timeout();
 
     let mut cmd = std::process::Command::new(&node);
+    // Cloudflare package resolution must be anchored at the worker project,
+    // not at the embedded driver's cache tree. Wrangler evaluation does not
+    // resolve that package, so do not add the flag requirement there.
+    if format == SandboxConfigFormat::Cloudflare {
+        cmd.arg("--experimental-import-meta-resolve");
+    }
     cmd.arg(&script).arg(&config_path);
     if format != SandboxConfigFormat::Cloudflare {
         cmd.arg("--format").arg(format.as_str());
@@ -1271,7 +1278,15 @@ fn cf_sandbox_loader_script() -> Result<PathBuf, ProjectConfigError> {
     if let Ok(v) = std::env::var(CF_CONFIG_SANDBOX_LOADER_ENV) {
         let p = PathBuf::from(v);
         if p.is_file() {
-            return Ok(p);
+            // The child runs with the worker project as its cwd, so resolve
+            // a relative override against the parent's cwd now.
+            return std::path::absolute(&p).map_err(|e| {
+                invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    "configSandboxLoader",
+                    &format!("cannot make {CF_CONFIG_SANDBOX_LOADER_ENV} absolute: {e}"),
+                )
+            });
         }
         return Err(invalid_code(
             "OF_CONFIG_LOADER_FAILED",
@@ -1279,27 +1294,13 @@ fn cf_sandbox_loader_script() -> Result<PathBuf, ProjectConfigError> {
             &format!("{CF_CONFIG_SANDBOX_LOADER_ENV} does not point at a file"),
         ));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join(CF_CONFIG_SANDBOX_LOADER_SCRIPT);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    let cand = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join(CF_CONFIG_SANDBOX_LOADER_SCRIPT);
-    if cand.is_file() {
-        return Ok(cand);
-    }
-    Err(invalid_code(
-        "OF_CONFIG_LOADER_FAILED",
-        "configSandboxLoader",
-        &format!(
-            "cannot find {CF_CONFIG_SANDBOX_LOADER_SCRIPT} next to the of executable — install it or set {CF_CONFIG_SANDBOX_LOADER_ENV}"
-        ),
-    ))
+    cf_sandbox_loader_embed::materialize_loader().map_err(|e| {
+        invalid_code(
+            "OF_CONFIG_LOADER_FAILED",
+            "configSandboxLoader",
+            &format!("cannot materialize the embedded worker-sandbox config loader: {e}"),
+        )
+    })
 }
 
 fn cf_sandbox_timeout() -> std::time::Duration {

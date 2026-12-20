@@ -107,8 +107,10 @@ Certificate material is read only from the provider's
 ```
 
 `certificatePem` is the leaf-first chain; `privateKeyPem` is an unencrypted
-PKCS#8, SEC1 or PKCS#1 key. The file is re-read when its mtime changes, and
-a missing, unparseable, oversized or group/other-readable file fails every
+PKCS#8, SEC1 or PKCS#1 key. The provider stats the file on every lookup,
+revalidates its permission bits every time, and re-reads it when its device,
+inode, length, timestamps or permission bits change. A missing, unparseable
+or oversized file, or one with any group/other permission bits, fails every
 mTLS binding closed — other binding families are unaffected.
 
 ## Rotation and deletion

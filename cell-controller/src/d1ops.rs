@@ -142,7 +142,7 @@ impl D1OrderGuard {
         let deadline = expires_at.unwrap_or_else(|| Self::now_secs() + D1_ORDER_FALLBACK_TTL_SECS);
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(db.to_string())
             .or_default()
             .insert(op_id.to_string(), deadline);
@@ -150,7 +150,7 @@ impl D1OrderGuard {
     /// The legacy op `op_id` reached a terminal local state (acked).
     /// The db unblocks only when its last pending op is gone.
     pub fn release(&self, db: &str, op_id: &str) {
-        let mut m = self.0.lock().unwrap();
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ops) = m.get_mut(db) {
             ops.remove(op_id);
             if ops.is_empty() {
@@ -162,7 +162,7 @@ impl D1OrderGuard {
     /// every recorded legacy op already outlived its dispatch
     /// deadline (expired server-side → never re-delivered → evict).
     pub fn is_blocked(&self, db: &str) -> bool {
-        let mut m = self.0.lock().unwrap();
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Self::now_secs();
         match m.get_mut(db) {
             Some(ops) => {
