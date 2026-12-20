@@ -321,43 +321,44 @@ impl DoPreDeployExecutor {
         crate::assign::rendezvous_pick(tenant_id, worker_id, &ids).map(str::to_string)
     }
 
+    /// The error bool marks answers where the host provably never received
+    /// the request: a connect-phase failure means no bytes left the cell, so
+    /// even a confirmed restore consumed nothing and may be retried honestly.
     async fn post(
         &self,
         base: &str,
         path: &str,
         req: serde_json::Value,
         timeout: Duration,
-    ) -> Result<(u16, serde_json::Value), String> {
+    ) -> Result<(u16, serde_json::Value), (String, bool)> {
         let client = self.http.clone();
         let url = format!("{base}{path}");
         let fetch = async move {
-            let mut resp = client
-                .post(url)
-                .json(&req)
-                .send()
-                .await
-                .map_err(|e| format!("transport: {e}"))?;
+            let mut resp = client.post(url).json(&req).send().await.map_err(|e| {
+                let unconsumed = e.is_connect();
+                (format!("transport: {e}"), unconsumed)
+            })?;
             let status = resp.status().as_u16();
             let mut body = Vec::with_capacity(1024);
             loop {
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
                         if body.len() + chunk.len() > MAX_HOST_BODY_BYTES {
-                            return Err("host response too large".to_string());
+                            return Err(("host response too large".to_string(), false));
                         }
                         body.extend_from_slice(&chunk);
                     }
                     Ok(None) => break,
-                    Err(e) => return Err(format!("read body: {e}")),
+                    Err(e) => return Err((format!("read body: {e}"), false)),
                 }
             }
             let value = serde_json::from_slice::<serde_json::Value>(&body)
-                .map_err(|_| "host non-JSON response".to_string())?;
+                .map_err(|_| ("host non-JSON response".to_string(), false))?;
             Ok((status, value))
         };
         match tokio::time::timeout(timeout, fetch).await {
             Ok(out) => out,
-            Err(_) => Err("request timeout".to_string()),
+            Err(_) => Err(("request timeout".to_string(), false)),
         }
     }
 
@@ -463,12 +464,19 @@ impl DoPreDeployExecutor {
         };
         let (status, body) = match self.post(&base, path, request, op_timeout).await {
             Ok(pair) => pair,
-            Err(e) => {
-                // Connect/read/timeout is ambiguous for the confirmed restore:
+            Err((e, unconsumed)) => {
+                // A connect-phase failure proves the host never received the
+                // request — nothing was consumed even for a confirmed
+                // restore, so the op may honestly stay PENDING while the pod
+                // finishes a restart. Anything later (connected, timed out,
+                // body cut short) is ambiguous for the confirmed restore:
                 // the host may already be driving the fenced restore. Do not
                 // retry it implicitly; the terminal failure preserves the
                 // journaled at-most-once boundary even when the host outcome
                 // is unknowable from here.
+                if unconsumed {
+                    return DoPreDeployExecution::Defer;
+                }
                 return DoPreDeployExecution::Terminal(fail(op, &e));
             }
         };
@@ -991,6 +999,46 @@ mod tests {
         assert_eq!(ack.status, "FAILED");
         assert_eq!(ack.error.as_deref(), Some("class.undeclared"));
         assert!(host.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn connect_refused_defers_because_the_host_never_received_the_request() {
+        // A bound-then-dropped listener leaves a port that refuses connections.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let exec = DoPreDeployExecutor::new(
+            &[("pod-0".into(), format!("http://127.0.0.1:{port}"))],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let desired = desired(None);
+        for (kind, payload) in [
+            (DO_PRE_DEPLOY_SNAPSHOT_LIST_KIND, json!({"uniqueKey": KEY})),
+            (
+                DO_PRE_DEPLOY_RESTORE_KIND,
+                json!({
+                    "uniqueKey": KEY,
+                    "epoch": 2,
+                    "seq": 1234567890_u64,
+                    "confirm": true
+                }),
+            ),
+        ] {
+            let execution = exec
+                .execute(
+                    &op(kind, payload),
+                    Some(&desired),
+                    Some(Utc::now() + chrono::Duration::minutes(5)),
+                )
+                .await;
+            assert_eq!(
+                execution,
+                DoPreDeployExecution::Defer,
+                "{kind} must defer on connect-refused"
+            );
+        }
     }
 
     #[tokio::test]
