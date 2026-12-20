@@ -970,7 +970,12 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
             plc_a.clone(),
             &fx.dir.path().join("snap-tmp"),
         ),
-        test_params(),
+        // Enough time for a clean exit on a slow machine: a killed
+        // generation is scanned in full.
+        of_host::supervisor::SupervisorParams {
+            kill_grace: Duration::from_secs(5),
+            ..test_params()
+        },
     );
     wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
 
@@ -1028,6 +1033,7 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
     .expect("baseline snapshot");
     ids.push(create().await);
 
+    let skipped_before = scans_skipped();
     // Apply gen-2 → serialized DO switch begins.
     let r2 = render_wf_spec(&fx, 2, WF_MODULE, "2026-09-08");
     h1.send(SupervisorCmd::Apply(Box::new(r2.spec))).await;
@@ -1058,9 +1064,9 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
         let (st, _, body) = http_get(ig.addr, "wf.test", &format!("/status?id={id}"), &[]).await;
         assert_eq!(st, 200, "instance {id} lost by the switch: {body}");
     }
-    let metrics = of_host::metrics::registry().render();
-    assert!(
-        metrics.contains("of_host_do_restore_scan_skipped_total{tenant=\"t1\"} 1"),
+    assert_eq!(
+        scans_skipped() - skipped_before,
+        1,
         "a clean switch must skip the content scan"
     );
     ig.stop().await;
@@ -1119,6 +1125,16 @@ fn assert_databases_sound(dir: &Path, when: &str) -> usize {
     checked
 }
 
+/// Switches that skipped the content scan so far in this process. The tests
+/// share the counter, so compare two readings taken under the test lock.
+fn scans_skipped() -> u64 {
+    of_host::metrics::registry()
+        .render()
+        .lines()
+        .find_map(|l| l.strip_prefix("of_host_do_restore_scan_skipped_total{tenant=\"t1\"} "))
+        .map_or(0, |v| v.trim().parse::<f64>().unwrap() as u64)
+}
+
 /// #1298: repeated switches while a real workerd keeps writing. No
 /// switch scans the content, so this test does: every database must
 /// stay sound and every stored step must read back as written.
@@ -1173,14 +1189,7 @@ async fn repeated_switches_under_writes_keep_databases_sound() {
         )
         .expect("snapshot")
     };
-    let skipped = || {
-        of_host::metrics::registry()
-            .render()
-            .lines()
-            .find_map(|l| l.strip_prefix("of_host_do_restore_scan_skipped_total{tenant=\"t1\"} "))
-            .map_or(0, |v| v.trim().parse::<f64>().unwrap() as u64)
-    };
-    let skipped_before = skipped();
+    let skipped_before = scans_skipped();
 
     for round in 1..=rounds {
         snapshot(round);
@@ -1215,7 +1224,7 @@ async fn repeated_switches_under_writes_keep_databases_sound() {
     }
     // A generation that does not exit cleanly is scanned in full, so not
     // every round has to skip, but the skip path must have been used.
-    let skips = skipped() - skipped_before;
+    let skips = scans_skipped() - skipped_before;
     eprintln!("{skips} of {rounds} switches skipped the scan");
     assert!(skips > 0, "no switch took the path under test");
 
