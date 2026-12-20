@@ -45,7 +45,7 @@ const MTLS_CHAIN_MAX: usize = 64 * 1024;
 const MTLS_KEY_MAX: usize = 32 * 1024;
 /// Bounded cache of constructed TLS clients, keyed by tenant, certificate
 /// identity, key-material digest, and egress posture. On overflow the map is
-/// reset — construction cost is one TLS config build per cert generation.
+/// reset; construction cost is one TLS config build per cert generation.
 const MTLS_CLIENT_CACHE_MAX: usize = 256;
 /// Tenant header count ceiling relayed upstream (matches the facade cap).
 pub const MTLS_MAX_HEADER_COUNT: usize = 128;
@@ -296,8 +296,8 @@ impl MtlsBackend {
             .map_err(|_| ProviderError::MtlsCertificateUnavailable)
     }
 
-    /// Client for `(tenant, certificate, material generation, posture)` —
-    /// constructed once per credential generation and cached; the
+    /// Client for `(tenant, certificate, material generation, posture)`.
+    /// Constructed once per tenant, credential generation, and posture; the
     /// validity window rides along so the per-request check never
     /// re-parses the chain. The cache key carries a full digest of the key
     /// material itself rather than the revision, because standalone
@@ -548,9 +548,9 @@ mod tests {
         (cert.pem(), key.serialize_pem())
     }
 
-    fn ctx(revision: u64, cert_id: &str) -> BindingContext {
+    fn ctx_for_tenant(tenant: &str, revision: u64, cert_id: &str) -> BindingContext {
         BindingContext::grant(
-            "team-a".into(),
+            tenant.into(),
             "w-1".into(),
             "w-1:v1".into(),
             "w-1~MTLS".into(),
@@ -567,6 +567,10 @@ mod tests {
             1,
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         )
+    }
+
+    fn ctx(revision: u64, cert_id: &str) -> BindingContext {
+        ctx_for_tenant("team-a", revision, cert_id)
     }
 
     fn write_store(entries: serde_json::Value) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -677,6 +681,46 @@ mod tests {
                 "missing cache entry for {tenant}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn execute_scopes_identical_material_cache_by_tenant() {
+        let ca = mint_ca();
+        let (certificate_pem, private_key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
+        let entry = serde_json::json!({
+            "revision": 1,
+            "certificatePem": certificate_pem,
+            "privateKeyPem": private_key_pem,
+        });
+        let (_dir, path) = write_store(serde_json::json!({
+            "tenants": {
+                "team-a": {"aaaaaaaaaaaaaaaaaaaaaaaaaa": entry.clone()},
+                "team-b": {"aaaaaaaaaaaaaaaaaaaaaaaaaa": entry},
+            }
+        }));
+        let backend =
+            MtlsBackend::new_for_test(Arc::new(MtlsCredentialStore::new(path)), Vec::new(), true);
+
+        for tenant in ["team-a", "team-b"] {
+            let err = backend
+                .execute(
+                    &ctx_for_tenant(tenant, 1, CERT_ID),
+                    &meta("http://127.0.0.1:80/"),
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+                .err()
+                .expect("the loopback target must be denied before network I/O");
+            assert_eq!(err.code(), "MTLS_TARGET_DENIED");
+        }
+        let cache = backend.cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.len(), 2);
     }
 
     // ---------- end-to-end against a client-auth TLS server ----------
