@@ -168,6 +168,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TENANTS: usize = 1024;
 const MAX_REF_LEN: usize = 256;
 const MAX_VALUE_LEN: usize = 64 * 1024;
+const MAX_MTLS_CHAIN_LEN: usize = 64 * 1024;
 const MAX_MTLS_KEY_LEN: usize = 32 * 1024;
 const MAX_FINGERPRINT_LEN: usize = 128;
 /// Mirrors the control-plane per-team certificate cap — the payload
@@ -208,7 +209,7 @@ impl RenderInputsPayload {
                 if cert.revision == 0 {
                     return Err("mtls certificate revision invalid".into());
                 }
-                if cert.certificate_pem.len() > MAX_VALUE_LEN
+                if cert.certificate_pem.len() > MAX_MTLS_CHAIN_LEN
                     || !cert.certificate_pem.contains("-----BEGIN CERTIFICATE-----")
                 {
                     return Err("mtls certificate pem outside bounds".into());
