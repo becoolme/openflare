@@ -54,6 +54,7 @@ const LEASE_DISPATCH_MARGIN_SECS: i64 = 1;
 
 fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "DONE",
         result: Some(result),
@@ -63,6 +64,7 @@ fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
 
 fn fail(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -72,6 +74,7 @@ fn fail(op: &CellOp, error: &str) -> CellOpAck {
 
 fn expired(op: &CellOp) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "EXPIRED",
         result: None,

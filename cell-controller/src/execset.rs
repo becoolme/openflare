@@ -101,9 +101,32 @@ pub struct CellOpAck {
     /// `null`, which the strict control-plane schema rejects (RV-R68).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// D1 session bookmark minted by the data plane. This is
+    /// kind-specific transport metadata, so every non-D1 ack omits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
     /// Bounded free-text error for FAILED/EXPIRED — omitted, never null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl CellOpAck {
+    /// Construct an ack for an op kind that never carries a D1 session
+    /// bookmark or other kind-specific top-level metadata.
+    pub fn without_bookmark(
+        seq: i64,
+        status: &'static str,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            seq,
+            status,
+            result,
+            bookmark: None,
+            error,
+        }
+    }
 }
 
 /// Bounded set of op ids already ACKed — the pull endpoint returns ALL
@@ -159,6 +182,10 @@ pub struct ExecutedRecord {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// Optional kind-specific metadata that must survive crash replay
+    /// byte-for-byte (currently the D1 session bookmark).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// epoch seconds — drives TTL eviction.
@@ -284,6 +311,7 @@ impl ExecutedSet {
         let rec = ExecutedRecord {
             status: ack.status.to_string(),
             result: ack.result.clone(),
+            bookmark: ack.bookmark.clone(),
             error: ack.error.clone(),
             at: now_secs(),
         };
@@ -459,6 +487,7 @@ mod tests {
         let path = dir.join("executed.json");
         let mut set = ExecutedSet::load(path.clone());
         let ack = CellOpAck {
+            bookmark: Some("0000000000000001-000000000000002a-0123456789abcdef".into()),
             seq: 7,
             status: "DONE",
             result: Some(serde_json::json!({"ok": true})),
@@ -469,6 +498,7 @@ mod tests {
         let reloaded = ExecutedSet::load(path.clone());
         let rec = reloaded.get("op-1").expect("journaled record replays");
         assert_eq!(rec.status, "DONE");
+        assert_eq!(rec.bookmark, ack.bookmark);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -478,6 +508,7 @@ mod tests {
             ExecutedRecord {
                 status: "DONE".into(),
                 result: None,
+                bookmark: None,
                 error: None,
                 at: now_secs(),
             },
@@ -521,6 +552,7 @@ mod tests {
         let journal_path = path.with_extension("journal");
         let mut set = ExecutedSet::load(path.clone());
         let ack = CellOpAck {
+            bookmark: None,
             seq: 1,
             status: "DONE",
             result: None,
@@ -561,6 +593,7 @@ mod tests {
         // Read-only handle: write_all and set_len both fail.
         set.journal = Some(std::fs::File::open(&journal_path).unwrap());
         let ack = CellOpAck {
+            bookmark: None,
             seq: 3,
             status: "DONE",
             result: Some(serde_json::json!({"ok": true})),
