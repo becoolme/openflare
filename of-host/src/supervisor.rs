@@ -15,7 +15,7 @@ use crate::backoff::{FailureWindow, RestartBackoff};
 use crate::control::{ControlEventParser, JsonLineControlParser};
 use crate::endpoint::WorkerEndpoint;
 use crate::launch::{signal_process_group, terminate_child, LaunchError, WorkerdLauncher};
-use crate::monitor::{over_limit, ResourceSampler};
+use crate::monitor::ResourceSampler;
 use crate::ready::{launch_until_ready, ReadyError};
 use crate::spec::TenantLaunchSpec;
 use crate::state::{TenantState, Transition};
@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
+
+mod memory;
 
 /// Tunables for the supervisor actor.
 #[derive(Clone, Debug)]
@@ -1912,7 +1914,7 @@ enum Ev {
     DoSnapDone {
         seq: u64,
         class_key: String,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
     },
     /// Departing-class `Final` snapshot finished OFF the actor
     /// (`spawn_blocking` around the upload/commit). `seq` binds the
@@ -2166,6 +2168,8 @@ pub fn spawn_supervisor(
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
         prewarm_burned: false,
+        spent_dir: None,
+        burst_gen: None,
         preflight_seq: 0,
         pending_do_leases: Vec::new(),
         do_lease_wake: None,
@@ -2185,6 +2189,7 @@ pub fn spawn_supervisor(
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),
+        do_snap_damaged: std::collections::BTreeSet::new(),
         do_snap_in_flight: None,
         do_snap_seq: 0,
         departing_snap_in_flight: None,
@@ -2407,6 +2412,10 @@ struct Actor {
     /// serialized path instead of parking a second warm process.
     /// Reset when an Apply carries different desired content.
     prewarm_burned: bool,
+    /// Last desired work dir handed to a launch; not reusable.
+    spent_dir: Option<PathBuf>,
+    /// Generation last seen above the soft RSS limit (log once).
+    burst_gen: Option<u64>,
     /// MIG-9: monotonically increasing preflight id — separates a stale
     /// `Ev::PreflightDone` from the currently-registered ctx.
     preflight_seq: u64,
@@ -2486,6 +2495,8 @@ struct Actor {
     /// P3c-2: `class_key → last successful snapshot (unix ms)` — the
     /// age gauge's numerator.
     do_snap_ok_at: std::collections::BTreeMap<String, u64>,
+    /// Classes whose last periodic snapshot found a damaged database.
+    do_snap_damaged: std::collections::BTreeSet<String>,
     /// Issue #422: the periodic snapshot currently running off the
     /// actor (`None` = idle). Lease renewal and every other actor
     /// duty keep ticking while it runs.
@@ -3501,6 +3512,8 @@ impl Actor {
                 // window), and restarts fenced the full leaseMs.
                 gen.leases = p.leases;
                 self.install_gen(gen, &launched_for, &p.cold_workers);
+                // The episode is over: the next restart may prewarm.
+                self.prewarm_burned = false;
             }
             Err(failure) => {
                 let Some(p) = pending else {
@@ -4683,7 +4696,6 @@ impl Actor {
         if let Some(fds) = usage.fds {
             self.runtime.stats.last_fds.store(fds, Ordering::Relaxed);
         }
-        let over_limit = over_limit(&usage, &limits);
         // P3c-1: bounded DO storage stats + lifecycle sweep on the
         // monitor cadence (idempotent; stat entries capped).
         if self
@@ -4695,18 +4707,7 @@ impl Actor {
             self.stat_do_dirs();
             self.maybe_sweep_do_dirs();
         }
-        if over_limit && self.pending.is_none() {
-            self.runtime
-                .stats
-                .over_limit_restarts
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                tenant = %self.tenant_id,
-                gen = active_gen_id,
-                "resource limit exceeded; starting graceful restart"
-            );
-            self.start_pending_launch(false);
-        }
+        self.enforce_limits(now, &usage);
 
         // PT1/PT1-r2 runaway watchdog — dual-signal kill. Only
         // evaluated while Ready (monitor tick); single-signal states
@@ -6937,7 +6938,7 @@ impl Actor {
                 // before the request hold begins; only the config
                 // swap that opens real DO storage stays serialized.
                 if self.prewarm.is_none() && !self.prewarm_burned && self.active.is_some() {
-                    match self.start_prewarm(&desired, full_desired) {
+                    match self.start_prewarm_fresh(&desired, full_desired) {
                         Ok(()) => return,
                         Err(why) => {
                             // Prewarm is an optimization — degrade to
@@ -7386,6 +7387,7 @@ impl Actor {
             // path end-to-end instead of warming a second process for
             // the same desired.
             self.prewarm_burned = true;
+            self.attempted_once = true;
             if let Some(warm) = ctx.warm {
                 let work_dir = warm.gen.spec.work_dir.clone();
                 let isolation = warm.gen.spec.isolation;
@@ -7494,43 +7496,21 @@ impl Actor {
         // warm episode (stale `*.sock`, `prewarm-disks`, the twin/live
         // configs), so the serialized retry MUST assemble into a fresh
         // `gen-<n>` dir; the spent one is retired by the abandon path.
-        let assembler = if self.attempted_once || self.prewarm_burned {
-            self.deps.assembler.clone()
-        } else {
-            None
-        };
+        let retry = self.attempted_once || self.prewarm_burned;
         self.attempted_once = true;
-        let spec = match (assembler, desired.relaunch.clone()) {
-            (Some(asm), Some(rl)) => {
-                let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                // MIG-4: `rl.tenant` is always the FULL desired tenant
-                // — `self.excluded` filters it on every rebuild so a
-                // reduced generation stays reduced across retries.
-                let tenant = crate::exclusion::filtered_tenant(&rl.tenant, &self.excluded)
-                    .unwrap_or_else(|| rl.tenant.clone());
-                match asm.assemble(&tenant, rl.revision, gen) {
-                    Ok(mut s) => {
-                        if !self.excluded.is_empty() {
-                            s.config_digest = desired.config_digest.clone();
-                            s.relaunch = desired.relaunch.clone();
-                        }
-                        Box::new(s)
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            tenant = %self.tenant_id,
-                            %error,
-                            "retry reassembly failed"
-                        );
-                        self.on_launch_failed(SpawnFailure {
-                            reason: "assemble",
-                            detail: Some(error.to_string()),
-                        });
-                        return;
-                    }
-                }
+        self.spent_dir = Some(desired.work_dir.clone());
+        let fresh = retry.then(|| self.reassemble_fresh(&desired)).flatten();
+        let spec = match fresh {
+            Some(Ok(s)) => s,
+            Some(Err(error)) => {
+                tracing::warn!(tenant = %self.tenant_id, %error, "retry reassembly failed");
+                self.on_launch_failed(SpawnFailure {
+                    reason: "assemble",
+                    detail: Some(error.to_string()),
+                });
+                return;
             }
-            _ => desired.clone(),
+            None => desired.clone(),
         };
         let work_dir = spec.work_dir.clone();
         let desired_digest = self
@@ -8014,11 +7994,13 @@ impl Actor {
         let Some(active) = &mut self.active else {
             return;
         };
+        self.do_snap_damaged
+            .retain(|k| active.leases.iter().any(|l| l.scope.class_key == *k));
         // Inline-fallback completions, folded after the lease loop
         // (the `active` borrow is live during the loop).
         let mut inline_done: Vec<(
             String,
-            Result<crate::do_placement_store::SnapRef, String>,
+            Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
             Instant,
         )> = Vec::new();
         for l in active.leases.iter_mut() {
@@ -8029,7 +8011,11 @@ impl Actor {
             // for a new baseline NOW — the forced snapshot re-anchors
             // the chain; covered by snapshot bounds, not a hot loop.
             if let Some(wal) = &snap.wal {
-                if wal.take_needs_baseline(&l.scope.class_key) {
+                // A damaged database fails again however soon it is
+                // retried, so it keeps to the regular interval.
+                if !self.do_snap_damaged.contains(&l.scope.class_key)
+                    && wal.take_needs_baseline(&l.scope.class_key)
+                {
                     self.do_snap_due.insert(l.scope.class_key.clone(), 0);
                 }
             }
@@ -8106,8 +8092,10 @@ impl Actor {
                     .await;
                     let result = match joined {
                         Ok(Ok(r)) => Ok(r),
-                        Ok(Err(e)) => Err(e.to_string()),
-                        Err(e) => Err(format!("snapshot task failed: {e}")),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(crate::do_snapshot::DoSnapOp::Store(format!(
+                            "snapshot task failed: {e}"
+                        ))),
                     };
                     // `send().await`, never `try_send`: dropping this
                     // event on a full channel would leave a committed
@@ -8143,8 +8131,7 @@ impl Actor {
                     wal_img_hook
                         .as_ref()
                         .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
-                )
-                .map_err(|e| e.to_string());
+                );
                 inline_done.push((class_key, result, t0));
             }
         }
@@ -8192,7 +8179,7 @@ impl Actor {
         &mut self,
         snap: &DoSnapCtx,
         class_key: &str,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
         started_at: Instant,
     ) {
         match result {
@@ -8228,6 +8215,7 @@ impl Actor {
                         });
                     }
                 }
+                self.do_snap_damaged.remove(class_key);
                 self.do_snap_ok_at
                     .insert(class_key.to_string(), wall_now_ms());
                 let r_m = crate::metrics::registry();
@@ -8248,6 +8236,10 @@ impl Actor {
                 );
             }
             Err(e) => {
+                self.do_snap_damaged.remove(class_key);
+                if matches!(e, crate::do_snapshot::DoSnapOp::Damaged(_)) {
+                    self.do_snap_damaged.insert(class_key.to_string());
+                }
                 // WAL1-r2 P1-1: roll seg labels back to the still-
                 // committed baseline — frames emitted under the
                 // orphan label are never adopted, and a fresh
@@ -8277,7 +8269,7 @@ impl Actor {
         &mut self,
         seq: u64,
         _class_key: &str,
-        result: Result<crate::do_placement_store::SnapRef, String>,
+        result: Result<crate::do_placement_store::SnapRef, crate::do_snapshot::DoSnapOp>,
     ) {
         if !self
             .do_snap_in_flight
@@ -11851,6 +11843,7 @@ mod tests {
 
     mod clean_exit_carry;
     mod cold_start;
+    mod damaged_snapshot;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -11862,6 +11855,7 @@ mod tests {
         ));
     }
     use write_executable::write_executable_script;
+    mod memory_restart;
 
     fn tmpdir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -12389,6 +12383,8 @@ mod tests {
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
             prewarm_burned: false,
+            spent_dir: None,
+            burst_gen: None,
             preflight_seq: 0,
             do_tenant_dir: None,
             undeploy: false,
@@ -12410,6 +12406,7 @@ mod tests {
             do_pipeline: params.do_pipeline,
             do_snap_due: Default::default(),
             do_snap_ok_at: Default::default(),
+            do_snap_damaged: Default::default(),
             do_snap_in_flight: None,
             do_snap_seq: 0,
             departing_snap_in_flight: None,
@@ -15793,10 +15790,18 @@ mod tests {
             "stuck flight is reported exactly once"
         );
         // A result for another flight does not free the slot.
-        actor.on_do_snap_done(6, "k", Err("superseded".into()));
+        actor.on_do_snap_done(
+            6,
+            "k",
+            Err(crate::do_snapshot::DoSnapOp::Store("superseded".into())),
+        );
         assert!(actor.do_snap_in_flight.is_some());
         // The flight's own (late) result does.
-        actor.on_do_snap_done(7, "k", Err("late failure".into()));
+        actor.on_do_snap_done(
+            7,
+            "k",
+            Err(crate::do_snapshot::DoSnapOp::Store("late failure".into())),
+        );
         assert!(actor.do_snap_in_flight.is_none());
     }
 

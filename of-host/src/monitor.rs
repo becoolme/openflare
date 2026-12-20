@@ -37,6 +37,16 @@ pub fn over_limit(usage: &ResourceUsage, limits: &crate::spec::ResourceLimits) -
 pub trait ResourceSampler: Send + Sync {
     /// Sample `pid`; unknown axes return `None`.
     fn sample(&self, pid: u32) -> ResourceUsage;
+    /// Bytes `pid` can still take before the host or its cgroups run
+    /// short; `None` = unknown.
+    fn available_memory(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    /// Take this process's turn to restart one tenant because machine
+    /// memory is short (shared by all tenants).
+    fn claim_pressure_restart(&self, _now: std::time::Instant) -> bool {
+        true
+    }
 }
 
 /// Platform sampler: procfs on Linux, `proc_pidinfo` on macOS, `Unknown`
@@ -47,6 +57,21 @@ pub struct OsSampler;
 impl ResourceSampler for OsSampler {
     fn sample(&self, pid: u32) -> ResourceUsage {
         sample_os(pid)
+    }
+
+    fn available_memory(&self, pid: u32) -> Option<u64> {
+        // Other platforms have no `/proc/meminfo` and report unknown.
+        crate::memory_headroom::available_memory(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            pid,
+        )
+    }
+
+    fn claim_pressure_restart(&self, now: std::time::Instant) -> bool {
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::memory_headroom::claim_turn(&mut last, now)
     }
 }
 
@@ -219,8 +244,7 @@ mod tests {
         let limits = ResourceLimits {
             max_rss_bytes: Some(1),
             max_fds: Some(1),
-            rlimits: Default::default(),
-            runaway: None,
+            ..Default::default()
         };
         // All-unknown sample — a sampler failure is not a violation.
         assert!(!over_limit(&ResourceUsage::default(), &limits));

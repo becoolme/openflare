@@ -444,6 +444,16 @@ fn declare_all(r: &Registry) {
         "DO snapshot commit attempts by outcome (ok/failed/final/final-          failed/final-retry-failed/final-retried-ok/final-fenced/            final-exhausted/final-dir-missing).",
     );
     r.declare_counter(
+        "of_host_do_snapshot_damaged_total",
+        "DO snapshots not committed because the local database is damaged \
+         (earlier snapshots are kept).",
+    );
+    r.declare_counter(
+        "of_host_do_snapshot_check_unfinished_total",
+        "DO snapshots committed although integrity_check ran out of time \
+         (the page structure was checked).",
+    );
+    r.declare_counter(
         "of_host_do_replaced_backup_prune_failures_total",
         "Replaced-backup generations skipped during pruning because \
          removal or sizing failed (retried on the next rotation pass).",
@@ -526,6 +536,10 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_prewarm_total",
         "Prewarm episodes by outcome (ok|failed|skipped|expired).",
+    );
+    r.declare_counter(
+        "of_host_limit_restarts_total",
+        "Restarts caused by a resource limit, by reason (rss|rss_ceiling|memory_pressure|memory_unknown|fds).",
     );
     // ---- scale to zero (doc/platform/workers-runtime-scale-to-zero.md §7) ----
     r.declare_counter(

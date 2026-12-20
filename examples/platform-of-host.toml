@@ -66,6 +66,8 @@ failWindowMs = 120000
 
 [limits]
 # maxRssBytes = 268435456
+# A tenant over maxRssBytes restarts. [limits.rssBurst] (below) lets it run
+# up to a higher ceiling while the machine has free memory.
 # maxFds = 1024
 # Kernel-enforced before workerd exec (0 = inherit):
 # rlimitNofile = 4096
@@ -82,6 +84,14 @@ failWindowMs = 120000
 # pidsMax = 256
 # cpuQuotaUs = 100000
 # cpuPeriodUs = 100000
+#
+# [limits.rssBurst]           # needs maxRssBytes; absent = restart at maxRssBytes
+# maxBytes = 2147483648       # always restart above this
+# reserveBytes = 536870912    # restart above maxRssBytes when less than this is available
+#                             # (host MemAvailable or cgroup v2 room, whichever is smaller;
+#                             # unknown counts as too little); also the room a
+#                             # replacement process needs. An enabled [limits.cgroup]
+#                             # memoryMaxBytes must be at least maxBytes + reserveBytes
 
 [ingress]
 requestTimeoutMs = 30000

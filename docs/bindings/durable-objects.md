@@ -232,6 +232,23 @@ Sizing guidance:
 
 ## Snapshot, WAL and writer lineage
 
+Only the two newest snapshots of a class are kept, so the host checks each
+copy before it commits it. A damaged database is never committed: the earlier
+snapshots stay, the host logs `do snapshot NOT committed: the local database
+is damaged` and counts `of_host_do_snapshot_damaged_total`. The class keeps
+serving, but its backup stops advancing until the database is repaired or
+restored, so alert on this counter. A class that is moving to another host
+stays on its source host.
+
+The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. The quick
+check always runs to the end; it takes under a second for a 1 GB database. The
+full check is limited to 60 seconds per snapshot, or 5 seconds for the final
+snapshot of a class that is leaving the host, because the class is down then.
+If the full check runs out of time, the snapshot is committed after the quick
+check alone and `of_host_do_snapshot_check_unfinished_total` goes up. Such a
+snapshot can still hold an index that disagrees with its table, which a restore
+rejects. Periodic checks read a private copy and do not block the class.
+
 The durable boundary for a class in the object store is the last
 **committed snapshot**, plus — when `[doWal]` replication is enabled — the
 WAL chain that snapshot's own writer epoch anchored to it. WAL replay is
