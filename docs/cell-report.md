@@ -57,7 +57,10 @@ plane validates it with `apps/plane/src/cellReport.ts`).
   `tenants[]` (CPU seconds, RSS, DO object/storage gauges), `launches`,
   `wakes`, `wakeSeconds`.
 - `resources.d1[id]`: size/pages/tables/indexes from the data plane.
-- `resources.queues[id]`: backlog/bytes/visible/in-flight/delayed/dead.
+- `resources.queues[id]`: backlog/bytes/visible/in-flight/delayed/dead,
+  plus optional `messageRetentionMs`: the effective per-queue retention the
+  data plane applies. Absent means unknown (an older data plane during a
+  rolling upgrade), never zero or a locally invented default.
 - `resources.workflows[workerId][name]` and
   `resources.durableObjects[workerId][className]`: instance ids/bytes,
   count, storage bytes, truncation. Only 64-lowercase-hex `.sqlite` stems are

@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use crate::report_queue::{OfQueueMetrics, QueueStats};
+
 /// Bumped when the wire shape changes incompatibly.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 /// Hard cap on one pod `/metrics` body.
@@ -366,20 +368,6 @@ pub struct D1QueryReport {
     /// Execution latency of completed statements, cumulative `le` buckets in
     /// seconds — the same shape worker `requestDuration` consumers read.
     pub latency: Histogram,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct QueueStats {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivered: Option<u64>,
-    pub backlog: i64,
-    pub backlog_bytes: i64,
-    pub oldest_message_timestamp_ms: Option<i64>,
-    pub visible: i64,
-    pub in_flight: i64,
-    pub delayed: i64,
-    pub dead: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1301,25 +1289,6 @@ pub struct StatsQueue {
     pub error: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OfQueueMetrics {
-    #[serde(default)]
-    pub delivered_count: Option<u64>,
-    pub backlog_count: i64,
-    pub backlog_bytes: i64,
-    #[serde(default)]
-    pub oldest_message_timestamp_ms: Option<i64>,
-    #[serde(default)]
-    pub visible_count: i64,
-    #[serde(default)]
-    pub in_flight_count: i64,
-    #[serde(default)]
-    pub delayed_count: i64,
-    #[serde(default)]
-    pub dead_count: i64,
-}
-
 /// The host's cumulative DO usage view (`InstancesView.usage`), keyed by
 /// worker then DO class name. `process_started_at_ms` is the HOST process
 /// start: a host restart resets the counters, a generation switch does not.
@@ -2046,6 +2015,7 @@ impl<T: ReportIo> Reporter<T> {
                                         in_flight: m.in_flight_count,
                                         delayed: m.delayed_count,
                                         dead: m.dead_count,
+                                        message_retention_ms: m.message_retention_ms,
                                     },
                                 );
                             }
@@ -3004,6 +2974,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                             in_flight_count: 1,
                             delayed_count: 0,
                             dead_count: 0,
+                            message_retention_ms: Some(345_600_000),
                         }),
                         error: None,
                     })

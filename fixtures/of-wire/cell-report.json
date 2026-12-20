@@ -145,7 +145,8 @@
         "visible": 1,
         "inFlight": 0,
         "delayed": 0,
-        "dead": 0
+        "dead": 0,
+        "messageRetentionMs": 345600000
       }
     },
     "workflows": {
