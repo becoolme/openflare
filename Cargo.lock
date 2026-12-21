@@ -673,7 +673,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "datafusion",
@@ -3063,7 +3063,7 @@ dependencies = [
 name = "of-config"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "libc",
@@ -3081,7 +3081,7 @@ version = "0.1.0"
 dependencies = [
  "age",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "hmac 0.12.1",
@@ -3139,7 +3139,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "cell-controller",
  "chrono",
@@ -3184,7 +3184,7 @@ name = "of-local"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cell-controller",
  "chrono",
  "flate2",
@@ -3245,7 +3245,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures-core",
@@ -4360,7 +4360,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 name = "snapshot-protocol"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "ring",
