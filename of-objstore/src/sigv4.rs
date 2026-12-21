@@ -3,7 +3,7 @@
 //! S3 backend; the signing algorithm, canonical request and header set are bit-for-bit identical
 //! to the original, so provider behavior is unchanged.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -55,7 +55,7 @@ pub struct SignedRequest {
 pub struct SignError;
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key length");
+    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC key length");
     mac.update(data.as_bytes());
     mac.finalize().into_bytes().to_vec()
 }

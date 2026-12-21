@@ -515,7 +515,7 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule { .. } => {
@@ -1427,7 +1427,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule { worker_id, .. } => {

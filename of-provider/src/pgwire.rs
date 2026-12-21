@@ -17,7 +17,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
@@ -643,7 +643,7 @@ pub async fn query<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 type HmacSha = Hmac<Sha256>;
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut m = <HmacSha as Mac>::new_from_slice(key).expect("hmac key");
+    let mut m = <HmacSha as KeyInit>::new_from_slice(key).expect("hmac key");
     m.update(data);
     m.finalize().into_bytes().into()
 }

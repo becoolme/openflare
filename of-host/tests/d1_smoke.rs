@@ -424,7 +424,7 @@ fn render_cfg(dir: &Path, port: u16, sql_port: u16, db_id: &str) -> (PathBuf, Ve
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule { .. } => {
@@ -434,7 +434,7 @@ fn render_cfg(dir: &Path, port: u16, sql_port: u16, db_id: &str) -> (PathBuf, Ve
                 let bytes = of_config::workflows::vendored_bytes(name)
                     .unwrap_or_else(|| panic!("vendored module {name}"));
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(bytes)),
+                    hex::encode(Sha256::digest(bytes)),
                     embed.digest,
                     "vendored embed {name} digest drift"
                 );
@@ -1336,7 +1336,7 @@ fn render_queue_cfg_full(
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule { .. } => {
@@ -1346,7 +1346,7 @@ fn render_queue_cfg_full(
                 let bytes = of_config::workflows::vendored_bytes(name)
                     .unwrap_or_else(|| panic!("vendored module {name}"));
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(bytes)),
+                    hex::encode(Sha256::digest(bytes)),
                     embed.digest,
                     "vendored embed {name} digest drift"
                 );
@@ -1443,7 +1443,7 @@ fn real_workerd_queue_producer() {
     // queueId is derived by the mint rule (the first 26 hex of the sha256 of of-q:{tenant}:{name})
     // -- hex is a subset of [a-z0-9]{26}, so it cannot be invalid by construction (T37's hard-coded 25 chars
     // were rejected at the of-sql entry with OF_QUEUE_INVALID).
-    let queue_id_s = format!("{:x}", Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
+    let queue_id_s = hex::encode(Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
     let queue_id: &str = &queue_id_s;
     assert_eq!(queue_id.len(), 26);
     let port = free_port();
@@ -1501,7 +1501,7 @@ fn real_workerd_queue_producer() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let body_sha = format!("{:x}", Sha256::digest([]));
+    let body_sha = hex::encode(Sha256::digest([]));
     let msg = format!("{ts}|GET|{pq}|{body_sha}|1|1");
     let auth_hdr = format!(
         "v1:{ts}:{}",
@@ -1631,7 +1631,7 @@ fn sql_queue_call(sql_port: u16, seq: i64, pq: &str, body: &[u8]) -> serde_json:
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let body_sha = format!("{:x}", Sha256::digest(body));
+    let body_sha = hex::encode(Sha256::digest(body));
     let msg = format!("{ts}|POST|{pq}|{body_sha}|1|{seq}");
     let auth_hdr = format!(
         "v1:{ts}:{}",
@@ -1679,7 +1679,7 @@ fn sql_queue_call(sql_port: u16, seq: i64, pq: &str, body: &[u8]) -> serde_json:
 fn qconsumer_emit_carries_extra_handlers_flag() {
     let dir = smoke_dir("qconsumer-emit");
     let _dir_guard = SmokeDir(dir.clone());
-    let queue_id_s = format!("{:x}", Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
+    let queue_id_s = hex::encode(Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
     let (cfg, argv_extra) =
         render_queue_cfg_full(&dir, 1, &queue_id_s, QCONSUMER_USER_MODULE, true, 0);
     let text = std::fs::read_to_string(&cfg).unwrap();
@@ -1715,7 +1715,7 @@ fn real_workerd_queue_consumer() {
     let sql_port = free_port();
     let _sql = Proc::new(spawn_of_sql(&dir, sql_port));
     assert!(wait_ready(sql_port), "of-sql never listened on {sql_port}");
-    let queue_id_s = format!("{:x}", Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
+    let queue_id_s = hex::encode(Sha256::digest(b"of-q:team-q:q-smoke"))[..26].to_string();
     let queue_id: &str = &queue_id_s;
     assert_eq!(queue_id.len(), 26);
     let port = free_port();
@@ -2102,7 +2102,7 @@ fn render_do_cfg(dir: &Path, port: u16) -> (PathBuf, Vec<String>, PathBuf, Strin
                 let bytes = of_config::workflows::vendored_bytes(name)
                     .unwrap_or_else(|| panic!("vendored module {name}"));
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(bytes)),
+                    hex::encode(Sha256::digest(bytes)),
                     embed.digest,
                     "vendored embed {name} digest drift"
                 );

@@ -8,7 +8,7 @@
 //! canonical Docker object name. `expiresAtUnixMs` bounds replay lifetime; it
 //! is never used as the activity timestamp itself.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use of_securefs::ServiceSecret;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -101,7 +101,7 @@ pub fn encode_activity_claim(identity: &ActivityIdentity, expires_at_unix_ms: u6
 /// hex; verification accepts only one header instance and never canonicalizes
 /// the body before comparison.
 pub fn sign_activity_claim(secret: &ServiceSecret, body: &[u8]) -> String {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
         .expect("HMAC accepts keys of any length");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
@@ -122,7 +122,7 @@ pub fn verify_activity_claim(
         hex::decode(signature_hex).map_err(|_| ControlAuthError::BadSignatureEncoding)?;
     // HMAC accepts keys of any length; the secret loader has already enforced
     // entropy/length, so construction cannot fail in practice.
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(auth.secret.as_bytes())
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(auth.secret.as_bytes())
         .map_err(|_| ControlAuthError::BadSignatureEncoding)?;
     mac.update(body);
     mac.verify_slice(&signature)
@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn sign(secret: &ServiceSecret, body: &[u8]) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         hex::encode(mac.finalize().into_bytes())
     }

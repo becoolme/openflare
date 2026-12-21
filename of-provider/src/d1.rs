@@ -10,7 +10,7 @@
 use crate::context::{BindingContext, BindingResource};
 use crate::error::ProviderError;
 use axum::body::Bytes;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -89,7 +89,7 @@ impl SqlAuthSigner {
             Some(t) => format!("{base}|{t}"),
             None => base,
         };
-        let mut h = <HmacSha256 as Mac>::new_from_slice(&self.secret).expect("hmac any len");
+        let mut h = <HmacSha256 as KeyInit>::new_from_slice(&self.secret).expect("hmac any len");
         h.update(msg.as_bytes());
         let mac: [u8; 32] = h.finalize().into_bytes().into();
         format!("v1:{ts}:{}", hex::encode(mac))

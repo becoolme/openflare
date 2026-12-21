@@ -14,7 +14,7 @@
 use crate::limits::CURSOR_TTL_MS;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -87,15 +87,15 @@ impl CursorSigner {
     }
 
     fn mac(&self, payload: &[u8]) -> [u8; 32] {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.key).expect("HMAC accepts any key length");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key)
+            .expect("HMAC accepts any key length");
         mac.update(payload);
         mac.finalize().into_bytes().into()
     }
 
     fn verify_mac(&self, payload: &[u8], sig: &[u8]) -> Result<(), CursorInvalid> {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.key).expect("HMAC accepts any key length");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key)
+            .expect("HMAC accepts any key length");
         mac.update(payload);
         mac.verify_slice(sig).map_err(|_| CursorInvalid)
     }
