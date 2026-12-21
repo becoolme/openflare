@@ -18,7 +18,7 @@ futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 libc = "0.2"
-md5 = "0.7"
+md5 = "0.8"
 quick-xml = { version = "0.41", features = ["serialize"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

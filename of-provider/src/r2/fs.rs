@@ -1264,7 +1264,7 @@ impl ObjHasher {
     fn finish(self) -> super::wire::R2ComputedChecksums {
         use sha2::Digest;
         super::wire::R2ComputedChecksums {
-            md5: self.md5.compute().0,
+            md5: self.md5.finalize().0,
             sha1: self.sha1.finalize().into(),
             sha256: self.sha256.finalize().into(),
             sha384: self.sha384.finalize().into(),
@@ -1367,7 +1367,7 @@ fn concat_parts(
                     return Err(ProviderError::R2ObjectTooLarge);
                 }
             }
-            let etag = format!("{:x}", part_md5.compute());
+            let etag = format!("{:x}", part_md5.finalize());
             if !etag_matches(&listed.etag, &etag) {
                 return Err(ProviderError::R2MultipartInvalid);
             }
