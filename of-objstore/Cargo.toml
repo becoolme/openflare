@@ -9,7 +9,7 @@ description = "Typed object-store abstraction (memory/fs/s3) with conditional-wr
 async-trait = "0.1"
 chrono = "0.4"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
 md5 = "0.8"
 quick-xml = { version = "0.41", features = ["serialize"] }

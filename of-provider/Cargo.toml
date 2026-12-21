@@ -16,7 +16,7 @@ chrono = "0.4"
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
 md5 = "0.8"
 quick-xml = { version = "0.41", features = ["serialize"] }

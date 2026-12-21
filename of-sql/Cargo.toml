@@ -13,7 +13,7 @@ publish = false
 async-trait = "0.1"
 axum = "0.8"
 hex = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 libc = "0.2"
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "limits", "backup"] }
 serde = { version = "1", features = ["derive"] }
