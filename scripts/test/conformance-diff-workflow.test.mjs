@@ -42,10 +42,11 @@ function credentialReferences(source) {
 }
 
 test("conformance-diff installs wrangler from a fully pinned npm lockfile", () => {
-  assert.equal(toolingManifest.dependencies.wrangler, "4.173.1");
+  const wrangler = toolingManifest.dependencies.wrangler;
+  assert.match(wrangler, /^\d+\.\d+\.\d+$/, "wrangler must be pinned to an exact version");
   assert.equal(toolingLock.lockfileVersion, 3);
-  assert.equal(toolingLock.packages[""].dependencies.wrangler, "4.173.1");
-  assert.equal(toolingLock.packages["node_modules/wrangler"].version, "4.173.1");
+  assert.equal(toolingLock.packages[""].dependencies.wrangler, wrangler);
+  assert.equal(toolingLock.packages["node_modules/wrangler"].version, wrangler);
   assert.match(
     toolingLock.packages["node_modules/wrangler"].integrity,
     /^sha512-[A-Za-z0-9+/=]+$/,
