@@ -15,7 +15,7 @@ dev-stub = []
 
 [dependencies]
 arc-swap = "1"
-base64 = "0.22"
+base64 = "0.23"
 arrow = "60"
 async-trait = "0.1"
 axum = "0.8"
@@ -67,7 +67,7 @@ required-features = ["dev-stub"]
 [dev-dependencies]
 
 of-local = { path = "../of-local" }
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3"
 # Self dev-dependency: integration tests always build the library with
 # `dev-stub` (stub bin + TCP endpoints). `cargo build`/`cargo check`

@@ -6,7 +6,7 @@ description = "Deployment manifest to workerd static capnp config generator with
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 hex = "0.4"
 libc = "0.2"

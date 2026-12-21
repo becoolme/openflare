@@ -12,7 +12,7 @@ of-securefs = { path = "../of-securefs" }
 snapshot-protocol = { path = "../snapshot-protocol" }
 cell-controller = { path = "../cell-controller" }
 of-provider = { path = "../of-provider" }
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
