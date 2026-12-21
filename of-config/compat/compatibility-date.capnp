@@ -313,8 +313,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("urlsearchparams_delete_has_value_arg")
       $compatDisableFlag("no_urlsearchparams_delete_has_value_arg")
       $compatEnableDate("2023-07-01");
-  # When enabled, the delete() and has() methods of the standard URLSearchParams object
-  # (see url-standard.h) will have the recently added second value argument enabled.
+  # When enabled, the delete() and has() methods of URLSearchParams (src/per_isolate/url/) take
+  # the recently added second value argument.
 
   strictCompression @31 :Bool
       $compatEnableFlag("strict_compression_checks")
@@ -1941,4 +1941,53 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   #
   # A Worker whose top level leaves a deferred module unevaluated starts without a startup
   # snapshot: the module stays suspended in V8 until it is evaluated.
+
+  blobStringPartsUsvString @215 :Bool
+      $compatEnableFlag("blob_string_parts_usvstring")
+      $compatDisableFlag("blob_string_parts_wtf8")
+      $compatEnableDate("2027-01-26");
+  # The Blob and File constructors convert their string parts as USVString, as the File API spec
+  # requires, so an unpaired surrogate becomes U+FFFD (EF BF BD). Without the flag it is kept as
+  # WTF-8, so `new Blob(['\ud800'])` holds ED A0 80, which is not valid UTF-8. Both take 3 bytes,
+  # so a Blob's size is the same either way; only its bytes differ.
+
+  nodeEventsArgsStandard @216 :Bool
+      $compatEnableFlag("node_events_args_standard")
+      $compatDisableFlag("node_events_args_legacy")
+      $compatEnableDate("2027-01-12");
+  # The `node:events` helpers `listenerCount()` and `getMaxListeners()` throw a TypeError with code
+  # ERR_INVALID_ARG_TYPE when the emitter argument is neither an EventEmitter nor an EventTarget,
+  # as Node.js does. `setMaxListeners()`, static and on an EventEmitter, throws a TypeError for a
+  # limit that is not a number and a RangeError for a negative or NaN limit, with Node.js's error
+  # messages. Without the flag, the helpers return 0 and the default limit for such arguments, and
+  # `setMaxListeners()` throws a RangeError for any invalid limit.
+
+  nodeAssertLooseEquality @217 :Bool
+      $compatEnableFlag("node_assert_loose_equality")
+      $compatDisableFlag("no_node_assert_loose_equality")
+      $compatEnableDate("2027-01-26");
+  # `equal()`, `notEqual()`, `deepEqual()` and `notDeepEqual()` exported from `node:assert` use
+  # loose (`==`) comparison, as in Node.js: `assert.equal(1, '1')` passes, `assert.notEqual(1, '1')`
+  # throws, and `assert.deepEqual()` ignores prototypes and symbol keys. Without the flag they
+  # behave like their strict counterparts. `node:assert/strict` and `assert.strict` are unchanged.
+
+  zlibStringUtf8 @218 :Bool
+      $compatEnableFlag("zlib_string_utf8_standard")
+      $compatDisableFlag("zlib_string_utf8_legacy")
+      $compatEnableDate("2027-01-19");
+  # `node:zlib` encodes string input to its one-shot functions (`deflateSync()`, `gzip()`,
+  # `brotliCompressSync()`, `zstdCompress()` and the rest) and to `crc32()` as UTF-8, the way
+  # `Buffer.from(string)` does, so a lone surrogate becomes U+FFFD (EF BF BD), as in Node.js.
+  # Without the flag, these calls encode a lone surrogate as its own three bytes (for example
+  # ED A0 80 for U+D800), which is not valid UTF-8, and give different compressed output and
+  # checksums. Calls with `info: true` and the stream classes already used `Buffer.from()`, so
+  # they give U+FFFD either way.
+
+  udpEgress @219 :Bool
+      $compatEnableFlag("udp_egress")
+      $experimental;
+  # Enables connect(address, { protocol: "udp" }). UDP sockets use value-mode streams of
+  # Uint8Array reads and BufferSource writes, with one chunk per packet.
+  # Temporary rollout flag for this additive API. At general availability, remove its checks
+  # and rename the field obsolete instead of assigning a compatibility enable date.
 }
