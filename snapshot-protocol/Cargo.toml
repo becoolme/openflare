@@ -6,7 +6,7 @@ description = "Signed control-plane snapshot protocol shared by OpenFlare runtim
 license = "MIT"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 hex = "0.4"
 ring = "0.17"
