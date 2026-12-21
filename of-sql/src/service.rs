@@ -19,7 +19,7 @@
 //! unauthenticated large bodies eating memory; auth failures count as `outcome="unauthorized"`.
 
 use axum::http::{HeaderMap, Method};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use of_objstore::ObjectStore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -525,7 +525,7 @@ impl std::fmt::Debug for ServiceAuth {
 }
 
 fn mac(secret: &[u8], msg: &str) -> [u8; 32] {
-    let mut h = <HmacSha256 as Mac>::new_from_slice(secret).expect("hmac any len");
+    let mut h = <HmacSha256 as KeyInit>::new_from_slice(secret).expect("hmac any len");
     h.update(msg.as_bytes());
     h.finalize().into_bytes().into()
 }

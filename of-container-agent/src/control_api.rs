@@ -263,7 +263,7 @@ async fn write_json(stream: &mut UnixStream, status: u16, body: &str) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use of_securefs::{parse_service_secret, SecretPurpose, ServiceSecret};
     use sha2::Sha256;
     use tokio::net::UnixStream;
@@ -289,7 +289,7 @@ mod tests {
     }
 
     fn sign(secret: &ServiceSecret, body: &[u8]) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body);
         hex::encode(mac.finalize().into_bytes())
     }

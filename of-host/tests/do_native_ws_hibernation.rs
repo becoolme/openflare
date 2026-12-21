@@ -240,7 +240,7 @@ fn render_spec(fx: &Fixture, p_w1: u16, p_wu: u16, gen: u64) -> Rendered {
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(&bytes)),
+                    hex::encode(Sha256::digest(&bytes)),
                     embed.digest,
                     "embed digest drift"
                 );

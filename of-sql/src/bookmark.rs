@@ -4,7 +4,7 @@
 //! is isomorphic to commit order (the worker d1-api client takes the max by `localeCompare`).
 //! The HMAC covers `databaseId|epoch|lsn`, preventing clients from forging commit positions.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -20,8 +20,8 @@ impl BookmarkSigner {
     }
 
     fn mac(&self, database_id: &str, epoch: u64, lsn: u64) -> HmacSha256 {
-        let mut mac =
-            <HmacSha256 as Mac>::new_from_slice(&self.key).expect("HMAC accepts any key length");
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&self.key)
+            .expect("HMAC accepts any key length");
         mac.update(database_id.as_bytes());
         mac.update(b"|");
         mac.update(format!("{epoch:016x}").as_bytes());
@@ -67,6 +67,7 @@ mod tests {
     fn bookmark_roundtrip_and_forgery() {
         let s = BookmarkSigner::new([7u8; 32]);
         let b = s.sign("db1", 3, 0x2f);
+        assert_eq!(b, "0000000000000003-000000000000002f-4106fef276630d0f");
         assert_eq!(b.len(), 16 + 1 + 16 + 1 + 16);
         assert_eq!(s.verify("db1", &b).unwrap(), (3, 0x2f));
         // Forged / cross-db / tampered lsn all fail

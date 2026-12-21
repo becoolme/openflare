@@ -1002,6 +1002,27 @@ mod g7_tests {
     use super::*;
 
     #[test]
+    fn hash_bytes_matches_standard_sha_vectors() {
+        let got = hash_bytes(b"abc");
+        assert_eq!(
+            hex::encode(got.sha1),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex::encode(got.sha256),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex::encode(got.sha384),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            hex::encode(got.sha512),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    #[test]
     fn object_key_rejects_dot_segments() {
         // T12/G7: `.`/`..` segments rejected outright — reqwest would
         // normalize them away, diverging signed vs wire path.

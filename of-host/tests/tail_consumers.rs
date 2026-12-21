@@ -246,7 +246,7 @@ fn render_write(dir: &Path) -> (PathBuf, u16, u16, Vec<u16>) {
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             of_config::EmbedKind::BundleModule { worker_id, .. } => {
