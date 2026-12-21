@@ -52,7 +52,7 @@ pub(super) fn sha256_hex(p: &Path) -> std::io::Result<String> {
             Err(e) => return Err(e),
         }
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Whether a dir the previous generation just handed over cleanly may
