@@ -202,7 +202,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(&bytes)),
+                    hex::encode(Sha256::digest(&bytes)),
                     embed.digest,
                     "embed digest drift"
                 );

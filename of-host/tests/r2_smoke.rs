@@ -418,7 +418,7 @@ fn render_cfg(dir: &Path, port: u16, bundle: &VersionBundle) -> (PathBuf, Vec<St
                     .unwrap();
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes = std::fs::read(&src).unwrap();
-                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), embed.digest);
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), embed.digest);
                 std::fs::write(&dst, bytes).unwrap();
             }
             EmbedKind::BundleModule { .. } => {
@@ -528,7 +528,7 @@ fn real_workerd_r2_multipart_end_to_end() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(st, 200, "{v}");
     assert_eq!(v["size"], 10, "{v}");
-    let expect_sha = format!("{:x}", Sha256::digest(b"w5-payload"));
+    let expect_sha = hex::encode(Sha256::digest(b"w5-payload"));
     assert_eq!(v["sha256"], expect_sha, "{v}");
 
     // multipart chain: 5MiB + 5MiB + tail → composite etag `-3`.

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use of_container_agent::{
     serve, AgentConfig, AgentError, LeaseWatchConfig, ReaperConfig, ReaperControlConfig,
 };
@@ -237,7 +237,7 @@ fn sign_activity(body: &[u8]) -> String {
         of_securefs::SecretPurpose::ServiceHmac,
     )
     .unwrap();
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes()).unwrap();
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
 }

@@ -1015,7 +1015,7 @@ fn render_and_write(
                 let src = facade_root().join("..").join(m["dist"].as_str().unwrap());
                 let bytes =
                     std::fs::read(&src).unwrap_or_else(|e| panic!("read {}: {e}", src.display()));
-                let got = format!("{:x}", Sha256::digest(&bytes));
+                let got = hex::encode(Sha256::digest(&bytes));
                 assert_eq!(
                     got, embed.digest,
                     "embed {service_name}/{module_name} digest drift — \

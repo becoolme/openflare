@@ -40,10 +40,19 @@ pub(super) fn sqlite_health(p: &Path) -> SqliteHealth {
 
 pub(super) fn sha256_hex(p: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Whether a dir the previous generation just handed over cleanly may
@@ -99,6 +108,17 @@ fn header_matches_len(p: &Path, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_hex_streams_files_larger_than_one_read_buffer() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("payload.bin");
+        std::fs::write(&p, vec![b'a'; 100_000]).unwrap();
+        assert_eq!(
+            sha256_hex(&p).unwrap(),
+            "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+        );
+    }
 
     fn db(dir: &Path, name: &str) -> std::path::PathBuf {
         let p = dir.join(name);
