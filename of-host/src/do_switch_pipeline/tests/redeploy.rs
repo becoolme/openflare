@@ -278,14 +278,19 @@ fn graceful_host_restart_skips_the_content_scan() {
     );
 }
 
-/// If the old lease record survived shutdown (release failed or never ran),
-/// the restarted host reacquires the same epoch. That is still the same
-/// writer lineage - epochs cannot move backwards - so the proof is valid.
+/// Restart proof belongs to the acquired epoch's immediate predecessor.
+/// Even an internally consistent same-epoch proof is outside that contract:
+/// it is not evidence about a host restart, so the launch scans and still
+/// consumes the one-shot file.
 #[test]
-fn graceful_restart_with_reaffirmed_epoch_skips_the_content_scan() {
-    let fx = launched_fixture("restart-reaffirm");
+fn restart_with_same_epoch_proof_still_scans_content() {
+    let fx = launched_fixture("restart-same-epoch");
     crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
-    assert!(!scanned(&fx, Carry::None));
+    assert!(scanned(&fx, Carry::None));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the rejected proof is still one-shot"
+    );
 }
 
 /// #1330/#441: an X->Y->X lineage must not trust a proof written by X after
@@ -404,4 +409,70 @@ fn unconsumable_clean_exit_proof_fails_closed() {
     assert_eq!(std::fs::read(&db).unwrap(), before, "dir untouched");
     assert!(backup_dirs(&fx).is_empty(), "no restore replace ran");
     assert!(marker.is_dir(), "the unconsumable entry remains for retry");
+}
+
+/// Standalone placement is advisory: an acquire failure warns and the
+/// launch proceeds without a lease. Even on that path the one-shot proof
+/// cannot survive into workerd's first write; if it cannot be consumed,
+/// the launch fails closed instead.
+#[test]
+fn advisory_acquire_failure_still_consumes_the_clean_exit_proof() {
+    struct AdvisoryFailPlacement;
+    impl DoPlacement for AdvisoryFailPlacement {
+        fn acquire(&self, _scope: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            Err(PlacementError::Store(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected advisory acquire failure",
+            )))
+        }
+
+        fn fence(
+            &self,
+            _scope: &PlacementScope,
+            _epoch: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            Ok(())
+        }
+    }
+
+    let placement = AdvisoryFailPlacement;
+    let run_advisory = |fx: &B1Fx| {
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &fx.tenant_dir,
+            placement: &placement,
+            snap: None,
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        run(&deps, &ins)
+    };
+
+    let fx = launched_fixture("advisory-proof");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    let out = run_advisory(&fx);
+    assert!(
+        out[0].result.is_ok() && out[0].acquired.is_none(),
+        "advisory failure keeps the launch going without a lease: {:?}",
+        out[0].result
+    );
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the proof cannot survive into workerd's first write"
+    );
+
+    let fx = launched_fixture("advisory-proof-stuck");
+    let marker = crate::do_clean_exit::sibling_clean_exit_file(&fx.scope);
+    std::fs::create_dir(&marker).unwrap();
+    let out = run_advisory(&fx);
+    assert!(
+        matches!(out[0].result, Err(PipeFail::Restore(_))),
+        "an unconsumable proof fails even the advisory launch closed: {:?}",
+        out[0].result
+    );
 }

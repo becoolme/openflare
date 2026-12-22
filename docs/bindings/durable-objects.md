@@ -166,11 +166,13 @@ previous generation was the last writer of the directory, stopped on request
 with exit status 0 (not force-killed), and left no unfinished replay. A
 same-process switch proves that with its carried lease. A graceful host stop
 instead leaves a one-shot `<uniqueKey>.clean-exit` proof beside the class; the
-next launch may use it only when the fresh placement epoch, the record's
-`writer_epoch`, and the directory's lease-epoch stamp all agree, and consumes
-it before restore, replay, or workerd can mutate the directory. Each listed
-database then gets a quick check: the file exists, its header is valid, and
-its length covers every page the header counts. A database that fails the
+next launch may use it only when the fresh placement epoch is the proof
+lease epoch's successor and the proof's writer epoch, the record's
+`writer_epoch`, and the directory's lease-epoch stamp all agree. The launch
+consumes the proof before restore, replay, or workerd can mutate the
+directory. Each database listed in the snapshot then gets a quick check:
+the file exists, its header is valid, and its length covers every page the
+header counts. A database that fails the
 quick check sends the directory through the full check. The full check also
 still runs after a crash or forced kill, when proof is missing, mismatched,
 or already consumed, after a takeover by another host, and when a launch is

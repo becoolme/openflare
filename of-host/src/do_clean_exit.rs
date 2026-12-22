@@ -80,13 +80,12 @@ fn remove_consumed(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Whether a consumed proof binds this local dir to the writer whose lease
-/// the fresh acquire replaced (or whose live lease the same holder
-/// reacquired). `local_epoch` is the provenance stamp beside the dir;
-/// `writer_epoch` is the placement record's last real writer. A proof whose
-/// own epochs disagree is rejected: a real writer claims its lease epoch
-/// before opening the dir. Same-epoch reacquisition is safe because
-/// placement epochs are monotone: no other writer can have intervened while
-/// the old lease record still named this holder.
+/// the fresh acquire replaced. `local_epoch` is the provenance stamp beside
+/// the dir; `writer_epoch` is the placement record's last real writer. A
+/// proof whose own epochs disagree is rejected: a real writer claims its
+/// lease epoch before opening the dir. The proof must name the acquired
+/// epoch's immediate predecessor; anything older or same-epoch is not
+/// restart evidence and falls back to the full scan.
 pub fn matches_restart(
     proof: CleanExitProof,
     acquired_epoch: u64,
@@ -95,8 +94,7 @@ pub fn matches_restart(
 ) -> bool {
     writer_epoch != 0
         && proof.lease_epoch == proof.writer_epoch
-        && (proof.lease_epoch == acquired_epoch
-            || acquired_epoch.checked_sub(1) == Some(proof.lease_epoch))
+        && acquired_epoch.checked_sub(1) == Some(proof.lease_epoch)
         && proof.writer_epoch == writer_epoch
         && local_epoch == Some(writer_epoch)
 }
@@ -158,7 +156,10 @@ mod tests {
             writer_epoch: 7,
         };
         assert!(matches_restart(proof, 8, 7, Some(7)));
-        assert!(matches_restart(proof, 7, 7, Some(7)));
+        assert!(
+            !matches_restart(proof, 7, 7, Some(7)),
+            "same-epoch proof is outside the restart contract"
+        );
         let inconsistent = CleanExitProof {
             v: 1,
             lease_epoch: 8,

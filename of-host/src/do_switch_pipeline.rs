@@ -407,8 +407,28 @@ fn fan_out<T: Send>(n: usize, k: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T>
         .collect()
 }
 
+/// Consume the one-shot clean-exit proof, logging and stringing a
+/// failure for the caller's typed restore failure. Extraction keeps the
+/// advisory-acquire escape on exactly the same fail-closed rule as the
+/// normal post-handoff path.
+fn consume_clean_exit_proof(
+    scope: &crate::do_placement::PlacementScope,
+    tenant: &str,
+) -> Result<Option<crate::do_clean_exit::CleanExitProof>, String> {
+    crate::do_clean_exit::consume_clean_exit(scope).map_err(|e| {
+        tracing::error!(
+            tenant = %tenant,
+            class = %scope.class_key,
+            %e,
+            "do clean-exit marker consume failed; refusing to launch (fail closed)"
+        );
+        format!("clean-exit marker consume: {e}")
+    })
+}
+
 /// Phase 1 for one class: acquire (or carried reaffirm) → record
-/// read → transfer handoff → snapshot/WAL restore. Never panics.
+/// read → transfer handoff → clean-exit consumption → snapshot/WAL
+/// restore. Never panics.
 ///
 /// B2: `lease_slot` is a guard-external escape hatch — the moment a
 /// lease is taken it is ALSO dropped into the slot, so a panic later
@@ -521,7 +541,13 @@ fn phase_one(
             );
             // Advisory impls keep the serial warn-and-continue: no
             // lease, and the class skips every later stage exactly
-            // like a lease that never entered `leases`.
+            // like a lease that never entered `leases`. The launch
+            // still proceeds, so consume the one-shot proof now -
+            // this is the last pipeline point before workerd can
+            // open the dir.
+            if let Err(msg) = consume_clean_exit_proof(scope, tenant) {
+                return fail_out(out, abort, PipeFail::Restore(msg));
+            }
             return out;
         }
     }
@@ -633,21 +659,9 @@ fn phase_one(
     // workerd can mutate the dir. If it cannot be removed, the launch fails
     // closed - otherwise a crash after those writes could leave behind proof
     // that still names the old writer.
-    let clean_exit = match crate::do_clean_exit::consume_clean_exit(scope) {
+    let clean_exit = match consume_clean_exit_proof(scope, tenant) {
         Ok(proof) => proof,
-        Err(e) => {
-            tracing::error!(
-                tenant = %tenant,
-                class = %scope.class_key,
-                %e,
-                "do clean-exit marker consume failed; refusing to launch (fail closed)"
-            );
-            return fail_out(
-                out,
-                abort,
-                PipeFail::Restore(format!("clean-exit marker consume: {e}")),
-            );
-        }
+        Err(msg) => return fail_out(out, abort, PipeFail::Restore(msg)),
     };
     // ---- restore committed snapshots into empty class dirs BEFORE
     // workerd opens them — a non-empty local dir wins (written under
