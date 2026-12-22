@@ -199,7 +199,6 @@ fn logs_cell_id_binding_is_emitted_only_when_available() {
     assert!(!r.text.contains("(name = \"CELL_ID\","), "{}", r.text);
 }
 
-
 #[test]
 fn logs_disabled_worker_keeps_the_metering_tail_but_not_log_collection() {
     let mut t = tenant();
@@ -212,7 +211,8 @@ fn logs_disabled_worker_keeps_the_metering_tail_but_not_log_collection() {
     let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
     let id = &t.workers[0].worker_id;
     assert!(
-        r.text.contains(&format!("tails = [(name = \"of-tail-{id}\")]")),
+        r.text
+            .contains(&format!("tails = [(name = \"of-tail-{id}\")]")),
         "metering tail must remain attached when tenant logs are off\n{}",
         r.text
     );

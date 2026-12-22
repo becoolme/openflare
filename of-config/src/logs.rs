@@ -540,6 +540,7 @@ mod tail_js_tests {
         assert!(TAIL_WORKER_JS.contains("if (cpuMs !== null && cpuMs > 0) meterCpuMs += cpuMs;"));
         assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
         assert!(TAIL_WORKER_JS.contains("if (records.length === 0 && meterCpuMs <= 0) return;"));
-        assert!(TAIL_WORKER_JS.contains("body: JSON.stringify({ records, meter: { cpuMs: meterCpuMs } })"));
+        assert!(TAIL_WORKER_JS
+            .contains("body: JSON.stringify({ records, meter: { cpuMs: meterCpuMs } })"));
     }
 }
