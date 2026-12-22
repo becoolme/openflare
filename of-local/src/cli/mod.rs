@@ -3,7 +3,9 @@
 //! The binary entry point keeps argument dispatch; command groups live here so
 //! `of.rs` does not accumulate unrelated resource clients and formatters.
 
+pub mod apps;
 pub mod args;
+pub mod container_builds;
 pub mod durable_objects;
 pub mod hyperdrive;
 pub mod k2;

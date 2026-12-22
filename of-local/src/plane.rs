@@ -757,6 +757,34 @@ impl PlaneClient {
         parse_plane_response(res).await
     }
 
+    /// POST a large raw body (a build context upload). Uses the streaming
+    /// client with an explicit deadline instead of the 60 second REST
+    /// timeout, so a 100 MiB context can finish on a slow uplink.
+    pub async fn upload_bytes(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        if !path.starts_with("/api/v1/") {
+            return Err("internal error: plane client path must stay under /api/v1/".into());
+        }
+        let url = format!("{}{path}", self.base);
+        let res = self
+            .stream_http
+            .request(reqwest::Method::POST, &url)
+            .bearer_auth(&self.token)
+            .header("accept", "application/json")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .timeout(timeout)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|e| format!("plane request failed: {e}"))?;
+        parse_plane_response(res).await
+    }
+
     /// GET raw bytes from a signed download path. Signed transfer URLs
     /// deliberately live OUTSIDE `/api/v1` (the expiring signature is the
     /// credential, not the bearer token), so this is the one place the

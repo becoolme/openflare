@@ -7,7 +7,11 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
-use of_local::cli::args::{arg, is_bare_flag, num_flag, positional, positional_with_bare};
+use of_local::cli::args::{
+    arg, is_bare_flag, num_flag, positional, positional_with_bare,
+    url_component as urlencoding_encode,
+};
+use of_local::cli::container_builds::*;
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
@@ -158,6 +162,12 @@ USAGE:
   of secrets-store put <store-id> <secret-name> [--profile <name>]
   of secrets-store delete <store-id> <secret-name> [--profile <name>]
   of secrets-store publish [--profile <name>]
+  of apps deploy [<path>] [--name <app>] [--dockerfile <path>] [--target <stage>] [--build-arg K=V]... [--port <n>]
+           [--instance <preset>] [--include-secrets] [--detach] [--timeout <secs>] [--print-dockerfile] [--eject]
+           [--profile <name>]   (pack, upload, build and roll out a directory; generated Dockerfile when none exists)
+  of apps list [--profile <name>] [--json]
+  of apps deployments <name> [--profile <name>] [--json]
+  of apps logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--follow] [--profile <name>] [--json]
   of containers list [--profile <name>] [--json]
   of containers info <name> [--profile <name>] [--json]
   of containers templates [--profile <name>] [--json]
@@ -420,6 +430,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "pg" => cmd_pg(&args[1..]).await,
         "k2" => cmd_k2(&args[1..]).await,
         "secrets-store" => cmd_secrets_store(&args[1..]).await,
+        "apps" | "app" => cmd_apps(&args[1..]).await,
         "containers" | "container" => cmd_containers(&args[1..]).await,
         "durable-objects" => cmd_durable_objects_plane(&args[1..]).await,
         "deploy" => cmd_deploy(&args[1..]).await,
@@ -845,6 +856,7 @@ fn canonical_subcommand_family(cmd: &str) -> &str {
     match cmd {
         "ae" => "analytics",
         "container" => "containers",
+        "app" => "apps",
         _ => cmd,
     }
 }
@@ -6406,284 +6418,6 @@ fn map_container_source_error(err: String, action: &str) -> String {
     }
 }
 
-/// Build rows are deployment rows with a linked image build (image build
-/// pipeline section 9.5). Image-only deployments are not builds and are
-/// omitted, so `builds` never repeats the deployment history for them.
-fn container_build_projection(deployment: &serde_json::Value) -> Option<serde_json::Value> {
-    let build = deployment.get("build").filter(|value| !value.is_null())?;
-    let build_id = build.get("buildId").and_then(serde_json::Value::as_str)?;
-    let field = |object: &serde_json::Value, key: &str| {
-        object.get(key).cloned().unwrap_or(serde_json::Value::Null)
-    };
-    Some(serde_json::json!({
-        "buildId": build_id,
-        "deploymentId": field(deployment, "deploymentId"),
-        "status": build
-            .get("status")
-            .or_else(|| deployment.get("status"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "active": deployment
-            .get("active")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        "sourceKind": field(build, "sourceKind"),
-        "sourceRef": field(build, "sourceRef"),
-        "sourceCommit": field(build, "sourceCommit"),
-        "createdAt": deployment
-            .get("createdAt")
-            .or_else(|| build.get("createdAt"))
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
-        "imageDigest": field(deployment, "imageDigest"),
-        "error": field(deployment, "error"),
-    }))
-}
-
-fn container_builds(
-    deployments: &serde_json::Value,
-    limit: Option<usize>,
-) -> Vec<serde_json::Value> {
-    let mut builds: Vec<serde_json::Value> = deployments
-        .get("deployments")
-        .and_then(serde_json::Value::as_array)
-        .map(|rows| rows.iter().filter_map(container_build_projection).collect())
-        .unwrap_or_default();
-    if let Some(limit) = limit {
-        builds.truncate(limit);
-    }
-    builds
-}
-
-fn container_build_deployment<'a>(
-    deployments: &'a serde_json::Value,
-    build_id: &str,
-) -> Option<&'a serde_json::Value> {
-    deployments
-        .get("deployments")?
-        .as_array()?
-        .iter()
-        .find(|deployment| {
-            deployment
-                .pointer("/build/buildId")
-                .and_then(serde_json::Value::as_str)
-                == Some(build_id)
-        })
-}
-
-fn container_build_status(deployment: &serde_json::Value) -> Option<&str> {
-    deployment
-        .pointer("/build/status")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| deployment.get("status").and_then(serde_json::Value::as_str))
-}
-
-fn container_build_status_is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "SUCCEEDED" | "ACTIVE" | "FAILED" | "CANCELED" | "SUPERSEDED"
-    )
-}
-
-fn valid_container_build_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn map_container_build_error(err: String, action: &str) -> String {
-    let guidance = if err.contains("OF_IMAGE_BUILDS_DISABLED") {
-        Some(
-            "image builds are disabled on this control plane; enable image builds before using build history or logs",
-        )
-    } else if err.contains("OF_CONTAINER_NOT_FOUND") {
-        Some("the container is not on this control plane; check `of containers list`")
-    } else if err.contains("OF_BUILD_NOT_FOUND") {
-        Some("the deployment has no linked image build; only build-backed deployments have logs")
-    } else if err.contains("OF_DEPLOYMENT_NOT_FOUND") {
-        Some(
-            "the build deployment is no longer retained; run `of containers builds <name>` to list recent builds",
-        )
-    } else if err.contains("OF_BUILD_STAGE_LOG_NOT_FOUND") {
-        Some("the stage log is no longer retained")
-    } else {
-        None
-    };
-    match guidance {
-        Some(guidance) => format!("cannot {action}: {guidance} ({err})"),
-        None => err,
-    }
-}
-
-fn container_build_stage_fields(stage: &serde_json::Value) -> Result<(u32, String), String> {
-    let attempt = stage
-        .get("attempt")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .filter(|value| *value > 0)
-        .ok_or("plane build stage has no valid attempt number")?;
-    let name = stage
-        .get("stage")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("plane build stage has no stage name")?;
-    if !matches!(name, "prepare" | "build" | "push") {
-        return Err(format!("plane build stage '{name}' is not supported"));
-    }
-    Ok((attempt, name.to_string()))
-}
-
-/// Build stdout and stderr are tenant-controlled text returned by the control
-/// plane. Escape terminal control characters before writing them for an
-/// operator, while preserving newline and tab as ordinary log layout. The
-/// escaped form keeps the evidence visible without letting ESC, C0, or C1
-/// characters drive the terminal.
-fn escape_build_log_control_chars(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\n' | '\t' => out.push(ch),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn container_build_stage_sort_key(stage: &serde_json::Value) -> (u64, String, u8) {
-    let attempt = stage
-        .get("attempt")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let created = stage
-        .get("createdAt")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let order = match stage.get("stage").and_then(serde_json::Value::as_str) {
-        Some("prepare") => 0,
-        Some("build") => 1,
-        Some("push") => 2,
-        _ => 3,
-    };
-    (attempt, created, order)
-}
-
-fn print_container_build_stage(stage: &serde_json::Value) -> Result<(), String> {
-    let (attempt, name) = container_build_stage_fields(stage)?;
-    let truncated = stage
-        .get("truncated")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let stdout = stage
-        .get("stdout")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let stderr = stage
-        .get("stderr")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let mut out = std::io::stdout().lock();
-    write!(out, "==> attempt {attempt} {name}").map_err(|e| format!("write build log: {e}"))?;
-    if truncated {
-        write!(out, " (truncated)").map_err(|e| format!("write build log: {e}"))?;
-    }
-    writeln!(out).map_err(|e| format!("write build log: {e}"))?;
-    for raw in [stdout, stderr] {
-        if raw.is_empty() {
-            continue;
-        }
-        let text = escape_build_log_control_chars(raw);
-        out.write_all(text.as_bytes())
-            .map_err(|e| format!("write build log: {e}"))?;
-        if !text.ends_with('\n') {
-            writeln!(out).map_err(|e| format!("write build log: {e}"))?;
-        }
-    }
-    out.flush().map_err(|e| format!("write build log: {e}"))
-}
-
-async fn print_new_container_build_stages(
-    client: &of_local::plane::PlaneClient,
-    logs_path: &str,
-    printed: &mut Vec<(u32, String)>,
-) -> Result<(), String> {
-    let summaries = client
-        .get(logs_path)
-        .await
-        .map_err(|e| map_container_build_error(e, "read the image build log"))?;
-    let rows = summaries
-        .get("logs")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("plane build log response has no logs array")?;
-    let mut stages: Vec<&serde_json::Value> = rows.iter().collect();
-    stages.sort_by_key(|stage| container_build_stage_sort_key(stage));
-    for summary in stages {
-        let (attempt, name) = container_build_stage_fields(summary)?;
-        let key = (attempt, name.clone());
-        if printed.contains(&key) {
-            continue;
-        }
-        let path = format!("{logs_path}/{attempt}/{name}");
-        match client.get(&path).await {
-            Ok(value) => {
-                let stage = value
-                    .get("log")
-                    .ok_or("plane build stage response has no log object")?;
-                print_container_build_stage(stage)?;
-                printed.push(key);
-            }
-            // A summary can land before its capture. Follow mode retries on
-            // the next poll; a single read simply omits the missing stage.
-            Err(err) if err.contains("OF_BUILD_STAGE_LOG_NOT_FOUND") => continue,
-            Err(err) => return Err(map_container_build_error(err, "read the image build log")),
-        }
-    }
-    Ok(())
-}
-
-async fn print_container_build_logs(
-    client: &of_local::plane::PlaneClient,
-    base: &str,
-    name: &str,
-    build_id: &str,
-    follow: bool,
-) -> Result<(), String> {
-    let deployments_path = format!("{base}/{name}/deployments");
-    let mut printed = Vec::new();
-    loop {
-        let deployments = client
-            .get(&deployments_path)
-            .await
-            .map_err(|e| map_container_build_error(e, "read the image build log"))?;
-        let deployment = container_build_deployment(&deployments, build_id).ok_or_else(|| {
-            format!(
-                "image build '{build_id}' was not found under container '{name}'; run `of containers builds {name}` to list recent builds"
-            )
-        })?;
-        let status = container_build_status(deployment).ok_or(
-            "plane build deployment has no status; image build history may be unavailable",
-        )?;
-        let terminal = container_build_status_is_terminal(status);
-        let deployment_id = deployment
-            .get("deploymentId")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("plane build deployment has no deploymentId")?;
-        let logs_path = format!(
-            "{base}/{name}/deployments/{}/logs",
-            urlencoding_encode(deployment_id)
-        );
-        print_new_container_build_stages(client, &logs_path, &mut printed).await?;
-        if !follow || terminal {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    Ok(())
-}
-
 /// repeatable `--volume name:mountPath:sizeGb[:ro]`.
 fn parse_container_volume(spec: &str) -> Result<serde_json::Value, String> {
     let parts: Vec<&str> = spec.split(':').collect();
@@ -7051,6 +6785,54 @@ async fn cmd_containers_build_env(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+async fn cmd_apps(args: &[String]) -> Result<(), String> {
+    use of_local::cli::apps::{APPS_BARE_FLAGS, APPS_USAGE};
+    let pos = positional_with_bare(args, APPS_BARE_FLAGS);
+    let action = pos.first().map(String::as_str).unwrap_or("");
+    let arity_ok = match action {
+        "deploy" => pos.len() <= 2,
+        "list" | "ls" => pos.len() == 1,
+        "deployments" | "logs" => pos.len() == 2,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err(APPS_USAGE.into());
+    }
+    let (value_options, bare_options): (&[&str], &[&str]) = match action {
+        "deploy" => (
+            &[
+                "--profile",
+                "--name",
+                "--dockerfile",
+                "--target",
+                "--build-arg",
+                "--port",
+                "--instance",
+                "--timeout",
+            ],
+            &[
+                "--include-secrets",
+                "--detach",
+                "--print-dockerfile",
+                "--eject",
+            ],
+        ),
+        "logs" => (
+            &["--profile", "--limit", "--level", "--q"],
+            &["--follow", "--json"],
+        ),
+        _ => (&["--profile"], &["--json"]),
+    };
+    validate_resource_option_syntax_repeatable(
+        resource_option_args(args),
+        value_options,
+        bare_options,
+        "of apps",
+        &["--build-arg"],
+    )?;
+    of_local::cli::apps::cmd_apps(args, &pos).await
+}
+
 async fn cmd_containers(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
@@ -7397,18 +7179,6 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         _ => unreachable!("containers arity validation rejects unknown actions"),
     }
     Ok(())
-}
-
-fn urlencoding_encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 // The dispatch decision that routes a d1 action into the data-plane path.

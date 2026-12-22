@@ -113,6 +113,7 @@ pub fn is_destructive(command: &str) -> bool {
 /// reason code. Every command without the flag must appear here, so a new
 /// command cannot silently fall outside the machine-output contract.
 const JSON_EXEMPTIONS: &[(&str, &str)] = &[
+    ("apps deploy", "streaming-output"),
     ("containers build-env delete", "write-command-pending"),
     ("containers build-env set", "write-command-pending"),
     ("containers builds logs", "streaming-output"),
