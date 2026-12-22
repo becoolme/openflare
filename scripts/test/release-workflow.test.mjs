@@ -349,6 +349,14 @@ test("releases are staged as drafts and published only after verification", () =
   assert.match(staging, /echo "release_id=\$release_id" >> "\$GITHUB_OUTPUT"/);
   assert.match(staging, /echo "draft=\$release_draft" >> "\$GITHUB_OUTPUT"/);
   assert.match(staging, /expected exactly one release for \$tag/);
+  // The release list lags a just-created draft: only an empty match is
+  // retried, and the loop is bounded so a missing release still fails.
+  assert.match(staging, /for attempt in 1 2 3 4 5 6 7 8 9 10; do/);
+  assert.match(staging, /if \[ "\$match_count" != 0 \]; then\n\s+break\n\s+fi/);
+  assert.ok(
+    staging.indexOf('if [ "$match_count" != 0 ]') < staging.indexOf('if [ "$match_count" != 1 ]'),
+    "the exactly-one check must run after the retry loop",
+  );
   assert.doesNotMatch(staging, /--draft=false/);
   assert.doesNotMatch(verification, /--draft=false/);
   // `--draft=false` appears only in the final step, after the verify step

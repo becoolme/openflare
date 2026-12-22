@@ -818,11 +818,21 @@ jobs:
           fi
           # Resolve the release id from the full list: the tags endpoint does
           # not return drafts. Exactly one release may carry this tag, so the
-          # tag-based gh commands below and the id-based checks agree.
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq '.[] | [.id, .tag_name, .draft] | @tsv' > /tmp/releases.tsv
-          awk -F '\t' -v tag="$tag" '$2 == tag' /tmp/releases.tsv > /tmp/release-match.tsv
-          match_count=$(wc -l < /tmp/release-match.tsv | tr -d ' ')
+          # tag-based gh commands below and the id-based checks agree. The
+          # list is eventually consistent: a draft created a moment ago can be
+          # missing from it, so an empty match is retried briefly. More than
+          # one match is never retried.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | [.id, .tag_name, .draft] | @tsv' > /tmp/releases.tsv
+            awk -F '\t' -v tag="$tag" '$2 == tag' /tmp/releases.tsv > /tmp/release-match.tsv
+            match_count=$(wc -l < /tmp/release-match.tsv | tr -d ' ')
+            if [ "$match_count" != 0 ]; then
+              break
+            fi
+            echo "release $tag not listed yet (attempt $attempt); retrying"
+            sleep 6
+          done
           if [ "$match_count" != 1 ]; then
             echo "::error::expected exactly one release for $tag, found $match_count"
             exit 1
