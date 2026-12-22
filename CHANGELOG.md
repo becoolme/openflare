@@ -13,6 +13,50 @@ or minor releases and are called out explicitly.
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-22
+
+### Added
+
+- Added `of apps deploy` for upload-backed app builds, a read-only JSON output
+  contract for CLI commands, worker source map uploads with control-plane
+  versions, and a vars diff on deploy that honors `keep_vars`.
+- Added Durable Object snapshots before deploy, relayed through the
+  cell-controller, and generation switches that activate a standby workerd.
+- Added HTTP firewall rules, rate limits and scoped firewall exceptions on
+  the host, per-tenant OS resource limits, and use of free memory above
+  `maxRssBytes`.
+- Added mTLS certificate bindings for outbound fetch, `trafficSplit` routing
+  across worker versions, configurable queue message retention, workflow
+  queue admission, D1 session bookmarks and container data volume usage
+  reports.
+- Forwarded per-worker CPU milliseconds and cold starts to meter batches.
+
+### Changed
+
+- Pinned workerd to the OpenFlare build `of-20261222-8b7727e`.
+- Release artifacts are now signed with SBOMs, and releases are gated on a
+  green conformance run.
+
+### Security
+
+- Canonicalized IPv4-mapped IPv6 peers, numeric IPv4 literals, CIDRs, and
+  firewall path and query matching before trust and rate-limit decisions.
+- Hardened mTLS request handling, hop-by-hop header stripping, email
+  upstream redirects, asset manifest paths, hidden asset and bundled
+  externals uploads, Wrangler config sandboxing and mediated container exec
+  paths.
+- Verified bookmark HMACs in constant time and isolated per-tenant mTLS
+  client caches.
+
+### Fixed
+
+- Bounded buffering, streams and concurrency across the host, SQL, provider,
+  container and cell-controller paths, and fixed a batch of restart,
+  persistence and Durable Object stability issues.
+- Made the CLI reject unknown flags and extra arguments, name mistyped
+  subcommands, make `of doctor` mode-aware for control-plane profiles, and
+  restore terminal echo after interrupted hidden input.
+
 ## [0.1.21] - 2026-12-14
 
 ### Added
@@ -304,6 +348,7 @@ or minor releases and are called out explicitly.
 - Published Linux and macOS CLI binaries with checksums and the installer
   script.
 
+[0.1.22]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.22
 [0.1.21]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.21
 [0.1.20]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.20
 [0.1.19]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.19
