@@ -482,6 +482,10 @@ async fn workflow_resumes_through_supervisor_restart() {
     let marker = tenant_dir
         .join(WORKER_ID)
         .join(format!("{WF_UKEY}.lease-epoch"));
+    let clean_marker = tenant_dir.join(WORKER_ID).join(format!(
+        "{WF_UKEY}{}",
+        of_host::do_placement::CLEAN_EXIT_SUFFIX
+    ));
     let engine_dir = tenant_dir.join(WORKER_ID).join(WF_UKEY);
 
     // --- holder A: install → Ready → create a sleeping instance ---
@@ -521,13 +525,40 @@ async fn workflow_resumes_through_supervisor_restart() {
     // Land the restart INSIDE the 2s sleep window.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
+    // The scan-skip decision only exists when the placement record names
+    // a committed baseline, so commit one while the first writer is live.
+    let scope = of_host::do_placement::PlacementScope {
+        tenant: "t1".into(),
+        worker: WORKER_ID.into(),
+        class_key: WF_UKEY.into(),
+        class_dir: engine_dir.clone(),
+    };
+    let epoch = plc_a.record(&scope).unwrap().expect("gen-1 lease").epoch;
+    of_host::do_snapshot::upload_snapshot(
+        &store,
+        &plc_a,
+        &scope,
+        of_host::do_placement::PlacementEpoch(epoch),
+        1,
+        &fx.dir.path().join("baseline-tmp"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .expect("baseline snapshot");
+
+    let skipped_before = scans_skipped();
     // --- graceful stop (docker restart's SIGTERM path) ---
     h1.send(SupervisorCmd::Stop).await;
     wait_state(&rt1, TenantState::Stopped, Duration::from_secs(10)).await;
     h1.join().await;
 
-    // Engine storage untouched by the whole stop path.
+    // Engine storage untouched by the whole stop path, with the durable
+    // proof of its clean close beside it.
     assert!(engine_dir.is_dir(), "engine class dir lost on stop");
+    assert!(
+        clean_marker.exists(),
+        "clean stop wrote no clean-exit proof"
+    );
 
     // --- holder B (new process → new holder id): restart ---
     let plc_b = holder("b", store.clone());
@@ -576,6 +607,15 @@ async fn workflow_resumes_through_supervisor_restart() {
         "workflow output wrong: {last}"
     );
     assert!(marker.exists(), "engine .lease-epoch swept across restart");
+    assert!(
+        !clean_marker.exists(),
+        "the one-shot clean-exit proof survived the restart launch"
+    );
+    assert_eq!(
+        scans_skipped() - skipped_before,
+        1,
+        "a graceful host restart must skip the content scan"
+    );
 
     h2.send(SupervisorCmd::Stop).await;
     wait_state(&rt2, TenantState::Stopped, Duration::from_secs(10)).await;

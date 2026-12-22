@@ -628,6 +628,27 @@ fn phase_one(
             }
         }
     }
+    // A durable clean-exit proof is one-shot: handoff renames data without
+    // changing it, but the proof must be consumed before restore, replay or
+    // workerd can mutate the dir. If it cannot be removed, the launch fails
+    // closed - otherwise a crash after those writes could leave behind proof
+    // that still names the old writer.
+    let clean_exit = match crate::do_clean_exit::consume_clean_exit(scope) {
+        Ok(proof) => proof,
+        Err(e) => {
+            tracing::error!(
+                tenant = %tenant,
+                class = %scope.class_key,
+                %e,
+                "do clean-exit marker consume failed; refusing to launch (fail closed)"
+            );
+            return fail_out(
+                out,
+                abort,
+                PipeFail::Restore(format!("clean-exit marker consume: {e}")),
+            );
+        }
+    };
     // ---- restore committed snapshots into empty class dirs BEFORE
     // workerd opens them — a non-empty local dir wins (written under
     // a held lease, ≥ any snapshot) ----
@@ -763,17 +784,26 @@ fn phase_one(
                 }
                 mark()
             };
-            // #1298: the lease holder that just exited cleanly was also
-            // the last writer of this dir, and no replay is owed on it.
-            // An unreadable pending marker counts as owed.
-            let clean_handoff = carried
-                && matches!(input.carry, Carry::LeaseClean(_))
-                && local_epoch == Some(epoch)
-                && rec_writer_epoch == epoch
-                && matches!(
-                    crate::do_snapshot::sibling_replay_pending_file(scope).try_exists(),
-                    Ok(false)
-                );
+            // #1298/#1330: the lease holder that just exited cleanly was
+            // also the last writer of this dir, and no replay is owed on
+            // it. An unreadable pending marker counts as owed.
+            let no_replay_pending = matches!(
+                crate::do_snapshot::sibling_replay_pending_file(scope).try_exists(),
+                Ok(false)
+            );
+            let clean_handoff = no_replay_pending
+                && ((carried
+                    && matches!(input.carry, Carry::LeaseClean(_))
+                    && local_epoch == Some(epoch)
+                    && rec_writer_epoch == epoch)
+                    || clean_exit.is_some_and(|proof| {
+                        crate::do_clean_exit::matches_restart(
+                            proof,
+                            epoch,
+                            rec_writer_epoch,
+                            local_epoch,
+                        )
+                    }));
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
             // bounds the whole unit, and the snapshot download is the

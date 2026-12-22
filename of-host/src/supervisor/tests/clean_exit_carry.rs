@@ -71,3 +71,65 @@ async fn exit_watcher_reports_the_process_status() {
         }
     }
 }
+
+/// Retires one draining generation with durable tenant state outside its
+/// ephemeral work dir, then consumes whatever clean-exit proof it left.
+async fn durable_proof_after(
+    tag: &str,
+    success: bool,
+    edit: impl FnOnce(&mut DrainingGen),
+) -> Option<crate::do_clean_exit::CleanExitProof> {
+    let dir = tmpdir(tag);
+    let state = tmpdir(&format!("{tag}-state"));
+    let tenant_dir = state.join("do-t");
+    let leased = "c1ea".repeat(16);
+    let spy = Arc::new(PipeSpy::default());
+    let (mut actor, _wal) = launch_actor(spy, &dir, &tenant_dir, &dir.join("wf-del"), &leased);
+    let expiry = wall_now_ms() + 60_000;
+    let live = fake_live_gen(&dir, expiry).await;
+    let gen_id = live.id;
+    let scope = mig17_scope(&tenant_dir, "w", &leased);
+    mig17_push_drain(
+        &mut actor,
+        live,
+        true,
+        vec![DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: PlacementEpoch(7),
+            expires_at_ms: expiry,
+        }],
+    );
+    edit(&mut actor.draining[0]);
+    actor.on_exited(gen_id, success);
+    crate::do_clean_exit::consume_clean_exit(&scope).unwrap()
+}
+
+/// #1330: the same clean-exit verdict also leaves a durable proof beside
+/// the class dir; every unclean shape leaves none.
+#[tokio::test]
+async fn only_a_clean_exit_writes_the_durable_proof() {
+    let proof = crate::do_clean_exit::CleanExitProof {
+        v: 1,
+        lease_epoch: 7,
+        writer_epoch: 7,
+    };
+    assert_eq!(
+        durable_proof_after("1330-clean", true, |_| {}).await,
+        Some(proof)
+    );
+    assert_eq!(
+        durable_proof_after("1330-status", false, |_| {}).await,
+        None,
+        "non-zero status or signal"
+    );
+    assert_eq!(
+        durable_proof_after("1330-killed", true, |g| g.killed = true).await,
+        None,
+        "force-killed"
+    );
+    assert_eq!(
+        durable_proof_after("1330-unasked", true, |g| g.sigterm_at = None).await,
+        None,
+        "exited without being asked to"
+    );
+}

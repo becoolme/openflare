@@ -236,6 +236,9 @@ pub const WAL_REPLAY_STAGE_LEGACY_SUFFIX: &str = "-tmp";
 /// `<uniqueKey>.replaced-bak.<epoch>-<ms>` generations; both shapes
 /// belong to the class for sweep, purge and transfer purposes.
 pub const REPLACED_BAK_SUFFIX: &str = ".replaced-bak";
+/// `<uniqueKey>.clean-exit` - the one-shot durable proof that the
+/// class's last writer closed the dir cleanly (#1330).
+pub const CLEAN_EXIT_SUFFIX: &str = ".clean-exit";
 /// Every fixed sibling-file suffix that belongs to a class's lease/epoch
 /// bookkeeping. Longest-first so `.lease-epoch` never degrades to
 /// `<key>.lease`. The sweep maps an entry name back to its class key
@@ -248,6 +251,7 @@ pub const REPLACED_BAK_SUFFIX: &str = ".replaced-bak";
 /// same reason — a replay stage dir is class scratch, not a foreign
 /// entry.
 pub const LEASE_FILE_SUFFIXES: &[&str] = &[
+    CLEAN_EXIT_SUFFIX,
     REPLAY_PENDING_SUFFIX,
     WAL_REPLAY_STAGE_SUFFIX,
     RESTORE_STAGE_SUFFIX,
@@ -374,6 +378,7 @@ mod tests {
         // bookkeeping too — it maps back to its class so the sweep
         // retains/removes it WITH the class.
         assert_eq!(lease_entry_class_key(&format!("{k}.wal-replay-pending")), k);
+        assert_eq!(lease_entry_class_key(&format!("{k}.clean-exit")), k);
         assert_eq!(lease_entry_class_key(&format!("{k}.restore-tmp")), k);
         // #418: the wal-replay staging dir maps back to its class so a
         // crash leftover sweeps / transfers with the class instead of
