@@ -407,8 +407,28 @@ fn fan_out<T: Send>(n: usize, k: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T>
         .collect()
 }
 
+/// Consume the one-shot clean-exit proof, logging and stringing a
+/// failure for the caller's typed restore failure. Extraction keeps the
+/// advisory-acquire escape on exactly the same fail-closed rule as the
+/// normal post-handoff path.
+fn consume_clean_exit_proof(
+    scope: &crate::do_placement::PlacementScope,
+    tenant: &str,
+) -> Result<Option<crate::do_clean_exit::CleanExitProof>, String> {
+    crate::do_clean_exit::consume_clean_exit(scope).map_err(|e| {
+        tracing::error!(
+            tenant = %tenant,
+            class = %scope.class_key,
+            %e,
+            "do clean-exit marker consume failed; refusing to launch (fail closed)"
+        );
+        format!("clean-exit marker consume: {e}")
+    })
+}
+
 /// Phase 1 for one class: acquire (or carried reaffirm) → record
-/// read → transfer handoff → snapshot/WAL restore. Never panics.
+/// read → transfer handoff → clean-exit consumption → snapshot/WAL
+/// restore. Never panics.
 ///
 /// B2: `lease_slot` is a guard-external escape hatch — the moment a
 /// lease is taken it is ALSO dropped into the slot, so a panic later
@@ -521,7 +541,13 @@ fn phase_one(
             );
             // Advisory impls keep the serial warn-and-continue: no
             // lease, and the class skips every later stage exactly
-            // like a lease that never entered `leases`.
+            // like a lease that never entered `leases`. The launch
+            // still proceeds, so consume the one-shot proof now -
+            // this is the last pipeline point before workerd can
+            // open the dir.
+            if let Err(msg) = consume_clean_exit_proof(scope, tenant) {
+                return fail_out(out, abort, PipeFail::Restore(msg));
+            }
             return out;
         }
     }
@@ -628,6 +654,15 @@ fn phase_one(
             }
         }
     }
+    // A durable clean-exit proof is one-shot: handoff renames data without
+    // changing it, but the proof must be consumed before restore, replay or
+    // workerd can mutate the dir. If it cannot be removed, the launch fails
+    // closed - otherwise a crash after those writes could leave behind proof
+    // that still names the old writer.
+    let clean_exit = match consume_clean_exit_proof(scope, tenant) {
+        Ok(proof) => proof,
+        Err(msg) => return fail_out(out, abort, PipeFail::Restore(msg)),
+    };
     // ---- restore committed snapshots into empty class dirs BEFORE
     // workerd opens them — a non-empty local dir wins (written under
     // a held lease, ≥ any snapshot) ----
@@ -763,17 +798,27 @@ fn phase_one(
                 }
                 mark()
             };
-            // #1298: the lease holder that just exited cleanly was also
-            // the last writer of this dir, and no replay is owed on it.
-            // An unreadable pending marker counts as owed.
-            let clean_handoff = carried
-                && matches!(input.carry, Carry::LeaseClean(_))
-                && local_epoch == Some(epoch)
-                && rec_writer_epoch == epoch
-                && matches!(
-                    crate::do_snapshot::sibling_replay_pending_file(scope).try_exists(),
-                    Ok(false)
-                );
+            // #1298/#1330: the lease holder that just exited cleanly was
+            // also the last writer of this dir, and no replay is owed on
+            // it. An unreadable pending marker counts as owed.
+            let no_replay_pending = matches!(
+                crate::do_snapshot::sibling_replay_pending_file(scope).try_exists(),
+                Ok(false)
+            );
+            let clean_handoff = no_replay_pending
+                && ((carried
+                    && matches!(input.carry, Carry::LeaseClean(_))
+                    && local_epoch == Some(epoch)
+                    && rec_writer_epoch == epoch)
+                    || (matches!(input.carry, Carry::None)
+                        && clean_exit.is_some_and(|proof| {
+                            crate::do_clean_exit::matches_restart(
+                                proof,
+                                epoch,
+                                rec_writer_epoch,
+                                local_epoch,
+                            )
+                        })));
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
             // bounds the whole unit, and the snapshot download is the

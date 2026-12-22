@@ -2,7 +2,7 @@
 //! DO SQLite handles. Collection never invokes an actor or resumes a workflow.
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::path::Path;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,7 +109,7 @@ pub fn active_instances(pid: u32, dir: &Path) -> Result<Option<u64>, String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),
             Err(e) => return Err(e.to_string()),
         };
-        let mut ids = BTreeSet::new();
+        let mut ids = std::collections::BTreeSet::new();
         for (i, e) in entries.enumerate() {
             if i >= 50_000 {
                 return Err("engine fd scan limit".into());

@@ -4516,6 +4516,25 @@ impl Actor {
             // and restore a stale periodic baseline over newer data.
             // Ordering is strict: writer dead → Final commit → fence,
             // then `start_pending_launch` sees the markers immediately.
+            // #1298/#1330: only a requested stop that workerd completed by
+            // itself proves the databases were closed properly. A lease
+            // reaches a live generation only after its writer claim, so its
+            // epoch is both the lease epoch and the writer epoch here.
+            let clean = success && gen.sigterm_at.is_some() && !gen.killed;
+            if clean {
+                for l in &gen.leases {
+                    if let Err(e) =
+                        crate::do_clean_exit::mark_clean_exit(&l.scope, l.epoch.0, l.epoch.0)
+                    {
+                        tracing::warn!(
+                            tenant = %self.tenant_id,
+                            class = %l.scope.class_key,
+                            %e,
+                            "do clean-exit marker write failed; next launch uses the full scan"
+                        );
+                    }
+                }
+            }
             let held = self.final_snapshot_departing(&gen.leases);
             // MIG-17: serialized-switch lease carry. A class the
             // desired spec still wants under the SAME worker keeps
@@ -4530,9 +4549,6 @@ impl Actor {
             // renew via `service_do_leases` until the launch consumes
             // them; EVERYTHING else (held-departing, transfer,
             // delete) takes the original path untouched.
-            // #1298: only a requested stop that workerd completed by
-            // itself proves the databases were closed properly.
-            let clean = success && gen.sigterm_at.is_some() && !gen.killed;
             let mut carried: Vec<DoLeaseEntry> = Vec::new();
             let release: Vec<DoLeaseEntry> = gen
                 .leases

@@ -232,3 +232,247 @@ fn clean_switch_restores_a_truncated_or_empty_database() {
         assert_eq!(backup_dirs(&fx).len(), 1, "{tag}: damaged dir kept");
     }
 }
+
+/// The local shape after a graceful of-host restart: the exited writer
+/// left its durable clean-exit proof, then its lease was fenced, so the
+/// next fresh acquire takes the successor epoch.
+fn restarted_fixture(tag: &str) -> B1Fx {
+    let fx = launched_fixture(tag);
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+    fx
+}
+
+/// #1330: a fresh acquire after a graceful host restart uses the durable
+/// proof exactly like the in-memory clean-carry fast path: the newer local
+/// data launches without the end-to-end content scan, and the one-shot
+/// proof is consumed before workerd can open the dir.
+#[test]
+fn graceful_host_restart_skips_the_content_scan() {
+    let fx = restarted_fixture("restart-clean");
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::None,
+        transfer_src: None,
+    }];
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(out[0].result.is_ok(), "{:?}", out[0].result);
+    assert!(!out[0].carried, "a host restart carries no in-memory lease");
+    assert_eq!(
+        out[0].acquired.as_ref().unwrap().epoch.0,
+        fx.epoch.0 + 1,
+        "the fenced lease was replaced by its successor"
+    );
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the one-shot proof was consumed"
+    );
+
+    let fx = restarted_fixture("restart-noscan");
+    assert!(!scanned(&fx, Carry::None));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "even a skipped scan consumes the proof before launch"
+    );
+}
+
+/// Restart proof belongs to the acquired epoch's immediate predecessor.
+/// Even an internally consistent same-epoch proof is outside that contract:
+/// it is not evidence about a host restart, so the launch scans and still
+/// consumes the one-shot file.
+#[test]
+fn restart_with_same_epoch_proof_still_scans_content() {
+    let fx = launched_fixture("restart-same-epoch");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    assert!(scanned(&fx, Carry::None));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the rejected proof is still one-shot"
+    );
+}
+
+/// #1330/#441: an X->Y->X lineage must not trust a proof written by X after
+/// Y became the writer. Here the stale proof names epoch E, the middle
+/// writer claimed E+1 and stamped the dir accordingly, and the fresh
+/// acquire takes E+2; the mismatch brings back the full scan.
+#[test]
+fn restart_with_stale_x_y_x_proof_still_scans_content() {
+    let fx = launched_fixture("restart-xyx");
+    let first = fx.epoch;
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, first.0, first.0).unwrap();
+    fx.placement.fence(&fx.scope, first).unwrap();
+
+    let middle = fx.placement.acquire(&fx.scope).unwrap().epoch;
+    assert_eq!(middle.0, first.0 + 1);
+    fx.placement.claim_writer(&fx.scope, middle).unwrap();
+    crate::do_snapshot::mark_local_dir_epoch(&fx.scope, middle.0).unwrap();
+    fx.placement.fence(&fx.scope, middle).unwrap();
+
+    assert!(scanned(&fx, Carry::None), "stale X proof after Y wrote");
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the stale proof is still one-shot"
+    );
+}
+
+/// #1330: every missing or contradictory piece of restart evidence brings
+/// the full scan back.
+#[test]
+fn restart_without_full_evidence_still_scans_content() {
+    let fx = launched_fixture("restart-writer-mismatch");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0 + 1).unwrap();
+    fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+    assert!(scanned(&fx, Carry::None), "proof writer != record writer");
+
+    let fx = launched_fixture("restart-local-mismatch");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    crate::do_snapshot::mark_local_dir_epoch(&fx.scope, fx.epoch.0 + 1).unwrap();
+    fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+    assert!(scanned(&fx, Carry::None), "dir stamp != record writer");
+
+    let fx = b1_fixture_mode("restart-no-dir-stamp", B1End::ClosedNewer);
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    fx.placement.fence(&fx.scope, fx.epoch).unwrap();
+    assert!(scanned(&fx, Carry::None), "no lease-epoch stamp");
+
+    let fx = restarted_fixture("restart-replay-pending");
+    std::fs::write(
+        crate::do_snapshot::sibling_replay_pending_file(&fx.scope),
+        b"pending",
+    )
+    .unwrap();
+    assert!(scanned(&fx, Carry::None), "replay marker present");
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "even the full-scan/replay path consumes the one-shot proof"
+    );
+}
+
+/// A same-process switch does not need the durable proof, but it must still
+/// consume it before workerd opens the dir. Otherwise a crash of the new
+/// generation would leave a proof describing the previous close behind.
+#[test]
+fn same_process_switch_consumes_the_clean_exit_proof() {
+    let fx = launched_fixture("carry-consumes-proof");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::LeaseClean(fx.epoch),
+        transfer_src: None,
+    }];
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(out[0].result.is_ok(), "{:?}", out[0].result);
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the proof cannot survive into the new writer generation"
+    );
+}
+
+/// The durable proof is restart evidence only. A same-process switch whose
+/// in-memory carry is NOT clean must scan even if a syntactically matching
+/// proof is still beside the dir; consuming that proof keeps it from
+/// surviving into the next generation.
+#[test]
+fn unclean_same_process_switch_does_not_use_the_durable_proof() {
+    let fx = launched_fixture("carry-unclean-proof");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    assert!(scanned(&fx, Carry::Lease(fx.epoch)));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the proof is still consumed before the new writer opens the dir"
+    );
+}
+
+/// A proof that cannot be consumed is not just ignored: once the launch
+/// proceeds, a crash could leave it beside mutated data. The launch fails
+/// closed before restore touches the dir.
+#[test]
+fn unconsumable_clean_exit_proof_fails_closed() {
+    let fx = launched_fixture("restart-proof-stuck");
+    let marker = crate::do_clean_exit::sibling_clean_exit_file(&fx.scope);
+    std::fs::create_dir(&marker).unwrap();
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    let before = std::fs::read(&db).unwrap();
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::None,
+        transfer_src: None,
+    }];
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(
+        matches!(out[0].result, Err(PipeFail::Restore(_))),
+        "{:?}",
+        out[0].result
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before, "dir untouched");
+    assert!(backup_dirs(&fx).is_empty(), "no restore replace ran");
+    assert!(marker.is_dir(), "the unconsumable entry remains for retry");
+}
+
+/// Standalone placement is advisory: an acquire failure warns and the
+/// launch proceeds without a lease. Even on that path the one-shot proof
+/// cannot survive into workerd's first write; if it cannot be consumed,
+/// the launch fails closed instead.
+#[test]
+fn advisory_acquire_failure_still_consumes_the_clean_exit_proof() {
+    struct AdvisoryFailPlacement;
+    impl DoPlacement for AdvisoryFailPlacement {
+        fn acquire(&self, _scope: &PlacementScope) -> Result<PlacementLease, PlacementError> {
+            Err(PlacementError::Store(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected advisory acquire failure",
+            )))
+        }
+
+        fn fence(
+            &self,
+            _scope: &PlacementScope,
+            _epoch: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            Ok(())
+        }
+    }
+
+    let placement = AdvisoryFailPlacement;
+    let run_advisory = |fx: &B1Fx| {
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &fx.tenant_dir,
+            placement: &placement,
+            snap: None,
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        run(&deps, &ins)
+    };
+
+    let fx = launched_fixture("advisory-proof");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    let out = run_advisory(&fx);
+    assert!(
+        out[0].result.is_ok() && out[0].acquired.is_none(),
+        "advisory failure keeps the launch going without a lease: {:?}",
+        out[0].result
+    );
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the proof cannot survive into workerd's first write"
+    );
+
+    let fx = launched_fixture("advisory-proof-stuck");
+    let marker = crate::do_clean_exit::sibling_clean_exit_file(&fx.scope);
+    std::fs::create_dir(&marker).unwrap();
+    let out = run_advisory(&fx);
+    assert!(
+        matches!(out[0].result, Err(PipeFail::Restore(_))),
+        "an unconsumable proof fails even the advisory launch closed: {:?}",
+        out[0].result
+    );
+}

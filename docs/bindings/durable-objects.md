@@ -161,17 +161,24 @@ still drain normally up to the cap.
 **Checking the local data.** When a class has a committed snapshot, its local
 directory is checked against that snapshot before the new generation launches.
 The full check reads the databases listed in the snapshot from end to end, so
-its cost grows with the stored data. `of-host` skips that scan
-only when the previous generation held the same placement lease, was the last
-writer of the directory, stopped on request with exit status 0 (not
-force-killed), and left no unfinished replay. Each listed database then gets a quick
-check: the file exists, its header is valid, and its length covers every page
-the header counts. A database that fails the quick check sends the directory
-through the full check. The full check also still runs after a crash, a forced
-kill, a host restart, a takeover by another host, a class transfer, and when a
-launch is retried. `of_host_do_restore_scan_skipped_total` counts the skipped
-scans. Damage inside a page, with an intact header and length, is not noticed
-by the quick check.
+its cost grows with the stored data. `of-host` skips that scan only when the
+previous generation was the last writer of the directory, stopped on request
+with exit status 0 (not force-killed), and left no unfinished replay. A
+same-process switch proves that with its carried lease. A graceful host stop
+instead leaves a one-shot `<uniqueKey>.clean-exit` proof beside the class; the
+next launch may use it only when the fresh placement epoch is the proof
+lease epoch's successor and the proof's writer epoch, the record's
+`writer_epoch`, and the directory's lease-epoch stamp all agree. The launch
+consumes the proof before restore, replay, or workerd can mutate the
+directory. Each database listed in the snapshot then gets a quick check:
+the file exists, its header is valid, and its length covers every page the
+header counts. A database that fails the
+quick check sends the directory through the full check. The full check also
+still runs after a crash or forced kill, when proof is missing, mismatched,
+or already consumed, after a takeover by another host, and when a launch is
+retried. `of_host_do_restore_scan_skipped_total` counts the skipped scans.
+Damage inside a page, with an intact header and length, is not noticed by the
+quick check.
 
 Each serialized switch closes with one structured host log line,
 `"serialized DO switch summary"`, reporting `total_ms` (gate open to
