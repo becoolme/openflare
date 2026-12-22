@@ -11,7 +11,12 @@
 //!
 //! The tail worker has a deny-all `globalOutbound` and exactly one
 //! service binding: the `of-logsink` external → of-host control
-//! listener `/v1/logs/ingest`.
+//! listener `/v1/logs/ingest`. The ingest body carries a small
+//! platform metering sideband (`meter.cpuMs`) in addition to log
+//! records. That sideband is summed from workerd's trace outcomes for
+//! every invocation before head sampling or invocation-log settings are
+//! applied, so tenant observability preferences never shrink the usage
+//! measurement.
 
 /// External service name for the of-host log sink.
 pub const LOGSINK_SERVICE: &str = "of-logsink";
@@ -375,12 +380,17 @@ export default {
       } catch (_) {
         obs = {};
       }
-      const rate = typeof obs.headSamplingRate === "number" ? obs.headSamplingRate : 1;
+      const logsEnabled = obs.logsEnabled !== false;
+      const configuredRate = typeof obs.headSamplingRate === "number" ? obs.headSamplingRate : 1;
+      const rate = logsEnabled ? configuredRate : 0;
       const il = obs.invocationLogs !== false;
       const cellId = typeof env.CELL_ID === "string" && env.CELL_ID ? cutBytes(env.CELL_ID, 128) : null;
       const bodyToken = typeof env.BODY_TOKEN === "string" && env.BODY_TOKEN ? env.BODY_TOKEN : null;
       const records = [];
+      let meterCpuMs = 0;
       for (const ev of events || []) {
+        const cpuMs = finiteNumber(ev.cpuTime);
+        if (cpuMs !== null && cpuMs > 0) meterCpuMs += cpuMs;
         if (!keep(ev, rate)) continue;
         const base = ev.eventTimestamp || Date.now();
         const info = ev.event || {};
@@ -451,11 +461,11 @@ export default {
           });
         }
       }
-      if (records.length === 0) return;
+      if (records.length === 0 && meterCpuMs <= 0) return;
       await env.SINK.fetch("http://of-logsink/v1/logs/ingest", {
         method: "POST",
         headers: { "content-type": "application/json", "x-of-log-worker": env.WORKER_ID, "x-of-log-token": env.TOKEN },
-        body: JSON.stringify({ records }),
+        body: JSON.stringify({ records, meter: { cpuMs: meterCpuMs } }),
       });
     } catch (_) {
       /* collection failure must never surface */
@@ -525,5 +535,11 @@ mod tail_js_tests {
         assert!(TAIL_WORKER_JS.contains("JSON.parse(env.OBS || \"{}\")"));
         assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
         assert!(TAIL_WORKER_JS.contains("if ((il || cronRun) && records.length < MAX_RECORDS)"));
+        // Usage metering is upstream of those log gates: cpuMs is summed
+        // before sampling and ships as a sideband even when records is empty.
+        assert!(TAIL_WORKER_JS.contains("if (cpuMs !== null && cpuMs > 0) meterCpuMs += cpuMs;"));
+        assert!(TAIL_WORKER_JS.contains("if (!keep(ev, rate)) continue;"));
+        assert!(TAIL_WORKER_JS.contains("if (records.length === 0 && meterCpuMs <= 0) return;"));
+        assert!(TAIL_WORKER_JS.contains("body: JSON.stringify({ records, meter: { cpuMs: meterCpuMs } })"));
     }
 }

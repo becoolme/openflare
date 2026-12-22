@@ -532,6 +532,18 @@ fn sanitize_control(s: &str) -> String {
 struct IngestBody {
     #[serde(default)]
     records: Vec<InRecord>,
+    #[serde(default)]
+    meter: Option<IngestMeter>,
+}
+
+/// Platform metering sideband of one tail-worker batch. Unlike log
+/// records it is not sampled, rate-limited or tenant text: the tail
+/// worker sums workerd's trace `cpuTime` outcomes for invocations of
+/// the authenticated worker identity.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestMeter {
+    cpu_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -624,6 +636,15 @@ impl LogHub {
         let now = Instant::now();
         let mut g = self.lock();
         for id in worker_ids {
+            // Registration means this host renders and attaches the
+            // metering tail pipeline for the worker. Emit the zero
+            // series up front so the meter can distinguish a measured
+            // zero from a runtime that does not measure CPU at all.
+            crate::metrics::registry().inc(
+                "of_worker_cpu_ms_total",
+                &[("worker_id", id.as_str())],
+                0.0,
+            );
             g.known.insert(id.clone());
             let burst = self.limits.rate_burst;
             let w = g
@@ -840,6 +861,11 @@ impl LogHub {
             return Err(IngestError::Unauthorized);
         }
         let parsed: IngestBody = serde_json::from_slice(body).map_err(|_| IngestError::BadBody)?;
+        let meter_cpu_ms = match parsed.meter.as_ref().and_then(|m| m.cpu_ms) {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => return Err(IngestError::BadBody),
+            None => 0.0,
+        };
         let now = Instant::now();
         let now_wall = now_ms();
         let mut out = IngestOutcome::default();
@@ -851,6 +877,13 @@ impl LogHub {
         g.workers
             .entry(worker_id.to_string())
             .or_insert_with(|| WorkerState::new(now, burst));
+        if meter_cpu_ms > 0.0 {
+            crate::metrics::registry().inc(
+                "of_worker_cpu_ms_total",
+                &[("worker_id", worker_id)],
+                meter_cpu_ms,
+            );
+        }
         let total = parsed.records.len();
         if total > self.limits.batch_records {
             let over = (total - self.limits.batch_records) as u64;
@@ -1383,6 +1416,78 @@ mod tests {
             h.ingest("w1", &tok("w1"), b"not json"),
             Err(IngestError::BadBody)
         );
+    }
+
+    #[test]
+    fn registration_marks_worker_cpu_as_a_measured_zero() {
+        let worker = "w-cpu-registration-zero";
+        crate::metrics::forget_worker(worker);
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&[worker.into()], &[]);
+        let rendered = crate::metrics::registry().render();
+        assert!(
+            rendered.contains(&format!(
+                "of_worker_cpu_ms_total{{worker_id=\"{worker}\"}} 0"
+            )),
+            "registered worker must expose a measured zero: {rendered}"
+        );
+        crate::metrics::forget_worker(worker);
+    }
+
+    #[test]
+    fn cpu_meter_sideband_accumulates_before_log_rate_limits() {
+        let worker = "w-cpu-sideband-rate";
+        crate::metrics::forget_worker(worker);
+        let mut limits = small();
+        limits.rate_per_sec = 0.0;
+        limits.rate_burst = 0.0;
+        let h = LogHub::with_pepper(limits, "pep");
+        h.register_tenant(&[worker.into()], &[]);
+        let token = tok(worker);
+        let batch = serde_json::to_vec(&serde_json::json!({
+            "records": [{"kind":"log","level":"info","message":"dropped"}],
+            "meter": {"cpuMs": 2.5}
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            let out = h.ingest(worker, &token, &batch).unwrap();
+            assert_eq!(out.accepted, 0, "the log record itself is rate-limited");
+            assert_eq!(out.dropped, 1);
+        }
+        let rendered = crate::metrics::registry().render();
+        assert!(
+            rendered.contains(&format!(
+                "of_worker_cpu_ms_total{{worker_id=\"{worker}\"}} 5"
+            )),
+            "CPU metering must not be rate-limited with log records: {rendered}"
+        );
+        crate::metrics::forget_worker(worker);
+    }
+
+    #[test]
+    fn invalid_cpu_meter_sideband_is_rejected_without_accepting_records() {
+        let worker = "w-cpu-sidebad-invalid";
+        crate::metrics::forget_worker(worker);
+        let h = LogHub::with_pepper(small(), "pep");
+        h.register_tenant(&[worker.into()], &[]);
+        let batch = serde_json::to_vec(&serde_json::json!({
+            "records": [{"kind":"log","level":"info","message":"must-not-store"}],
+            "meter": {"cpuMs": -1}
+        }))
+        .unwrap();
+        assert_eq!(
+            h.ingest(worker, &tok(worker), &batch),
+            Err(IngestError::BadBody)
+        );
+        assert_eq!(h.buffered(worker), 0);
+        let rendered = crate::metrics::registry().render();
+        assert!(
+            rendered.contains(&format!(
+                "of_worker_cpu_ms_total{{worker_id=\"{worker}\"}} 0"
+            )),
+            "invalid meter input must not move the counter: {rendered}"
+        );
+        crate::metrics::forget_worker(worker);
     }
 
     #[test]

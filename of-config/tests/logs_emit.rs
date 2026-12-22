@@ -199,6 +199,30 @@ fn logs_cell_id_binding_is_emitted_only_when_available() {
     assert!(!r.text.contains("(name = \"CELL_ID\","), "{}", r.text);
 }
 
+
+#[test]
+fn logs_disabled_worker_keeps_the_metering_tail_but_not_log_collection() {
+    let mut t = tenant();
+    let mut obs = obs_reqbody();
+    obs.enabled = true;
+    obs.logs_enabled = false;
+    obs.request_body_capture = false;
+    t.workers[0].observability = Some(obs);
+    let params = enabled_params();
+    let r = render_tenant_config(&input(&t, &bs(), &params)).unwrap();
+    let id = &t.workers[0].worker_id;
+    assert!(
+        r.text.contains(&format!("tails = [(name = \"of-tail-{id}\")]")),
+        "metering tail must remain attached when tenant logs are off\n{}",
+        r.text
+    );
+    assert!(
+        r.text.contains("\\\"logsEnabled\\\":false"),
+        "OBS must disable tenant log collection\n{}",
+        r.text
+    );
+}
+
 /// Execute the exact embedded worker module with node when a node binary is
 /// available. Tests are behavior tests of the shipped artifact, not string
 /// snapshots. A missing node prints a skip line instead of failing.
@@ -244,6 +268,9 @@ function makeEnv(obs = "{}", cell = "cell-a") {
 }
 function recordsOf(call) {
   return JSON.parse(call.init.body).records;
+}
+function meterOf(call) {
+  return JSON.parse(call.init.body).meter;
 }
 function fail(msg) { throw new Error(msg); }
 "#;
@@ -303,6 +330,7 @@ if (cron.invocationId === outcome.invocationId) fail("invocation ids are not per
 if (outcome.meta.url.includes("secret") || outcome.meta.url.includes("again")) fail("query value leaked");
 if (!outcome.meta.url.includes("token=[REDACTED]") || outcome.message.includes("secret")) fail("query redaction missing");
 if (outcome.meta.method !== "GET" || outcome.meta.status !== 201 || outcome.meta.cpuMs !== 3 || outcome.meta.wallMs !== 8) fail("bad outcome metadata");
+if (!meterOf(calls[0]) || meterOf(calls[0]).cpuMs !== 3) fail("bad cpu meter sideband");
 if (outcome.meta.scriptVersion !== "version-1" || outcome.meta.entrypoint !== "default" || outcome.meta.colo !== "cell-a") fail("bad runtime identity metadata");
 if (outcome.meta.clientIp !== "203.0.113.7") fail("clientIp must come only from cf-connecting-ip");
 if (outcome.meta.geo.country !== "US" || outcome.meta.geo.clientIp !== undefined) fail("bad geo extraction");
@@ -454,10 +482,20 @@ function invocation(ts, extra) {{
     event: {{ request: {{ method: "GET", url: "https://e/", headers: {{}} }} }},
   }}, extra);
 }}
-// rate 0: nothing is sent at all.
+// rate 0 without measured CPU: no log record and no positive metering
+// sideband means nothing needs to be sent at all.
 await tailWorker.tail([invocation(1700000000001)], makeEnv('{{"headSamplingRate":0}}'));
 if (calls.length !== 0) fail("rate 0 must drop the invocation");
+// rate 0 still cannot drop measured CPU: the metering sideband rides
+// an otherwise empty record batch.
+calls.length = 0;
+await tailWorker.tail([invocation(1700000000011, {{ cpuTime: 0.4 }}), invocation(1700000000012, {{ cpuTime: 0.7 }})], makeEnv('{{"headSamplingRate":0}}'));
+if (calls.length !== 1) fail("sampled-out CPU must still reach the sink");
+const meterOnly = recordsOf(calls[0]);
+if (meterOnly.length !== 0) fail("sampling leaked log records");
+if (!meterOf(calls[0]) || Math.abs(meterOf(calls[0]).cpuMs - 1.1) > 0.000001) fail("bad fractional cpu sum: " + JSON.stringify(meterOf(calls[0])));
 // rate 1: both records of the invocation survive with one correlation id.
+calls.length = 0;
 await tailWorker.tail([invocation(1700000000002)], makeEnv('{{"headSamplingRate":1}}'));
 if (calls.length !== 1) fail("rate 1 must keep the invocation");
 const kept = recordsOf(calls[0]);
@@ -469,6 +507,20 @@ calls.length = 0;
 await tailWorker.tail([invocation(1700000000003)], makeEnv('{{"invocationLogs":false}}'));
 const gated = recordsOf(calls[0]);
 if (gated.length !== 1 || gated[0].kind !== "log") fail("invocationLogs gate changed");
+// invocationLogs=false gates outcome LOG records only. Even when the
+// invocation has no console lines, measured CPU still reaches the host.
+calls.length = 0;
+await tailWorker.tail([invocation(1700000000004, {{ cpuTime: 2.25, logs: [], exceptions: [] }})], makeEnv('{{"invocationLogs":false}}'));
+if (calls.length !== 1) fail("gated CPU must still reach the sink");
+if (recordsOf(calls[0]).length !== 0) fail("invocationLogs gate leaked an outcome");
+if (!meterOf(calls[0]) || meterOf(calls[0]).cpuMs !== 2.25) fail("bad gated cpu meter");
+// logsEnabled=false suppresses tenant log collection entirely but never
+// the CPU measurement channel.
+calls.length = 0;
+await tailWorker.tail([invocation(1700000000005, {{ cpuTime: 1.5 }})], makeEnv('{{"logsEnabled":false}}'));
+if (calls.length !== 1) fail("logs-disabled CPU must still reach the sink");
+if (recordsOf(calls[0]).length !== 0) fail("logsEnabled=false leaked tenant records");
+if (!meterOf(calls[0]) || meterOf(calls[0]).cpuMs !== 1.5) fail("bad logs-disabled cpu meter");
 console.log(JSON.stringify({{ sampled: true }}));
 "#
         ),

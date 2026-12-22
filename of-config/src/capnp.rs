@@ -600,7 +600,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         {
             return Err(ConfigError::ServiceReference("services"));
         }
-        if collects_logs(worker, input.params)
+        if attaches_platform_tail(worker, input.params)
             && !service_names.insert(crate::logs::tail_service_name(&worker.worker_id))
         {
             return Err(ConfigError::ServiceReference("services"));
@@ -1817,7 +1817,7 @@ fn emit_tenant_worker(
     // is always first; user entries keep declaration order (validated
     // unique, resolved to same-tenant worker ids at pack time).
     let mut tails: Vec<String> = Vec::new();
-    if collects_logs(worker, input.params) {
+    if attaches_platform_tail(worker, input.params) {
         tails.push(crate::logs::tail_service_name(&worker.worker_id));
     }
     for tail in &worker.tail_consumers {
@@ -1910,13 +1910,13 @@ fn request_body_capture(
     ))
 }
 
-fn collects_logs(worker: &WorkerDesired, params: &RuntimeParams) -> bool {
+fn attaches_platform_tail(_worker: &WorkerDesired, params: &RuntimeParams) -> bool {
+    // The platform tail is also the per-invocation CPU metering
+    // channel, so it exists even when tenant log collection is off.
+    // `logsEnabled` inside OBS still suppresses every tenant log
+    // record for that worker; only the platform meter sideband rides
+    // the channel then.
     params.log_tail.enabled()
-        && !worker
-            .observability
-            .as_ref()
-            .map(|o| !o.enabled || !o.logs_enabled)
-            .unwrap_or(false)
 }
 
 /// Emit the platform-owned `of-tail-<workerId>` collector for one
@@ -1929,18 +1929,9 @@ fn emit_tail_worker(
     worker: &WorkerDesired,
     input: &TenantRenderInput<'_>,
 ) -> Result<(), ConfigError> {
-    // `[observability]` gates — `enabled`/`logs.enabled` false means
-    // NO collector at all (CF: nothing is emitted or collected). Runs
-    // before the pepper check: a disabled worker must not fail a
-    // missing-pepper render.
-    if worker
-        .observability
-        .as_ref()
-        .map(|o| !o.enabled || !o.logs_enabled)
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
+    // `[observability]` gates tenant LOG collection inside the
+    // collector, never the collector itself: the same platform channel
+    // carries workerd's CPU outcome even when logs are disabled.
     if input.params.log_tail.pepper.is_empty() {
         return Err(ConfigError::Identifier("logTailPepper"));
     }
@@ -1960,6 +1951,7 @@ fn emit_tail_worker(
                     &json!({
                         "headSamplingRate": o.head_sampling_rate_ppm as f64 / 1e6,
                         "invocationLogs": o.invocation_logs,
+                        "logsEnabled": o.enabled && o.logs_enabled,
                     })
                     .to_string()
                 )
