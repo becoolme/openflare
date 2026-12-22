@@ -37,9 +37,6 @@ pub fn mark_clean_exit(
     writer_epoch: u64,
 ) -> std::io::Result<()> {
     let path = sibling_clean_exit_file(scope);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let body = format!("{{\"v\":1,\"lease_epoch\":{lease_epoch},\"writer_epoch\":{writer_epoch}}}");
     of_securefs::atomic_write(&path, body.as_bytes(), 0o600)
 }
@@ -83,11 +80,13 @@ fn remove_consumed(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Whether a consumed proof binds this local dir to the writer whose lease
-/// the fresh acquire replaced or reaffirmed. `local_epoch` is the provenance
-/// stamp beside the dir; `writer_epoch` is the placement record's last real
-/// writer. Same-epoch reaffirmation is safe because placement epochs are
-/// monotone: no other writer can have intervened while the old lease record
-/// still named this holder.
+/// the fresh acquire replaced (or whose live lease the same holder
+/// reacquired). `local_epoch` is the provenance stamp beside the dir;
+/// `writer_epoch` is the placement record's last real writer. A proof whose
+/// own epochs disagree is rejected: a real writer claims its lease epoch
+/// before opening the dir. Same-epoch reacquisition is safe because
+/// placement epochs are monotone: no other writer can have intervened while
+/// the old lease record still named this holder.
 pub fn matches_restart(
     proof: CleanExitProof,
     acquired_epoch: u64,
@@ -95,6 +94,7 @@ pub fn matches_restart(
     local_epoch: Option<u64>,
 ) -> bool {
     writer_epoch != 0
+        && proof.lease_epoch == proof.writer_epoch
         && (proof.lease_epoch == acquired_epoch
             || acquired_epoch.checked_sub(1) == Some(proof.lease_epoch))
         && proof.writer_epoch == writer_epoch
@@ -118,6 +118,7 @@ mod tests {
     fn proof_roundtrips_and_is_consumed_once() {
         let dir = tempfile::tempdir().unwrap();
         let scope = scope(dir.path());
+        std::fs::create_dir_all(scope.class_dir.parent().unwrap()).unwrap();
         mark_clean_exit(&scope, 7, 7).unwrap();
         assert_eq!(
             consume_clean_exit(&scope).unwrap(),
@@ -128,6 +129,14 @@ mod tests {
             })
         );
         assert_eq!(consume_clean_exit(&scope).unwrap(), None);
+    }
+
+    #[test]
+    fn write_does_not_recreate_a_missing_worker_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = scope(dir.path());
+        assert!(mark_clean_exit(&scope, 7, 7).is_err());
+        assert!(!scope.class_dir.parent().unwrap().exists());
     }
 
     #[test]
@@ -150,6 +159,15 @@ mod tests {
         };
         assert!(matches_restart(proof, 8, 7, Some(7)));
         assert!(matches_restart(proof, 7, 7, Some(7)));
+        let inconsistent = CleanExitProof {
+            v: 1,
+            lease_epoch: 8,
+            writer_epoch: 7,
+        };
+        assert!(
+            !matches_restart(inconsistent, 8, 7, Some(7)),
+            "a proof whose own epochs disagree is not evidence"
+        );
         for (acquired, writer, local) in [
             (6, 7, Some(7)),
             (9, 7, Some(7)),

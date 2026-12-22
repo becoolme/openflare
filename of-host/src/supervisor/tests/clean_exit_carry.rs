@@ -89,6 +89,7 @@ async fn durable_proof_after(
     let live = fake_live_gen(&dir, expiry).await;
     let gen_id = live.id;
     let scope = mig17_scope(&tenant_dir, "w", &leased);
+    std::fs::create_dir_all(&scope.class_dir).unwrap();
     mig17_push_drain(
         &mut actor,
         live,

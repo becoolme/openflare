@@ -268,10 +268,11 @@ pub fn restore_snapshot(
 /// `get_to_file` call cannot be interrupted — the deadline bounds
 /// the total across files, plus at most one file's transfer.
 ///
-/// `clean_handoff` (#1298): the caller proved that the previous
-/// generation wrote this dir under the same lease and exited cleanly.
-/// The dir is then kept on constant-time checks per database; if one
-/// fails, it is classified by content as usual.
+/// `clean_handoff` (#1298/#1330): the caller proved that the previous
+/// generation wrote this dir, exited cleanly, and had no intervening
+/// writer (in-memory carry, or the durable restart proof). The dir is
+/// then kept on constant-time checks per database; if one fails, it is
+/// classified by content as usual.
 pub fn restore_snapshot_with_deadline(
     store: &Arc<dyn ObjectStore>,
     snap: &SnapRef,

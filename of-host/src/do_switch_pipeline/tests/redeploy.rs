@@ -339,6 +339,10 @@ fn restart_without_full_evidence_still_scans_content() {
     )
     .unwrap();
     assert!(scanned(&fx, Carry::None), "replay marker present");
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "even the full-scan/replay path consumes the one-shot proof"
+    );
 }
 
 /// A same-process switch does not need the durable proof, but it must still
@@ -358,6 +362,21 @@ fn same_process_switch_consumes_the_clean_exit_proof() {
     assert!(
         !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
         "the proof cannot survive into the new writer generation"
+    );
+}
+
+/// The durable proof is restart evidence only. A same-process switch whose
+/// in-memory carry is NOT clean must scan even if a syntactically matching
+/// proof is still beside the dir; consuming that proof keeps it from
+/// surviving into the next generation.
+#[test]
+fn unclean_same_process_switch_does_not_use_the_durable_proof() {
+    let fx = launched_fixture("carry-unclean-proof");
+    crate::do_clean_exit::mark_clean_exit(&fx.scope, fx.epoch.0, fx.epoch.0).unwrap();
+    assert!(scanned(&fx, Carry::Lease(fx.epoch)));
+    assert!(
+        !crate::do_clean_exit::sibling_clean_exit_file(&fx.scope).exists(),
+        "the proof is still consumed before the new writer opens the dir"
     );
 }
 
