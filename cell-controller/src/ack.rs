@@ -449,6 +449,11 @@ pub struct AckCapabilities {
     /// closed). Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub do_pre_deploy_restore: bool,
+    /// `DO_EXPORT` cold SQLite export relay plus artifact upload are wired.
+    /// The control plane only queues exports onto cells claiming this bit.
+    /// Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_export: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

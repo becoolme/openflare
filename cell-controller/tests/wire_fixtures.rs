@@ -749,6 +749,7 @@ fn desired_ack_fixture() {
             mtls_certificates: true,
             version_traffic_splits: true,
             do_pre_deploy_restore: true,
+            do_export: true,
         }),
     };
     let mut edge = report.capabilities.clone().unwrap();
@@ -1093,6 +1094,49 @@ fn do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_n
             assert!(wire.get("do_pre_deploy_restore").is_none());
         }
     }
+}
+
+#[test]
+fn do_export_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-do-export-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(caps.do_export, case["value"].as_bool().unwrap());
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("doExport").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("do_export").is_none());
+        }
+    }
+}
+
+#[test]
+fn production_cell_controller_reports_do_export_capability() {
+    let source = include_str!("../src/bin/cell-controller.rs");
+    let start = source
+        .find("let capabilities = cell_controller::ack::AckCapabilities {")
+        .expect("production AckCapabilities literal missing");
+    let end = source[start..]
+        .find("\n    };")
+        .expect("production AckCapabilities literal end missing");
+    let literal = &source[start..start + end];
+    assert!(
+        literal.contains("do_export: do_export_exec.is_some(),"),
+        "the production capability set must report doExport only when the export executor initialised"
+    );
 }
 
 #[test]

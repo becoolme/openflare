@@ -1,0 +1,821 @@
+//! Durable Object SQLite export cell-op.
+//!
+//! `DO_EXPORT` is a read-only cold-storage operation. The control plane
+//! cannot reach a pod's loopback host control listener, so this executor
+//! verifies the worker/class against the installed signed desired document,
+//! relays the validated stem to any non-excluded pod in the cell, spools the
+//! returned ZIP while verifying its digest, uploads the artifact through the
+//! existing transfer-artifact channel, and only then acks the op. The live
+//! placement lease and the object process are never touched.
+
+use crate::execset::{truncate_utf16, CellOp, CellOpAck};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+pub const DO_EXPORT_KIND: &str = "DO_EXPORT";
+const MAX_HOST_ERROR_CHARS: usize = 300;
+const MAX_HOST_ERROR_BYTES: usize = 64 * 1024;
+const MAX_EXPORT_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub fn is_do_export_kind(kind: &str) -> bool {
+    kind == DO_EXPORT_KIND
+}
+
+fn valid_identifier(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_IDENTIFIER_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+}
+
+fn valid_unique_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_digest_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_artifact_op_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
+    CellOpAck::without_bookmark(op.seq, "DONE", Some(result), None)
+}
+
+fn fail(op: &CellOp, error: &str) -> CellOpAck {
+    CellOpAck::without_bookmark(
+        op.seq,
+        "FAILED",
+        None,
+        Some(truncate_utf16(error, crate::wfops::MAX_ERROR_CHARS).0),
+    )
+}
+
+fn expired(op: &CellOp) -> CellOpAck {
+    CellOpAck::without_bookmark(
+        op.seq,
+        "EXPIRED",
+        None,
+        Some("dispatch deadline passed".into()),
+    )
+}
+
+/// Payload for `DO_EXPORT`. `point` is phase-1 extensibility: only
+/// `"latest"` is supported. Unknown payload fields are rejected so a newer
+/// plane cannot silently get a latest export when it asked for a point in
+/// time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DoExportPayload {
+    pub worker_id: String,
+    pub class_key: String,
+    pub stem: String,
+    #[serde(default)]
+    pub point: Option<String>,
+}
+
+impl DoExportPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_identifier(&self.worker_id) {
+            return Err("invalid workerId");
+        }
+        if !valid_unique_key(&self.class_key) {
+            return Err("invalid classKey");
+        }
+        if !(self.stem.len() == 64
+            && self
+                .stem
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err("invalid stem");
+        }
+        if snapshot_protocol::durable_object_id::validate_durable_object_id(
+            &self.class_key,
+            &self.stem,
+        )
+        .is_err()
+        {
+            return Err("stem is not valid for classKey");
+        }
+        if self.point.as_deref().is_some_and(|p| p != "latest") {
+            return Err("unsupported export point");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub enum DoExportExecution {
+    Terminal(CellOpAck),
+    /// The host provably never received the request, or no usable pod is
+    /// currently routable. Because export is read-only this distinction is
+    /// about avoiding needless duplicate work, not about write safety.
+    Defer,
+}
+
+struct HostArtifact {
+    spool: TempSpool,
+    sha256: String,
+    bytes: u64,
+    incomplete: bool,
+    stop: String,
+    snapshot_epoch: u64,
+    snapshot_seq: u64,
+    replayed_through_lsn: Option<u64>,
+}
+
+/// Temp spool guard — the artifact copy is deleted when the guard drops,
+/// whatever path execution takes.
+struct TempSpool(std::path::PathBuf);
+impl TempSpool {
+    fn create(op_id: &str) -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!("of-doexport-{}", std::process::id()));
+        of_securefs::ensure_secure_dir(&dir).map_err(|e| format!("export spool dir setup: {e}"))?;
+        let safe_op: String = op_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(64)
+            .collect();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self(dir.join(format!("of-doexport-{safe_op}-{seq}.zip"))))
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub struct DoExportExecutor {
+    pods: BTreeMap<String, String>,
+    http: reqwest::Client,
+    timeout: Duration,
+    transfer_plane: std::sync::Arc<crate::d1ops::D1TransferPlane>,
+    exclusions: Option<std::sync::Arc<crate::pod_exclusion::PodExclusions>>,
+}
+
+impl DoExportExecutor {
+    pub fn new(
+        pods: &[(String, String)],
+        timeout: Duration,
+        transfer_plane: std::sync::Arc<crate::d1ops::D1TransferPlane>,
+    ) -> Result<Self, String> {
+        let mut map = BTreeMap::new();
+        for (id, base) in pods {
+            let url = reqwest::Url::parse(base).map_err(|e| format!("pod {id} base: {e}"))?;
+            if url.scheme() != "http" {
+                return Err(format!("pod {id} base must be http (loopback)"));
+            }
+            let host = url
+                .host_str()
+                .ok_or_else(|| format!("pod {id} base: no host"))?;
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+            if !loopback {
+                return Err(format!("pod {id} base {host} is not loopback"));
+            }
+            map.insert(id.clone(), base.trim_end_matches('/').to_string());
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(timeout.min(Duration::from_secs(2)))
+            .build()
+            .map_err(|e| format!("do export http client: {e}"))?;
+        Ok(Self {
+            pods: map,
+            http,
+            timeout,
+            transfer_plane,
+            exclusions: None,
+        })
+    }
+
+    pub fn with_exclusions(
+        mut self,
+        exclusions: std::sync::Arc<crate::pod_exclusion::PodExclusions>,
+    ) -> Self {
+        self.exclusions = Some(exclusions);
+        self
+    }
+
+    fn pod_for(&self, tenant_id: &str, worker_id: &str) -> Option<String> {
+        let excluded = self
+            .exclusions
+            .as_ref()
+            .map(|e| e.excluded())
+            .unwrap_or_default();
+        let ids: Vec<String> = self
+            .pods
+            .keys()
+            .filter(|p| !excluded.contains(*p))
+            .cloned()
+            .collect();
+        crate::assign::rendezvous_pick(tenant_id, worker_id, &ids).map(str::to_string)
+    }
+
+    fn parse_u64_header(headers: &reqwest::header::HeaderMap, name: &str) -> Result<u64, String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| format!("host missing numeric header {name}"))
+    }
+
+    /// POST the host operation and stream a successful artifact into the
+    /// spool, hashing/counting as it arrives. The host's digest and byte
+    /// headers must match the observed body exactly; otherwise the artifact
+    /// is discarded and the op fails rather than acking bytes the plane did
+    /// not receive.
+    async fn post_export(
+        &self,
+        base: &str,
+        req: serde_json::Value,
+        op_id: &str,
+        timeout: Duration,
+    ) -> Result<HostArtifact, (String, bool)> {
+        let client = self.http.clone();
+        let url = format!("{base}/v1/do/export");
+        let fetch = async move {
+            let resp = client
+                .post(url)
+                .json(&req)
+                .send()
+                .await
+                .map_err(|e| (format!("transport: {e}"), e.is_connect()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                use futures::StreamExt;
+                let mut stream = resp.bytes_stream();
+                let mut body = Vec::new();
+                let mut oversized = false;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| (format!("read host error body: {e}"), false))?;
+                    if body.len() + chunk.len() > MAX_HOST_ERROR_BYTES {
+                        oversized = true;
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let error = if oversized {
+                    "host error response too large".to_string()
+                } else {
+                    serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                        .unwrap_or_else(|| format!("host status {}", status.as_u16()))
+                };
+                return Err((truncate_utf16(&error, MAX_HOST_ERROR_CHARS).0, false));
+            }
+            let headers = resp.headers().clone();
+            let header_sha = headers
+                .get(snapshot_protocol::do_export::EXPORT_SHA256_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| ("host missing artifact sha256 header".to_string(), false))?
+                .to_string();
+            if !valid_digest_hex(&header_sha) {
+                return Err(("host returned invalid artifact sha256".to_string(), false));
+            }
+            let header_bytes =
+                Self::parse_u64_header(&headers, snapshot_protocol::do_export::EXPORT_BYTES_HEADER)
+                    .map_err(|e| (e, false))?;
+            if header_bytes > MAX_EXPORT_ARTIFACT_BYTES {
+                return Err(("host artifact exceeds the byte cap".to_string(), false));
+            }
+            let incomplete = headers
+                .get(snapshot_protocol::do_export::EXPORT_INCOMPLETE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v == "true")
+                .ok_or_else(|| ("host missing incomplete header".to_string(), false))?;
+            let stop = headers
+                .get(snapshot_protocol::do_export::EXPORT_STOP_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("none")
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let snapshot_epoch = Self::parse_u64_header(
+                &headers,
+                snapshot_protocol::do_export::EXPORT_SNAPSHOT_EPOCH_HEADER,
+            )
+            .map_err(|e| (e, false))?;
+            let snapshot_seq = Self::parse_u64_header(
+                &headers,
+                snapshot_protocol::do_export::EXPORT_SNAPSHOT_SEQ_HEADER,
+            )
+            .map_err(|e| (e, false))?;
+            let replayed_through_lsn = headers
+                .get(snapshot_protocol::do_export::EXPORT_REPLAYED_LSN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let spool = TempSpool::create(op_id).map_err(|e| (e, false))?;
+            let (sha256, bytes) = crate::d1ops::stream_response_to_file(
+                resp,
+                spool.path(),
+                MAX_EXPORT_ARTIFACT_BYTES,
+            )
+            .await
+            .map_err(|e| (format!("export artifact spool: {e}"), false))?;
+            if sha256 != header_sha || bytes != header_bytes {
+                return Err(("host artifact digest/byte mismatch".to_string(), false));
+            }
+            Ok(HostArtifact {
+                spool,
+                sha256,
+                bytes,
+                incomplete,
+                stop,
+                snapshot_epoch,
+                snapshot_seq,
+                replayed_through_lsn,
+            })
+        };
+        match tokio::time::timeout(timeout, fetch).await {
+            Ok(out) => out,
+            Err(_) => Err(("request timeout".to_string(), false)),
+        }
+    }
+
+    /// Execute one op. `desired` and `desired_expires_at` must be the
+    /// controller's installed signed snapshot read under one lock.
+    pub async fn execute(
+        &self,
+        op: &CellOp,
+        desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
+        desired_expires_at: Option<DateTime<Utc>>,
+    ) -> DoExportExecution {
+        if op.kind != DO_EXPORT_KIND {
+            return DoExportExecution::Terminal(fail(op, "unknown op kind"));
+        }
+        if !valid_artifact_op_id(&op.id) {
+            return DoExportExecution::Terminal(fail(op, "invalid op id for artifact upload"));
+        }
+        let Some(deadline) = op.expires_at else {
+            return DoExportExecution::Terminal(fail(op, "missing expiresAt"));
+        };
+        let now_epoch = Utc::now().timestamp();
+        if now_epoch >= deadline {
+            return DoExportExecution::Terminal(expired(op));
+        }
+        let payload = match serde_json::from_value::<DoExportPayload>(op.payload.clone()) {
+            Ok(payload) => payload,
+            Err(_) => return DoExportExecution::Terminal(fail(op, "malformed payload")),
+        };
+        if let Err(e) = payload.validate() {
+            return DoExportExecution::Terminal(fail(op, e));
+        }
+        if payload.worker_id != op.worker_id {
+            return DoExportExecution::Terminal(fail(op, "workerId mismatch"));
+        }
+        if op.resource_key != payload.class_key {
+            return DoExportExecution::Terminal(fail(op, "resourceKey mismatch"));
+        }
+        let Some(desired) = desired else {
+            return DoExportExecution::Terminal(fail(op, "no desired installed"));
+        };
+        let now = Utc::now();
+        if desired_expires_at.is_none_or(|expires| now >= expires) {
+            return DoExportExecution::Terminal(fail(op, "desired.expired"));
+        }
+        let Some((tenant_id, worker)) = desired
+            .tenants
+            .iter()
+            .flat_map(|t| t.workers.iter().map(move |w| (t.tenant_id.as_str(), w)))
+            .find(|(_, w)| w.worker_id == op.worker_id)
+        else {
+            return DoExportExecution::Terminal(fail(op, "worker.undeployed"));
+        };
+        let Some(class) = worker
+            .durable_object_classes
+            .iter()
+            .find(|class| class.unique_key == payload.class_key)
+        else {
+            return DoExportExecution::Terminal(fail(op, "class.undeclared"));
+        };
+        if !class.enable_sql {
+            return DoExportExecution::Terminal(fail(op, "export unsupported for KV-only class"));
+        }
+        let Some(pod_id) = self.pod_for(tenant_id, &op.worker_id) else {
+            return DoExportExecution::Defer;
+        };
+        let Some(base) = self.pods.get(&pod_id).cloned() else {
+            return DoExportExecution::Defer;
+        };
+
+        let remaining = (deadline - now_epoch).max(1) as u64;
+        let timeout = self.timeout.min(Duration::from_secs(remaining));
+        let artifact = match self
+            .post_export(
+                &base,
+                serde_json::json!({
+                    "tenantId": tenant_id,
+                    "workerId": op.worker_id,
+                    "uniqueKey": payload.class_key,
+                    "stem": payload.stem,
+                }),
+                &op.id,
+                timeout,
+            )
+            .await
+        {
+            Ok(artifact) => artifact,
+            Err((e, unconsumed)) => {
+                if unconsumed {
+                    return DoExportExecution::Defer;
+                }
+                return DoExportExecution::Terminal(fail(op, &e));
+            }
+        };
+        if let Err(e) = self
+            .transfer_plane
+            .upload_export(
+                &op.id,
+                artifact.spool.path(),
+                &artifact.sha256,
+                artifact.bytes,
+            )
+            .await
+        {
+            return DoExportExecution::Terminal(fail(op, &e));
+        }
+        let mut result = serde_json::json!({
+            "bytes": artifact.bytes,
+            "sha256": artifact.sha256,
+            "incomplete": artifact.incomplete,
+            "stop": artifact.stop,
+            "snapshot": {
+                "epoch": artifact.snapshot_epoch,
+                "seq": artifact.snapshot_seq,
+            },
+        });
+        if let Some(lsn) = artifact.replayed_through_lsn {
+            result["replayedThroughLsn"] = serde_json::json!(lsn);
+        }
+        DoExportExecution::Terminal(done(op, result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{post, put};
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const KEY: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const ARTIFACT: &[u8] = b"stored zip bytes";
+
+    #[derive(Clone)]
+    struct MockServices {
+        host_calls: Arc<Mutex<Vec<serde_json::Value>>>,
+        uploads: Arc<Mutex<Vec<(String, String, u64, Bytes)>>>,
+        artifact_sha_override: Arc<Option<String>>,
+        host_status: Arc<StatusCode>,
+    }
+
+    impl MockServices {
+        fn new() -> Self {
+            Self {
+                host_calls: Arc::new(Mutex::new(Vec::new())),
+                uploads: Arc::new(Mutex::new(Vec::new())),
+                artifact_sha_override: Arc::new(None),
+                host_status: Arc::new(StatusCode::OK),
+            }
+        }
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(bytes))
+    }
+
+    async fn host_handler(
+        State(mock): State<MockServices>,
+        Json(body): Json<serde_json::Value>,
+    ) -> Response {
+        mock.host_calls.lock().unwrap().push(body);
+        if *mock.host_status != StatusCode::OK {
+            return (*mock.host_status, Json(json!({"error":"object not found"}))).into_response();
+        }
+        let sha = mock
+            .artifact_sha_override
+            .as_ref()
+            .clone()
+            .unwrap_or_else(|| sha256(ARTIFACT));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(snapshot_protocol::do_export::EXPORT_SHA256_HEADER, sha)
+            .header(
+                snapshot_protocol::do_export::EXPORT_BYTES_HEADER,
+                ARTIFACT.len().to_string(),
+            )
+            .header(
+                snapshot_protocol::do_export::EXPORT_INCOMPLETE_HEADER,
+                "true",
+            )
+            .header(
+                snapshot_protocol::do_export::EXPORT_STOP_HEADER,
+                "chain_corrupt",
+            )
+            .header(
+                snapshot_protocol::do_export::EXPORT_SNAPSHOT_EPOCH_HEADER,
+                "7",
+            )
+            .header(
+                snapshot_protocol::do_export::EXPORT_SNAPSHOT_SEQ_HEADER,
+                "42",
+            )
+            .header(
+                snapshot_protocol::do_export::EXPORT_REPLAYED_LSN_HEADER,
+                "11",
+            )
+            .body(axum::body::Body::from(ARTIFACT))
+            .unwrap()
+    }
+
+    async fn upload_handler(
+        State(mock): State<MockServices>,
+        Path(op_id): Path<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        let sha = headers
+            .get(crate::d1ops::TRANSFER_SHA256_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bytes = headers
+            .get(crate::d1ops::TRANSFER_BYTES_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        mock.uploads.lock().unwrap().push((op_id, sha, bytes, body));
+        StatusCode::OK
+    }
+
+    async fn spawn_services(mock: MockServices) -> String {
+        let app = Router::new()
+            .route("/v1/do/export", post(host_handler))
+            .route(
+                "/api/internal/clusters/cell-1/of/d1-transfer-artifacts/{op_id}",
+                put(upload_handler),
+            )
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn desired() -> snapshot_protocol::compute_desired::ComputeDesired {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "cellId": "cell-1",
+            "revision": 3,
+            "tenants": [{
+                "tenantId": "team",
+                "workers": [{
+                    "workerId": "team:worker",
+                    "name": "worker",
+                    "activeVersion": {
+                        "versionId": "v-1",
+                        "artifactDigest": "b".repeat(64),
+                        "compatibilityDate": "2024-01-01",
+                        "compatibilityFlags": []
+                    },
+                    "bindings": [],
+                    "crons": [],
+                    "durableObjectClasses": [{
+                        "className": "Counter",
+                        "uniqueKey": KEY,
+                        "enableSql": true
+                    }],
+                    "quotas": {"cpuMs": 10, "memoryMb": 32, "outboundConnections": 4, "subrequests": 10},
+                    "routes": []
+                }]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn stem() -> String {
+        snapshot_protocol::durable_object_id::durable_object_id_from_name(KEY, "lobby")
+    }
+
+    fn op(stem: &str) -> CellOp {
+        CellOp {
+            id: "opdoexport1".to_string(),
+            seq: 7,
+            kind: DO_EXPORT_KIND.to_string(),
+            worker_id: "team:worker".to_string(),
+            resource_key: KEY.to_string(),
+            payload: json!({
+                "workerId": "team:worker",
+                "classKey": KEY,
+                "stem": stem,
+                "point": "latest"
+            }),
+            tenant_id: None,
+            expires_at: Some(Utc::now().timestamp() + 120),
+        }
+    }
+
+    fn executor(base: &str) -> DoExportExecutor {
+        let plane =
+            crate::d1ops::D1TransferPlane::new(base, "cell-1", "token", Duration::from_secs(5))
+                .unwrap();
+        DoExportExecutor::new(
+            &[("pod-0".into(), base.to_string())],
+            Duration::from_secs(5),
+            Arc::new(plane),
+        )
+        .unwrap()
+    }
+
+    fn terminal(execution: DoExportExecution) -> CellOpAck {
+        match execution {
+            DoExportExecution::Terminal(ack) => ack,
+            DoExportExecution::Defer => panic!("expected terminal execution"),
+        }
+    }
+
+    #[tokio::test]
+    async fn export_op_streams_verifies_uploads_and_acknowledges_incomplete_metadata() {
+        let mock = MockServices::new();
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let ack = terminal(
+            exec.execute(
+                &op(&stem),
+                Some(&desired()),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "DONE");
+        let result = ack.result.unwrap();
+        assert_eq!(result["bytes"], ARTIFACT.len() as u64);
+        assert_eq!(result["sha256"], sha256(ARTIFACT));
+        assert_eq!(result["incomplete"], true);
+        assert_eq!(result["stop"], "chain_corrupt");
+        assert_eq!(result["snapshot"]["epoch"], 7);
+        assert_eq!(result["snapshot"]["seq"], 42);
+        assert_eq!(result["replayedThroughLsn"], 11);
+
+        let host_calls = mock.host_calls.lock().unwrap();
+        assert_eq!(host_calls.len(), 1);
+        assert_eq!(
+            host_calls[0],
+            json!({"tenantId":"team","workerId":"team:worker","uniqueKey":KEY,"stem":stem})
+        );
+        drop(host_calls);
+        let uploads = mock.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].0, "opdoexport1");
+        assert_eq!(uploads[0].1, sha256(ARTIFACT));
+        assert_eq!(uploads[0].2, ARTIFACT.len() as u64);
+        assert_eq!(&uploads[0].3[..], ARTIFACT);
+    }
+
+    #[tokio::test]
+    async fn digest_mismatch_discards_the_artifact_and_never_uploads() {
+        let mut mock = MockServices::new();
+        mock.artifact_sha_override = Arc::new(Some("0".repeat(64)));
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let ack = terminal(
+            exec.execute(
+                &op(&stem),
+                Some(&desired()),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(
+            ack.error.as_deref(),
+            Some("host artifact digest/byte mismatch")
+        );
+        assert!(mock.uploads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn kv_only_class_fails_before_the_host() {
+        let mock = MockServices::new();
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let mut desired = desired();
+        desired.tenants[0].workers[0].durable_object_classes[0].enable_sql = false;
+        let ack = terminal(
+            exec.execute(
+                &op(&stem),
+                Some(&desired),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(
+            ack.error.as_deref(),
+            Some("export unsupported for KV-only class")
+        );
+        assert!(mock.host_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_or_foreign_stem_fails_before_the_host() {
+        let mock = MockServices::new();
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let foreign = snapshot_protocol::durable_object_id::durable_object_id_from_name(
+            &"f".repeat(64),
+            "lobby",
+        );
+        let ack = terminal(
+            exec.execute(
+                &op(&foreign),
+                Some(&desired()),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("stem is not valid for classKey"));
+        assert!(mock.host_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_payload_fields_are_rejected() {
+        let mock = MockServices::new();
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let mut op = op(&stem);
+        op.payload["unexpected"] = json!(true);
+        let ack = terminal(
+            exec.execute(
+                &op,
+                Some(&desired()),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("malformed payload"));
+        assert!(mock.host_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_object_not_found_is_terminal() {
+        let mut mock = MockServices::new();
+        mock.host_status = Arc::new(StatusCode::NOT_FOUND);
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let ack = terminal(
+            exec.execute(
+                &op(&stem),
+                Some(&desired()),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await,
+        );
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("object not found"));
+        assert!(mock.uploads.lock().unwrap().is_empty());
+    }
+}

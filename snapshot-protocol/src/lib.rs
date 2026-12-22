@@ -26,6 +26,7 @@
 
 pub mod compute_desired;
 pub(crate) mod container_service_binding;
+pub mod do_export;
 pub mod durable_object_id;
 pub mod envelope;
 pub mod error;

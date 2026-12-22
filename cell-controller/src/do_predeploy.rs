@@ -1203,6 +1203,7 @@ mod tests {
                 None,
                 None,
                 Some(exec),
+                None,
                 seen,
                 executed,
                 Some(desired),

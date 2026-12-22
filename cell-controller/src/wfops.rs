@@ -749,6 +749,7 @@ pub async fn wfops_tick(
     volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
     container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
     do_predeploy_exec: Option<&crate::do_predeploy::DoPreDeployExecutor>,
+    do_export_exec: Option<&crate::do_export::DoExportExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -1029,6 +1030,16 @@ pub async fn wfops_tick(
                     },
                     None => continue,
                 },
+                // DO_EXPORT: cold read-only reconstruction plus artifact
+                // upload. No executor means the plane must keep the op
+                // pending rather than let the workflow fallback consume it.
+                k if crate::do_export::is_do_export_kind(k) => match do_export_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::do_export::DoExportExecution::Terminal(a) => a,
+                        crate::do_export::DoExportExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
                 // Workflow kinds are explicit. Any other unknown/future
                 // kind remains PENDING untouched — old cells must not
                 // consume a newer control plane's op merely because a
@@ -1226,6 +1237,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             None,
             None,

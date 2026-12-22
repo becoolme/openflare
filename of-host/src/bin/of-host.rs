@@ -549,6 +549,7 @@ async fn run_async(
             for w in &wal_warns {
                 tracing::warn!("config: {w}");
             }
+            let wal_replay_max_bytes = wal_cfg.replay_max_bytes;
             let wal = wal_cfg.enabled.then(|| {
                 std::sync::Arc::new(of_host::do_wal::DoWalReplicator::new(
                     wal_cfg,
@@ -595,6 +596,7 @@ async fn run_async(
                 // of the same bound.
                 reserve_ms: stage_ms.saturating_mul(4),
                 poll: std::time::Duration::from_millis(100),
+                wal_replay_max_bytes,
             });
             (Some(ctx), Some(mig))
         }

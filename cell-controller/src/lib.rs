@@ -37,6 +37,7 @@ pub mod cron;
 pub mod cronrun;
 pub mod d1_auto;
 pub mod d1ops;
+pub mod do_export;
 pub mod do_predeploy;
 pub mod execset;
 pub mod fence;

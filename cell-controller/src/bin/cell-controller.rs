@@ -236,28 +236,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
-    // D1 transfer artifact channel — deterministic construction from the
-    // same control-plane URL/cell/token the op channel uses. Only the
-    // generic-channel d1 executor carries it; EXPORT/IMPORT never ride the
-    // legacy plane_d1_ops table.
-    let d1_transfer_plane: Option<std::sync::Arc<cell_controller::d1ops::D1TransferPlane>> =
-        if d1_capability {
-            let token = token_provider.clone();
-            match cell_controller::d1ops::D1TransferPlane::new(
-                &config.control_plane_url,
-                &config.cell_id,
-                token,
-                std::time::Duration::from_secs(300),
-            ) {
-                Ok(p) => Some(std::sync::Arc::new(p)),
-                Err(e) => {
-                    tracing::error!(%e, "d1 transfer plane init failed — d1Transfer disabled");
-                    None
-                }
+    // Transfer artifact channel — deterministic construction from the same
+    // control-plane URL/cell/token the op channel uses. D1 EXPORT/IMPORT and
+    // DO_EXPORT share it; D1 transfer ops never ride the legacy plane_d1_ops
+    // table. The client is cheap to construct even when no D1 data plane is
+    // configured, because DO export does not depend on of-sql.
+    let d1_transfer_plane: Option<std::sync::Arc<cell_controller::d1ops::D1TransferPlane>> = {
+        let token = token_provider.clone();
+        match cell_controller::d1ops::D1TransferPlane::new(
+            &config.control_plane_url,
+            &config.cell_id,
+            token,
+            std::time::Duration::from_secs(300),
+        ) {
+            Ok(p) => Some(std::sync::Arc::new(p)),
+            Err(e) => {
+                tracing::error!(%e, "transfer artifact plane init failed — artifact ops disabled");
+                None
             }
-        } else {
-            None
-        };
+        }
+    };
     // Container volume backups: opt-in per cell (`[standalone]
     // volume_backup = true`) because the runner must ship the backup half.
     // The capability is the executor actually built (fail closed).
@@ -381,6 +379,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    // DO export uses the same exclusion-aware pod map and the transfer
+    // artifact channel. Any pod can reconstruct because the input is the
+    // cell's shared object store, not the placement holder's live files.
+    let do_export_exec = if config.pods.is_empty() {
+        None
+    } else {
+        d1_transfer_plane.as_ref().and_then(|plane| {
+            let pods: Vec<(String, String)> = config
+                .pods
+                .iter()
+                .map(|p| (p.id.clone(), p.readyz.clone()))
+                .collect();
+            match cell_controller::do_export::DoExportExecutor::new(
+                &pods,
+                std::time::Duration::from_secs(20 * 60),
+                plane.clone(),
+            ) {
+                Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
+                Err(e) => {
+                    tracing::error!(%e, "do export executor init failed — kind disabled");
+                    None
+                }
+            }
+        })
+    };
+
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -540,6 +564,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // bases. No pods or an invalid pod map ⇒ ops can never be
         // delivered ⇒ report not-capable (fail closed).
         do_pre_deploy_restore: do_predeploy_exec.is_some(),
+        do_export: do_export_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -966,6 +991,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     volume_restore_exec.as_deref(),
                     container_exec_exec.as_deref(),
                     do_predeploy_exec.as_ref(),
+                    do_export_exec.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),

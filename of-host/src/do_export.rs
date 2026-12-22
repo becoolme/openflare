@@ -9,6 +9,7 @@
 use crate::do_placement::PlacementScope;
 use crate::do_placement_store::{placement_key, snap_file_key, PlacementRecord, SnapRef};
 use crate::do_wal::{StemStop, WalErr};
+use axum::http::StatusCode;
 use of_objstore::ObjectStore;
 use of_sql::do_snap::{self, SnapError, SnapFile, SnapshotMeta};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,8 @@ pub enum ExportError {
     ObjectNotFound,
     #[error("no committed snapshot exists for the class")]
     NoSnapshot,
+    #[error("export source is not supported: {0}")]
+    UnsupportedSource(String),
     #[error("object state is not exportable from cold storage: {0}")]
     Unexportable(String),
     #[error("export deadline exceeded")]
@@ -223,7 +226,7 @@ pub fn export_object(
         // fail-closed rule as restore): a fresh WAL cannot prove that its
         // first generation is complete. Never invent an empty database.
         return if wal_listed {
-            Err(ExportError::Unexportable(
+            Err(ExportError::UnsupportedSource(
                 "genesis WAL chains cannot prove a complete object".into(),
             ))
         } else {
@@ -394,6 +397,309 @@ fn export_staged(
         bytes,
         stage_dir: PathBuf::new(),
     })
+}
+
+// ---- authenticated host admin operation (loopback control listener) ----
+
+pub use snapshot_protocol::do_export::{
+    EXPORT_BYTES_HEADER, EXPORT_INCOMPLETE_HEADER, EXPORT_REPLAYED_LSN_HEADER,
+    EXPORT_SHA256_HEADER, EXPORT_SNAPSHOT_EPOCH_HEADER, EXPORT_SNAPSHOT_SEQ_HEADER,
+    EXPORT_STOP_HEADER,
+};
+
+const EXPORT_HOST_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoExportReq {
+    pub tenant_id: String,
+    pub worker_id: String,
+    pub unique_key: String,
+    pub stem: String,
+}
+
+fn stop_code(stop: Option<StemStop>) -> &'static str {
+    match stop {
+        None => "none",
+        Some(StemStop::ChainTruncated) => "chain_truncated",
+        Some(StemStop::ChainCorrupt) => "chain_corrupt",
+        Some(StemStop::ReplayCap) => "replay_cap",
+        Some(StemStop::AnchorMissing) => "anchor_missing",
+        Some(StemStop::ChainStartsAboveImage) => "chain_starts_above_image",
+        Some(StemStop::ChainShortOfImageEnd) => "chain_short_of_image_end",
+    }
+}
+
+struct BuiltArtifact {
+    path: PathBuf,
+    bytes: u64,
+    sha256: String,
+    incomplete: bool,
+    stop: Option<StemStop>,
+    snapshot_epoch: u64,
+    snapshot_seq: u64,
+    replayed_through_lsn: Option<u64>,
+}
+
+fn artifact_path(root: &Path, stem: &str) -> PathBuf {
+    root.join(format!(
+        "do-export-artifact-{stem}-{}.zip",
+        uuid::Uuid::new_v4()
+    ))
+}
+
+fn build_export_artifact(
+    store: &Arc<dyn ObjectStore>,
+    scope: &PlacementScope,
+    stem: &str,
+    tmp_root: &Path,
+    deadline: Instant,
+    replay_max_bytes: u64,
+) -> Result<BuiltArtifact, ExportError> {
+    let report = export_object(
+        store,
+        scope,
+        stem,
+        ExportPoint::Latest,
+        tmp_root,
+        Some(deadline),
+        replay_max_bytes,
+    )?;
+    let zip_path = artifact_path(tmp_root, stem);
+    let build = (|| {
+        let mut entries = vec![("main.sqlite".to_string(), report.file.clone())];
+        if let Some(wal) = &report.wal_file {
+            entries.push(("main.sqlite-wal".to_string(), wal.clone()));
+        }
+        let mut marker_path = None;
+        if report.incomplete {
+            let path = report.stage_dir().join("INCOMPLETE.txt");
+            let stop = report
+                .stop
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            std::fs::write(
+                &path,
+                format!(
+                    "This export is incomplete. The uploaded WAL chain stopped before all committed data could be reconstructed.\nstop: {stop}\nsnapshotEpoch: {}\nsnapshotSeq: {}\nreplayedThroughLsn: {}\n",
+                    report.snapshot.epoch,
+                    report.snapshot.seq,
+                    report
+                        .replayed_through_lsn
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "none".into())
+                ),
+            )?;
+            entries.push(("INCOMPLETE.txt".to_string(), path.clone()));
+            marker_path = Some(path);
+        }
+        let out = crate::do_export_zip::write_zip(&entries, &zip_path)?;
+        if let Some(path) = marker_path {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok::<_, ExportError>(out)
+    })();
+    let out = match build {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(e);
+        }
+    };
+    let built = BuiltArtifact {
+        path: zip_path,
+        bytes: out.bytes,
+        sha256: out.sha256,
+        incomplete: report.incomplete,
+        stop: report.stop,
+        snapshot_epoch: report.snapshot.epoch,
+        snapshot_seq: report.snapshot.seq,
+        replayed_through_lsn: report.replayed_through_lsn,
+    };
+    drop(report); // removes the reconstructed input stage; the zip remains.
+    Ok(built)
+}
+
+fn export_error_response(err: &ExportError) -> (StatusCode, &'static str) {
+    use of_objstore::StoreError;
+    let store_failure = match err {
+        ExportError::Store(e) => Some(e),
+        ExportError::Wal(WalErr::Store(e)) => Some(e),
+        _ => None,
+    };
+    if let Some(e) = store_failure {
+        return if matches!(e, StoreError::Corrupt(_)) {
+            (StatusCode::INTERNAL_SERVER_ERROR, "corrupt export state")
+        } else {
+            (StatusCode::SERVICE_UNAVAILABLE, "export store unavailable")
+        };
+    }
+    match err {
+        ExportError::ObjectNotFound => (StatusCode::NOT_FOUND, "object not found"),
+        ExportError::NoSnapshot | ExportError::UnsupportedSource(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported export source",
+        ),
+        ExportError::Unexportable(_) => (StatusCode::CONFLICT, "export state ambiguous"),
+        ExportError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "export deadline exceeded"),
+        ExportError::Io(_) => (StatusCode::SERVICE_UNAVAILABLE, "export store unavailable"),
+        ExportError::Snap(_) | ExportError::Wal(_) | ExportError::Corrupt(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "corrupt export state")
+        }
+        ExportError::Store(_) => unreachable!(),
+    }
+}
+
+/// Stream that deletes the one-shot artifact when the response body is
+/// finished or dropped. Cleanup is tied to the body so an aborted download
+/// cannot leak a database export in tmp.
+struct CleanupStream {
+    inner: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>,
+    >,
+    path: PathBuf,
+}
+
+impl futures_util::Stream for CleanupStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for CleanupStream {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// `POST /v1/do/export` — reconstruct one object from cold DO storage and
+/// stream a one-shot ZIP artifact. This endpoint never opens or freezes the
+/// live class directory. The same loopback control-listener trust model as
+/// `/v1/do/migrate` applies.
+pub async fn admin_export_object(
+    axum::extract::State(st): axum::extract::State<crate::do_migration::admin::AdminState>,
+    axum::Json(req): axum::Json<DoExportReq>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !valid_stem(&req.stem)
+        || snapshot_protocol::durable_object_id::validate_durable_object_id(
+            &req.unique_key,
+            &req.stem,
+        )
+        .is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({"error":"invalid input"})),
+        )
+            .into_response();
+    }
+    let scope = match crate::do_migration::admin::resolve_scope(
+        &st,
+        &req.tenant_id,
+        &req.worker_id,
+        &req.unique_key,
+    ) {
+        Ok(s) => s,
+        Err((code, body)) => return (code, axum::Json(body)).into_response(),
+    };
+    let migrator = st.migrator.clone();
+    let tenant = req.tenant_id.clone();
+    let started = Instant::now();
+    let outcome = tokio::task::spawn_blocking(move || {
+        build_export_artifact(
+            &migrator.store,
+            &scope,
+            &req.stem,
+            &migrator.tmp_root,
+            Instant::now() + EXPORT_HOST_MAX_DURATION,
+            migrator.wal_replay_max_bytes,
+        )
+    })
+    .await;
+    let built = match outcome {
+        Ok(Ok(built)) => built,
+        Ok(Err(e)) => {
+            let (code, stable) = export_error_response(&e);
+            crate::metrics::registry().inc(
+                "of_host_do_exports_total",
+                &[("tenant", tenant.as_str()), ("outcome", stable)],
+                1.0,
+            );
+            return (code, axum::Json(serde_json::json!({"error": stable}))).into_response();
+        }
+        Err(e) => {
+            tracing::error!(err = %e, "do export worker join failure");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error":"export store unavailable"})),
+            )
+                .into_response();
+        }
+    };
+
+    crate::metrics::registry().inc(
+        "of_host_do_exports_total",
+        &[("tenant", tenant.as_str()), ("outcome", "ok")],
+        1.0,
+    );
+    crate::metrics::registry().observe(
+        "of_host_do_export_seconds",
+        &[("tenant", tenant.as_str())],
+        started.elapsed().as_secs_f64(),
+    );
+    let file = match tokio::fs::File::open(&built.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = std::fs::remove_file(&built.path);
+            tracing::error!(err = %e, "do export artifact disappeared before streaming");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(serde_json::json!({"error":"export store unavailable"})),
+            )
+                .into_response();
+        }
+    };
+    let reader: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>,
+    > = Box::pin(tokio_util::io::ReaderStream::new(file));
+    let stream = CleanupStream {
+        inner: reader,
+        path: built.path,
+    };
+    let mut response = axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/zip")
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .header(EXPORT_SHA256_HEADER, built.sha256)
+        .header(EXPORT_BYTES_HEADER, built.bytes.to_string())
+        .header(
+            EXPORT_INCOMPLETE_HEADER,
+            if built.incomplete { "true" } else { "false" },
+        )
+        .header(EXPORT_STOP_HEADER, stop_code(built.stop))
+        .header(
+            EXPORT_SNAPSHOT_EPOCH_HEADER,
+            built.snapshot_epoch.to_string(),
+        )
+        .header(EXPORT_SNAPSHOT_SEQ_HEADER, built.snapshot_seq.to_string());
+    if let Some(lsn) = built.replayed_through_lsn {
+        response = response.header(EXPORT_REPLAYED_LSN_HEADER, lsn.to_string());
+    }
+    response
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"error":"corrupt export state"})),
+            )
+                .into_response()
+        })
 }
 
 #[cfg(test)]
@@ -601,7 +907,9 @@ mod tests {
             Ok(mut entries) => !entries.any(|e| {
                 e.ok()
                     .and_then(|e| e.file_name().into_string().ok())
-                    .is_some_and(|n| n.starts_with("do-export-"))
+                    .is_some_and(|n| {
+                        n.starts_with("do-export-") && !n.starts_with("do-export-artifact-")
+                    })
             }),
         }
     }
@@ -767,6 +1075,145 @@ mod tests {
     }
 
     #[test]
+    fn artifact_builder_zips_main_and_removes_reconstruction_stage() {
+        let dir = tmpdir("artifact-builder");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let db = dir.join("base.sqlite");
+        write_db(&db, &[(1, 10)]);
+        put_snapshot(
+            &store,
+            &[(&format!("{STEM}.sqlite"), &db)],
+            SnapKind::Periodic,
+            EPOCH,
+        );
+        let built = build_export_artifact(
+            &store,
+            &scope(&dir),
+            STEM,
+            &dir.join("tmp"),
+            Instant::now() + std::time::Duration::from_secs(5),
+            1 << 30,
+        )
+        .unwrap();
+        let zip = std::fs::read(&built.path).unwrap();
+        assert_eq!(zip.len() as u64, built.bytes);
+        assert_eq!(hex::encode(Sha256::digest(&zip)), built.sha256);
+        assert!(!built.incomplete);
+        assert!(zip
+            .windows(b"main.sqlite".len())
+            .any(|w| w == b"main.sqlite"));
+        assert!(no_export_stages(&dir));
+        std::fs::remove_file(&built.path).unwrap();
+    }
+
+    #[test]
+    fn object_absent_from_snapshot_reconstructs_only_from_zero_boundary_chain() {
+        let dir = tmpdir("absent-object");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        // An empty class snapshot proves the writer baseline exists even
+        // though this object is not part of its image.
+        put_snapshot(&store, &[], SnapKind::Periodic, EPOCH);
+        let empty = dir.join("empty.sqlite");
+        std::fs::write(&empty, b"").unwrap();
+        let created = dir.join("created.sqlite");
+        write_db(&created, &[(1, 10), (2, 20)]);
+        put_anchor(&store, STEM, 0, 0);
+        put_segment_for_image(&store, STEM, 1, 0, &empty, &created);
+
+        let report = export(&store, &dir, STEM).unwrap();
+        assert_eq!(rows(&report.file), vec![(1, 10), (2, 20)]);
+        assert!(!report.incomplete);
+        assert_eq!(report.replayed_through_lsn, Some(1));
+    }
+
+    struct SlowGetStore {
+        inner: Arc<MemoryStore>,
+        delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowGetStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+            self.inner.get(key).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+            self.inner.head(key).await
+        }
+        async fn put_if_none_match(
+            &self,
+            key: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_none_match(key, body).await
+        }
+        async fn put_if_match(
+            &self,
+            key: &str,
+            expected: &str,
+            body: &[u8],
+        ) -> Result<String, of_objstore::StoreError> {
+            self.inner.put_if_match(key, expected, body).await
+        }
+        async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+            self.inner.put(key, body).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+            self.inner.list(prefix).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+            self.inner.delete(key).await
+        }
+        async fn get_to_file(
+            &self,
+            key: &str,
+            dest: &Path,
+        ) -> Result<Option<of_objstore::FileGetOutcome>, of_objstore::StoreError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.get_to_file(key, dest).await
+        }
+    }
+
+    #[test]
+    fn deadline_during_payload_download_cleans_the_staging_dir() {
+        let dir = tmpdir("deadline-download");
+        let memory = Arc::new(MemoryStore::new());
+        let seed: Arc<dyn ObjectStore> = memory.clone();
+        let db = dir.join("base.sqlite");
+        write_db(&db, &[(1, 10)]);
+        put_snapshot(
+            &seed,
+            &[(&format!("{STEM}.sqlite"), &db)],
+            SnapKind::Periodic,
+            EPOCH,
+        );
+        let store: Arc<dyn ObjectStore> = Arc::new(SlowGetStore {
+            inner: memory,
+            delay: std::time::Duration::from_millis(100),
+        });
+        let err = export_object(
+            &store,
+            &scope(&dir),
+            STEM,
+            ExportPoint::Latest,
+            &dir.join("tmp"),
+            Some(Instant::now() + std::time::Duration::from_millis(20)),
+            1 << 30,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExportError::Timeout));
+        assert!(no_export_stages(&dir));
+    }
+
+    #[test]
     fn genesis_segments_fail_closed() {
         let dir = tmpdir("genesis");
         let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
@@ -780,6 +1227,6 @@ mod tests {
             b"not even a decodable segment",
         );
         let err = export(&store, &dir, STEM).unwrap_err();
-        assert!(matches!(err, ExportError::Unexportable(_)));
+        assert!(matches!(err, ExportError::UnsupportedSource(_)));
     }
 }

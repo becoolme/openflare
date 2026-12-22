@@ -13,6 +13,7 @@
     "cron": true,
     "d1": true,
     "d1CellOps": true,
+    "doExport": true,
     "doPreDeployRestore": true,
     "email": true,
     "flagship": true,
