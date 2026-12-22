@@ -532,6 +532,18 @@ fn sanitize_control(s: &str) -> String {
 struct IngestBody {
     #[serde(default)]
     records: Vec<InRecord>,
+    #[serde(default)]
+    meter: Option<IngestMeter>,
+}
+
+/// Platform metering sideband of one tail-worker batch. Unlike log
+/// records it is not sampled, rate-limited or tenant text: the tail
+/// worker sums workerd's trace `cpuTime` outcomes for invocations of
+/// the authenticated worker identity.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngestMeter {
+    cpu_ms: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -624,6 +636,15 @@ impl LogHub {
         let now = Instant::now();
         let mut g = self.lock();
         for id in worker_ids {
+            // Registration means this host renders and attaches the
+            // metering tail pipeline for the worker. Emit the zero
+            // series up front so the meter can distinguish a measured
+            // zero from a runtime that does not measure CPU at all.
+            crate::metrics::registry().inc(
+                "of_worker_cpu_ms_total",
+                &[("worker_id", id.as_str())],
+                0.0,
+            );
             g.known.insert(id.clone());
             let burst = self.limits.rate_burst;
             let w = g
@@ -840,6 +861,11 @@ impl LogHub {
             return Err(IngestError::Unauthorized);
         }
         let parsed: IngestBody = serde_json::from_slice(body).map_err(|_| IngestError::BadBody)?;
+        let meter_cpu_ms = match parsed.meter.as_ref().and_then(|m| m.cpu_ms) {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => return Err(IngestError::BadBody),
+            None => 0.0,
+        };
         let now = Instant::now();
         let now_wall = now_ms();
         let mut out = IngestOutcome::default();
@@ -851,6 +877,13 @@ impl LogHub {
         g.workers
             .entry(worker_id.to_string())
             .or_insert_with(|| WorkerState::new(now, burst));
+        if meter_cpu_ms > 0.0 {
+            crate::metrics::registry().inc(
+                "of_worker_cpu_ms_total",
+                &[("worker_id", worker_id)],
+                meter_cpu_ms,
+            );
+        }
         let total = parsed.records.len();
         if total > self.limits.batch_records {
             let over = (total - self.limits.batch_records) as u64;
@@ -1258,6 +1291,8 @@ pub fn router(hub: Arc<LogHub>) -> Router {
 mod tests {
     use super::*;
 
+    mod ingest;
+
     fn small() -> HubLimits {
         HubLimits {
             ring_records: 5,
@@ -1383,67 +1418,6 @@ mod tests {
             h.ingest("w1", &tok("w1"), b"not json"),
             Err(IngestError::BadBody)
         );
-    }
-
-    #[test]
-    fn isolation_per_worker_and_body_cannot_name_worker() {
-        let h = hub(small());
-        let b = serde_json::to_vec(&serde_json::json!({"records":[
-            {"kind":"log","level":"info","message":"a","workerId":"w2"}
-        ]}))
-        .unwrap();
-        h.ingest("w1", &tok("w1"), &b).unwrap();
-        h.ingest("w2", &tok("w2"), &body(&["b"])).unwrap();
-        let d = h.drain(None, 0, 100);
-        assert_eq!(d.records.len(), 2);
-        for r in &d.records {
-            match r.message.as_str() {
-                "a" => assert_eq!(r.worker_id, "w1"),
-                "b" => assert_eq!(r.worker_id, "w2"),
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    #[test]
-    fn ring_record_cap_evicts_oldest_and_counts() {
-        let h = hub(small());
-        h.ingest(
-            "w1",
-            &tok("w1"),
-            &body(&["1", "2", "3", "4", "5", "6", "7"]),
-        )
-        .unwrap();
-        assert_eq!(h.buffered("w1"), 5);
-        let d = h.drain(None, 0, 100);
-        assert_eq!(d.records.first().unwrap().message, "3");
-        assert_eq!(d.dropped.evicted, 2);
-    }
-
-    #[test]
-    fn ring_byte_cap_enforced() {
-        let mut l = small();
-        l.ring_records = 1000;
-        l.ring_bytes = 3 * (RECORD_OVERHEAD + 10);
-        l.message_bytes = 10;
-        let h = hub(l);
-        h.ingest("w1", &tok("w1"), &body(&["0123456789"; 8]))
-            .unwrap();
-        assert_eq!(h.buffered("w1"), 3);
-    }
-
-    #[test]
-    fn global_byte_cap_evicts_oldest_across_workers() {
-        let mut l = small();
-        l.total_bytes = 4 * (RECORD_OVERHEAD + 1);
-        l.ring_bytes = 1_000_000;
-        l.ring_records = 1000;
-        let h = hub(l);
-        h.ingest("w1", &tok("w1"), &body(&["a", "b"])).unwrap();
-        h.ingest("w2", &tok("w2"), &body(&["c", "d", "e"])).unwrap();
-        let d = h.drain(None, 0, 100);
-        let msgs: Vec<_> = d.records.iter().map(|r| r.message.as_str()).collect();
-        assert_eq!(msgs, vec!["b", "c", "d", "e"]);
     }
 
     #[test]

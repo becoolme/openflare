@@ -21,7 +21,7 @@ same scoped cell token as the log shipper. See
 | `of_worker_subrequests_total` | `subrequests.<binding_type>` |
 | `of_worker_cron_invocations_total` | `cronInvocations` |
 | `of_worker_exceptions_total` | `errors` |
-| `of_worker_cpu_ms_total` (when the runtime emits it) | `cpuMs` |
+| `of_worker_cpu_ms_total` | `cpuMs` |
 | `of_worker_cold_starts_total` | `coldStarts` |
 
 Counters are incremented on the platform-trusted path (host ingress proxy,
@@ -237,9 +237,15 @@ and republishes it per DO class as `resources.durableObjects[workerId][className
 
 - No on-disk WAL yet: the delta baseline is in memory, so a cell-controller
   restart can drop at most one scrape window.
-- Per-worker CPU is not measured yet: the pinned workerd reports zero CPU in
-  outcome events, so `of-host` does not emit `of_worker_cpu_ms_total` and
-  `cpuMs` remains omitted until that export is wired. `coldStarts` is measured.
+- Per-worker CPU is forwarded end to end: the platform tail worker sums the
+  trace outcome `cpuTime` of every invocation before any observability gate
+  applies and posts the total as a metering sideband, and `of-host`
+  accumulates it into `of_worker_cpu_ms_total` (emitted at zero from
+  registration, so a measured zero is never confused with an unmeasured
+  worker). The pinned workerd build still reports zero CPU in outcome events
+  until the measurement in becoolme/workerd#29 reaches a pinned release, so
+  reported values are measured zeros in practice until then. `coldStarts` is
+  measured.
 - Granularity is the scrape interval; two samples for the same worker in one
   tick are summed.
 

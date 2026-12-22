@@ -645,7 +645,18 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                     continue;
                 }
                 let old = prev.get(&key).copied().unwrap_or(0.0);
-                let delta = if sample.value >= old {
+                let delta = if sample.name == M_CPU_MS {
+                    // Trace CPU can carry sub-millisecond fractions. Round the
+                    // cumulative endpoints rather than each delta so fractions
+                    // accrue across ticks instead of being either lost or
+                    // overcounted (the usage wire unit stays whole ms).
+                    if sample.value < old {
+                        // Counter reset (of-host restart): the new value is the delta.
+                        sample.value.round()
+                    } else {
+                        sample.value.round() - old.round()
+                    }
+                } else if sample.value >= old {
                     sample.value - old
                 } else {
                     // Counter reset (of-host restart): the new value is the delta.
@@ -979,6 +990,35 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
         assert_eq!(batches[1].entries[0].cold_starts, Some(1));
         assert_eq!(batches[1].entries[1].cpu_ms, None);
         assert_eq!(batches[1].entries[1].cold_starts, None);
+    }
+
+    #[tokio::test]
+    async fn fractional_cpu_is_rounded_on_cumulative_endpoints() {
+        let cpu = |v| vec![counter_sample(M_CPU_MS, "w1", v)];
+        let src = fake_source(vec![(
+            "p1",
+            vec![cpu(0.0), cpu(0.4), cpu(0.8), cpu(1.2), cpu(1.6), cpu(2.0)],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline
+        shipper.tick(1000, 2000).await; // 0.4: no whole ms yet
+        assert!(shipper.sink.batches.lock().unwrap().is_empty());
+        shipper.tick(2000, 3000).await; // 0.8 rounds to the first ms
+        shipper.tick(3000, 4000).await; // 1.2 keeps the same rounded total
+        shipper.tick(4000, 5000).await; // 1.6 rounds to the second ms
+        shipper.tick(5000, 6000).await; // 2.0 keeps the same rounded total
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_eq!(batches[0].entries[0].cpu_ms, Some(1));
+        assert_eq!(batches[1].entries[0].cpu_ms, Some(1));
+        assert_eq!(
+            batches
+                .iter()
+                .map(|b| b.entries[0].cpu_ms.unwrap())
+                .sum::<u64>(),
+            2,
+            "fractions must accumulate instead of rounding every window independently"
+        );
     }
 
     #[tokio::test]

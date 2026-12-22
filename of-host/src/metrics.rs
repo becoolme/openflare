@@ -184,6 +184,10 @@ fn declare_all(r: &Registry) {
         "of_worker_cold_starts_total",
         "Worker generation launches with no warm generation for that worker.",
     );
+    r.declare_counter(
+        "of_worker_cpu_ms_total",
+        "Worker CPU milliseconds measured by workerd trace outcomes and forwarded by the platform tail worker.",
+    );
     // ---- per-tenant (one process may serve several workers) ----
     r.declare_gauge(
         "of_tenant_cpu_seconds_total",
