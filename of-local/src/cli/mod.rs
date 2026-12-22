@@ -5,6 +5,7 @@
 
 pub mod apps;
 pub mod args;
+pub mod build_context;
 pub mod container_builds;
 pub mod durable_objects;
 pub mod hyperdrive;
