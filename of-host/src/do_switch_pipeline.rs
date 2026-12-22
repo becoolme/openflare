@@ -796,14 +796,15 @@ fn phase_one(
                     && matches!(input.carry, Carry::LeaseClean(_))
                     && local_epoch == Some(epoch)
                     && rec_writer_epoch == epoch)
-                    || clean_exit.is_some_and(|proof| {
-                        crate::do_clean_exit::matches_restart(
-                            proof,
-                            epoch,
-                            rec_writer_epoch,
-                            local_epoch,
-                        )
-                    }));
+                    || (matches!(input.carry, Carry::None)
+                        && clean_exit.is_some_and(|proof| {
+                            crate::do_clean_exit::matches_restart(
+                                proof,
+                                epoch,
+                                rec_writer_epoch,
+                                local_epoch,
+                            )
+                        })));
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
             // bounds the whole unit, and the snapshot download is the
