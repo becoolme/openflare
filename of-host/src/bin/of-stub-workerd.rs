@@ -34,6 +34,13 @@
 //!   workerd 1.20261103.1 line measured on B8: unix sockets emit
 //!   `{"event":"listen","socket":"<name>","port":0}` with NO address;
 //!   tcp sockets keep `address` (the ephemeral port must be learned).
+//! - `OF_STUB_STORAGE_LOG=<file>` — stand in for the DO storage: the
+//!   process takes an exclusive lock beside the file when it would open
+//!   the storage (at startup, or on activation with `--do-standby`) and
+//!   appends `<cold|standby> <pid>`, or `overlap <pid>` when another
+//!   process still holds it.
+//! - `OF_STUB_ACTIVATE` — on activation, after opening the storage:
+//!   `exit` dies, `silent` never answers.
 //! - `OF_STUB_STDERR` — print the value to stderr at startup
 //!   (stderr-tail / switch-failed diagnostics tests).
 //!
@@ -56,6 +63,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut config_path: Option<String> = None;
     let mut control_fd: i32 = 3;
+    let mut standby = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -64,6 +72,10 @@ fn main() {
                 // stub runtime and refuse stub/real-mode mismatches.
                 println!("of-stub-workerd {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
+            }
+            "--do-standby" => {
+                standby = true;
+                i += 1;
             }
             "serve" => {
                 config_path = args.get(i + 1).cloned();
@@ -179,11 +191,15 @@ fn main() {
         std::thread::sleep(Duration::from_millis(ms.parse().unwrap_or(0)));
     }
 
+    if !standby {
+        open_storage("cold");
+    }
+
     // Control-fd listen events.
     {
         // SAFETY: the parent mapped its socketpair end onto this fd
         // before exec (see ProcessWorkerdLauncher pre_exec). We write a
-        // bounded number of bounded lines and never read from it.
+        // bounded number of bounded lines and read it only in standby.
         let mut control = unsafe { std::fs::File::from_raw_fd(control_fd) };
         if std::env::var("OF_STUB_BAD_CONTROL").as_deref() == Ok("1") {
             let _ = control.write_all(b"this-is-not-json\n");
@@ -227,6 +243,10 @@ fn main() {
             }
         }
         let _ = control.flush();
+        if standby {
+            let control = control.try_clone().expect("clone control fd");
+            std::thread::spawn(move || await_activation(control));
+        }
         // Deliberately keep `control` open — workerd holds the control
         // channel for the process lifetime (host-side EOF semantics are
         // unverified; we leak the fd, the kernel closes it on exit).
@@ -263,6 +283,56 @@ fn main() {
     loop {
         std::thread::sleep(Duration::from_secs(3600));
     }
+}
+
+/// `OF_STUB_STORAGE_LOG`: see the module docs.
+fn open_storage(how: &str) {
+    use std::os::fd::AsRawFd;
+    let Ok(log) = std::env::var("OF_STUB_STORAGE_LOG") else {
+        return;
+    };
+    let append = |path: &str| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open storage stand-in")
+    };
+    let lock = append(&format!("{log}.lock"));
+    // SAFETY: flock(2) on a descriptor owned by `lock`.
+    let held = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    // Held until the process ends.
+    std::mem::forget(lock);
+    let how = if held { how } else { "overlap" };
+    let line = format!("{how} {}\n", std::process::id());
+    append(&log)
+        .write_all(line.as_bytes())
+        .expect("storage log");
+}
+
+/// `--do-standby`: the one line workerd accepts on the control channel;
+/// anything else, or its end, ends the process.
+fn await_activation(mut control: std::fs::File) {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    while !line.ends_with(b"\n") {
+        match control.read(&mut byte) {
+            Ok(1) => line.push(byte[0]),
+            _ => std::process::exit(5),
+        }
+    }
+    if line != b"{\"event\":\"activate\"}\n" {
+        std::process::exit(5);
+    }
+    open_storage("standby");
+    match std::env::var("OF_STUB_ACTIVATE").as_deref() {
+        Ok("exit") => std::process::exit(5),
+        Ok("silent") => {}
+        _ => {
+            let _ = control.write_all(b"{\"event\":\"activated\"}\n");
+        }
+    }
+    std::mem::forget(control);
 }
 
 /// T21: `OF_STUB_RECORD_DIR` — when set, every request line +

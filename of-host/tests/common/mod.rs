@@ -208,6 +208,7 @@ pub fn test_params() -> SupervisorParams {
         max_switch_failures: 3,
         preflight_timeout: Duration::from_secs(5),
         prewarm_ttl: Duration::from_secs(10),
+        do_standby: false,
         do_pipeline: of_host::do_switch_pipeline::PipeCfg::default(),
         scale_to_zero: None,
         launch_coordinator: None,

@@ -617,6 +617,14 @@ async fn run_async(
     };
 
     let mut sup_params = config.supervisor.params();
+    if sup_params.do_standby && !of_host::launch::supports_do_standby(&config.workerd_binary).await
+    {
+        tracing::warn!(
+            "supervisor.doStandbySwitch is on but this workerd has no --do-standby; \
+             switching generations by config reload"
+        );
+        sup_params.do_standby = false;
+    }
     // Scale to zero: ONE shared coordinator for every tenant actor;
     // `None` (default) keeps the supervisor byte-identical.
     sup_params.scale_to_zero = config.scale_to_zero.build();

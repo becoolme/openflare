@@ -1450,6 +1450,12 @@ pub struct SupervisorConfig {
     /// lease TTL minus kill margin. See docs/do-failover.md.
     #[serde(default)]
     pub do_liveness_max_stall_ms: Option<u64>,
+    /// Switch a generation with DO storage by activating a process
+    /// that waits in standby (`workerd serve --do-standby`) instead of
+    /// reloading it. Default `false`; ignored with a warning when the
+    /// workerd binary does not know the flag.
+    #[serde(default)]
+    pub do_standby_switch: bool,
 }
 
 fn default_ready_ms() -> u64 {
@@ -1538,6 +1544,7 @@ impl Default for SupervisorConfig {
             do_pipeline_budget_ms: default_do_pipeline_budget_ms(),
             do_pipeline_restore_timeout_ms: default_do_pipeline_restore_timeout_ms(),
             do_liveness_max_stall_ms: None,
+            do_standby_switch: false,
         }
     }
 }
@@ -1655,6 +1662,7 @@ impl SupervisorConfig {
                     + Duration::from_millis(self.kill_grace_ms)
                     + Duration::from_secs(5),
             ),
+            do_standby: self.do_standby_switch,
             scale_to_zero: None,
             // Issue #401: ONE shared launch coordinator for the whole
             // host. The queue bound is effectively unbounded (one
@@ -4640,6 +4648,15 @@ mod tests {
         );
         // And `bin/of-host.rs` may only RAISE it via 2*switchHoldMs —
         // the floor itself is not configurable, so no drift is possible.
+    }
+
+    #[test]
+    fn do_standby_switch_is_opt_in() {
+        assert!(!SupervisorConfig::default().params().do_standby);
+        let off: SupervisorConfig = toml::from_str("").unwrap();
+        assert!(!off.params().do_standby);
+        let on: SupervisorConfig = toml::from_str("doStandbySwitch = true\n").unwrap();
+        assert!(on.params().do_standby);
     }
 
     /// `ingress.switchHoldMs` (the do_switch wait must fit inside the

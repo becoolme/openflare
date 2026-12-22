@@ -30,6 +30,7 @@ use tokio::task::JoinHandle;
 
 mod memory;
 mod pre_deploy;
+mod standby;
 
 /// Tunables for the supervisor actor.
 #[derive(Clone, Debug)]
@@ -110,6 +111,11 @@ pub struct SupervisorParams {
     /// the switch gate is open (the armed warm generation is
     /// load-bearing there; the drain/swap bounds own the episode).
     pub prewarm_ttl: Duration,
+    /// Warm a DO generation in standby (`workerd serve --do-standby`)
+    /// on its final config and activate it once the old generation is
+    /// gone, instead of reloading a twin config. Needs a workerd that
+    /// knows the flag (checked by the binary). Default `false`.
+    pub do_standby: bool,
     /// MIG-17: bounded per-class DO placement pipeline (acquire →
     /// handoff → restore → claim → record fan-out + per-op/total
     /// budgets). See [`crate::do_switch_pipeline::PipeCfg`].
@@ -181,6 +187,7 @@ impl Default for SupervisorParams {
             max_switch_failures: 5,
             preflight_timeout: Duration::from_secs(15),
             prewarm_ttl: Duration::from_secs(20),
+            do_standby: false,
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
             launch_coordinator: None,
@@ -1473,7 +1480,11 @@ struct PrewarmCtx {
     /// Workers the warm generation launched without a warm generation,
     /// judged before the old generation started draining.
     cold_workers: BTreeSet<String>,
-    /// Compiled-config file set for this prewarm episode.
+    /// The warm process runs the final config under `--do-standby`
+    /// and takes the storage over on activation, without a reload.
+    standby: bool,
+    /// Compiled-config file set for this prewarm episode (unused in
+    /// standby).
     files: crate::prewarm::PrewarmFiles,
     /// The attempt's own work dir — `dir_referenced` covers it.
     work_dir: PathBuf,
@@ -1499,6 +1510,9 @@ struct WarmGen {
     /// reopens real storage in-process. `false` = the new spec has no
     /// DO storage; the warm process is already final.
     swap_needed: bool,
+    /// With `swap_needed`: activate the process over its control
+    /// channel instead of rewriting the live file.
+    standby: bool,
     /// Early-flip routes for workers that cannot reach DO storage
     /// through the binding graph — they serve from the warm
     /// generation during the drain window instead of holding.
@@ -2187,6 +2201,7 @@ pub fn spawn_supervisor(
         pre_deploy_done: None,
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
+        do_standby: params.do_standby,
         prewarm_burned: false,
         spent_dir: None,
         burst_gen: None,
@@ -2431,6 +2446,8 @@ struct Actor {
     /// MIG-13-r2/L2: warm-generation lifetime cap, from
     /// `SupervisorParams::prewarm_ttl`.
     prewarm_ttl: Duration,
+    /// `SupervisorParams::do_standby`.
+    do_standby: bool,
     /// MIG-13-r2/L2: prewarm already ran (or expired) for the CURRENT
     /// desired — further attempts for the same desired take the
     /// serialized path instead of parking a second warm process.
@@ -3588,47 +3605,23 @@ impl Actor {
                 return Err("prewarm admission refused".into());
             }
         }
-        let text = std::fs::read_to_string(&attempt.config_path)
-            .map_err(|e| format!("config read: {e}"))?;
-        let scratch = attempt.work_dir.join("prewarm-disks");
-        let (variant, marker) = of_config::check::prewarm_variant(&text, &scratch)
-            .map_err(|e| format!("prewarm variant: {e}"))?;
-        if attempt.do_storage.is_some() && !marker {
-            // A render without the waitUntil probe socket carries no
-            // marker (MIG-13-r2) — the swap can never prove reload
-            // completion, so the serialized path owns the switch.
-            return Err("config lacks the of-switch marker".into());
-        }
-        // H1: the warm process runs as the tenant uid under isolation
-        // — the scratch disk dirs and the live config must be
-        // reachable by it (same ownership/mode logic as an assembled
-        // generation dir), and the secret-bearing config lands 0600
-        // via the shared atomic writer, tmp-in-dir + rename.
-        crate::assemble::chown_gen_dir(&scratch, attempt.isolation)
-            .map_err(|e| format!("prewarm scratch: {e}"))?;
-        if let Ok(entries) = std::fs::read_dir(&scratch) {
-            for e in entries.flatten() {
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    crate::assemble::chown_gen_dir(&e.path(), attempt.isolation)
-                        .map_err(|e| format!("prewarm scratch: {e}"))?;
-                }
-            }
-        }
         let files = crate::prewarm::PrewarmFiles::new(&attempt.work_dir);
         let cold_workers = crate::cold_start::workers_without_warm_generation(
             self.active.as_ref().map(|g| &g.spec.worker_endpoints),
             &attempt.worker_endpoints,
         );
-        of_securefs::atomic_write(&files.live_text, variant.as_bytes(), 0o600)
-            .map_err(|e| format!("live config write: {e}"))?;
-        crate::assemble::chown_isolated(&files.live_text, attempt.isolation)
-            .map_err(|e| format!("live config chown: {e}"))?;
-        crate::prewarm::write_initial_trigger(&files)
-            .map_err(|e| format!("reload trigger write: {e}"))?;
         let mut spec = attempt.clone();
-        spec.config_path = files.live_binary.clone();
-        spec.extra_args
-            .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
+        // In standby workerd itself leaves the DO storage alone until
+        // it is activated, so the process runs the final config as is.
+        let standby = self.do_standby && attempt.do_storage.is_some();
+        if standby {
+            spec.extra_args.push("--do-standby".to_string());
+        } else {
+            standby::write_prewarm_twin(attempt, &files)?;
+            spec.config_path = files.live_binary.clone();
+            spec.extra_args
+                .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
+        }
         self.seq += 1;
         let seq = self.seq;
         let ev_tx = self.ev_tx.clone();
@@ -3642,7 +3635,12 @@ impl Actor {
         let child_pid = Arc::new(AtomicU32::new(0));
         let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
-            let compiled = crate::prewarm::compile_for_launch(&spec, &compile_files).await;
+            // A standby process starts on the final text config.
+            let compiled = if standby {
+                Ok(())
+            } else {
+                crate::prewarm::compile_for_launch(&spec, &compile_files).await
+            };
             let result = match compiled {
                 Ok(()) => {
                     launch_one(
@@ -3671,6 +3669,7 @@ impl Actor {
             task: Some(task),
             warm: None,
             cold_workers,
+            standby,
             files,
             work_dir,
             child_pid,
@@ -3740,6 +3739,7 @@ impl Actor {
                 let desired = ctx.desired.clone();
                 ctx.warm = Some(WarmGen {
                     swap_needed,
+                    standby: ctx.standby,
                     gen,
                     early,
                     warmed_at: Instant::now(),
@@ -6850,7 +6850,7 @@ impl Actor {
             return Err("every worker was excluded as a config-load failure".to_string());
         };
         let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        match asm.assemble(&tenant, rl.revision, gen) {
+        match memory::off_worker(|| asm.assemble(&tenant, rl.revision, gen)) {
             Ok(mut spec) => {
                 spec.relaunch = desired.relaunch.clone();
                 Ok(Box::new(spec))
@@ -7471,7 +7471,9 @@ impl Actor {
                 let kill_grace = self.kill_grace;
                 let tenant = self.tenant_id.clone();
                 let files = ctx.files.clone();
-                let swap_needed = warm.swap_needed;
+                // A standby process keeps its listeners, so the workers
+                // it already serves are not interrupted.
+                let reloads = warm.swap_needed && !warm.standby;
                 // M2-r2: the pre-reload waitUntil bound — same cap the
                 // do-switch drain applies to the OLD generation.
                 let wu_grace = self.wait_until_grace.min(self.do_switch_wait_until_grace);
@@ -7489,7 +7491,7 @@ impl Actor {
                     .chain(warm.early.cron.values())
                     .cloned()
                     .collect();
-                if swap_needed {
+                if reloads {
                     // MIG-13-r3: close the early slots BEFORE the maps
                     // empty — a resolver that already grabbed a slot
                     // `Arc` can then never acquire after the settle
@@ -10160,6 +10162,7 @@ async fn swap_finalize(
     let WarmGen {
         mut gen,
         swap_needed,
+        standby,
         ..
     } = warm;
     if !swap_needed {
@@ -10183,6 +10186,9 @@ async fn swap_finalize(
         return Ok(gen);
     }
     let t_swap = Instant::now();
+    if standby {
+        return standby::finalize(gen, ready_timeout, probe_timeout, kill_grace, &tenant).await;
+    }
     // Bounded settle for early-flipped in-flight requests — the
     // reload tears workerd service instances down, so a request that
     // started on the warm generation would be aborted. Already off
@@ -11906,6 +11912,7 @@ mod tests {
     mod damaged_snapshot;
     mod launch_admission_401;
     mod pre_deploy;
+    mod standby;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -12447,6 +12454,7 @@ mod tests {
             pre_deploy_done: None,
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
+            do_standby: params.do_standby,
             prewarm_burned: false,
             spent_dir: None,
             burst_gen: None,
@@ -18522,6 +18530,7 @@ mod tests {
             task: None,
             warm,
             cold_workers: Default::default(),
+            standby: false,
             files: crate::prewarm::PrewarmFiles::new(dir),
             work_dir: dir.to_path_buf(),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -18543,6 +18552,7 @@ mod tests {
         let pid = child.id().expect("fresh spawn has pid");
         WarmGen {
             swap_needed,
+            standby: false,
             gen: PendingGen {
                 spec: Box::new(test_spec(dir)),
                 pid,
@@ -19941,6 +19951,7 @@ mod tests {
         let pid = child.id().expect("pid");
         let warm = WarmGen {
             swap_needed: true,
+            standby: false,
             gen: PendingGen {
                 spec: Box::new(test_spec(&dir)),
                 pid,
