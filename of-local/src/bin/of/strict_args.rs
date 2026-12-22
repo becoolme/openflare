@@ -78,6 +78,7 @@ pub(super) fn normalize_cli_args(args: &[String]) -> Vec<String> {
             "update" => *command = "upgrade".into(),
             "ae" => *command = "analytics".into(),
             "container" => *command = "containers".into(),
+            "app" => *command = "apps".into(),
             _ => {}
         }
     }
@@ -112,8 +113,8 @@ pub(super) fn normalize_cli_args(args: &[String]) -> Vec<String> {
                 normalize_action_alias(&mut normalized, 1);
             }
         }
-        "queues" | "flagship" | "vectorize" | "hyperdrive" | "pg" | "k2" | "secrets-store"
-        | "workflows" | "durable-objects" => {
+        "apps" | "queues" | "flagship" | "vectorize" | "hyperdrive" | "pg" | "k2"
+        | "secrets-store" | "workflows" | "durable-objects" => {
             normalize_action_alias(&mut normalized, 1);
         }
         _ => {}

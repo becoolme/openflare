@@ -111,6 +111,10 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | Command | Flags | JSON output |
 | --- | --- | --- |
 | `of analytics query` | `--file <value>` `--json` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of apps deploy` | `--build-arg <value>` `--detach` `--dockerfile <value>` `--eject` `--include-secrets` `--instance <value>` `--name <value>` `--port <value>` `--print-dockerfile` `--profile <value>` `--target <value>` `--timeout <value>` | exempt: `streaming-output` |
+| `of apps deployments` | `--json` `--profile <value>` | `--json` |
+| `of apps list` | `--json` `--profile <value>` | `--json` |
+| `of apps logs` | `--follow` `--json` `--level <value>` `--limit <value>` `--profile <value>` `--q <value>` | `--json` |
 | `of artifact verify` | `--json` | `--json` |
 | `of build` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--format <openflare-artifact>` `--json` `--name <value>` `--output <value>` `--tag <value>` `--var <value>` | `--json` |
 | `of check` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--json` `--tag <value>` `--var <value>` | `--json` |

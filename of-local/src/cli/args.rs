@@ -123,3 +123,17 @@ mod tests {
         );
     }
 }
+
+/// Percent-encode one URL path or query component (RFC 3986 unreserved
+/// characters pass through).
+pub fn url_component(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
