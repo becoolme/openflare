@@ -293,10 +293,6 @@
     {
       "file": "of-sql/tests/time_travel_tests.rs",
       "lines": 1798
-    },
-    {
-      "file": "snapshot-protocol/src/compute_desired.rs",
-      "lines": 6496
     }
   ]
 }
