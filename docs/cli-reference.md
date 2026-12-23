@@ -895,6 +895,15 @@ Export artifacts are capped at 1 GiB end to end (the same transfer-artifact
 ceiling as database exports); a larger object fails the operation instead of
 producing a truncated file.
 
+The export reflects what reached the object store: the last committed snapshot
+plus the WAL segments already uploaded. With WAL replication disabled only the
+snapshot interval applies, so the export can be minutes stale, and even a
+complete export does not promise the newest acknowledged writes. The file
+includes internal tables (`_cf_*` / `_of_*`) and excludes in-memory state. It
+is a read-only artifact: editing it changes nothing in the object, and there
+is no import or restore path. Only SQLite-backed classes are supported; a
+KV-only class fails the operation.
+
 Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
 resource must have credentials configured; deploy fails before worker/version

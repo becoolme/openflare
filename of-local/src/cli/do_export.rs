@@ -969,4 +969,81 @@ mod tests {
         drop(posts);
         assert_eq!(mock.signed_auth.lock().unwrap().as_slice(), &[None]);
     }
+
+    #[tokio::test]
+    async fn export_command_discards_a_digest_mismatched_download() {
+        let dir = Path::new("target/tmp-do-export-cli-digest-mismatch");
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let second = dir.join("second.sqlite");
+        user_version_db(&second, 22);
+        let (artifact, _) =
+            write_test_artifact(dir, &[("main.sqlite".to_string(), second.clone())]);
+        let mock = MockPlane {
+            posts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            signed_auth: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            artifact: std::sync::Arc::new(artifact),
+            // The op result claims a digest the download does not have:
+            // the artifact must never reach the output path.
+            artifact_sha: "0".repeat(64),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/cells/cell/teams/team/workers/worker/durable-objects/Counter/exports",
+                axum::routing::post(mock_export_submit),
+            )
+            .route(
+                "/api/v1/cells/cell/ops/op-export-1",
+                axum::routing::get(mock_op_lookup),
+            )
+            .route(
+                "/api/v1/cells/cell/teams/team/workers/worker/durable-objects/Counter/exports/op-export-1/download-url",
+                axum::routing::post(mock_download_url),
+            )
+            .route(
+                "/api/signed/export",
+                axum::routing::get(mock_signed_download),
+            )
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = crate::plane::PlaneClient::new(&crate::plane::PlaneProfile {
+            url: format!("http://{addr}"),
+            token: "0123456789abcdef0123456789abcdef".into(),
+            cell_id: Some("cell".into()),
+            team_id: Some("team".into()),
+        })
+        .unwrap();
+        let out = dir.join("exported.sqlite");
+        let out_text = out.display().to_string();
+        let args = argv(&[
+            "export",
+            "--worker",
+            "worker",
+            "--class",
+            "Counter",
+            "--id",
+            &"a".repeat(64),
+            "--output",
+            &out_text,
+            "--timeout-ms",
+            "1000",
+        ]);
+        let err = durable_objects_export_with_client(&client, "cell", "team", &args)
+            .await
+            .unwrap_err();
+        assert!(err.contains("digest"), "{err}");
+        assert!(!out.exists(), "mismatched artifact must not be written");
+        assert!(
+            std::fs::read_dir(dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".of-export-")),
+            "no temporary export file may survive the failure"
+        );
+    }
 }
