@@ -39,10 +39,6 @@
       "lines": 2187
     },
     {
-      "file": "of-config/src/capnp.rs",
-      "lines": 4796
-    },
-    {
       "file": "of-config/tests/render.rs",
       "lines": 2638
     },
