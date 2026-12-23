@@ -21,6 +21,10 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-mutants
+      # The controls and the cargo-mutants sample run cargo with --offline, so
+      # the registry must be populated even when rust-cache has no entry.
+      - name: Fetch locked Rust dependencies before offline mutation checks
+        run: cargo fetch --locked
       - name: Historical patch sensitivity controls
         run: node scripts/contract/mutation-controls.mjs
         env:

@@ -1,4 +1,4 @@
-//! Queue dead-letter ownership across tenants.
+//! Queue consumer id shape and dead-letter ownership across tenants.
 
 use super::*;
 
@@ -46,6 +46,41 @@ fn add_second_tenant(value: &mut serde_json::Value, worker_id: &str) {
             }
         }]
     }));
+}
+
+#[test]
+fn queue_consumer_ids_must_be_26_char_lowercase_alphanumeric() {
+    let with_consumer = |queue_id: &str, dlq: Option<&str>| {
+        let mut value = valid_payload();
+        value["tenants"][0]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(queue_id, dlq)]);
+        desired(&value).unwrap().validate()
+    };
+    let good = "q".repeat(26);
+    let good_dlq = format!("{}0123456789", "d".repeat(16));
+    with_consumer(&good, None).expect("well-formed queueId");
+    with_consumer(&good, Some(&good_dlq)).expect("well-formed deadLetterQueueId");
+
+    let malformed = [
+        String::new(),
+        "q".repeat(25),
+        "q".repeat(27),
+        format!("{}Q", "q".repeat(25)),
+        format!("{}-", "q".repeat(25)),
+        format!("{}_", "q".repeat(25)),
+    ];
+    for bad in &malformed {
+        assert_eq!(
+            with_consumer(bad, None),
+            Err(DesiredError::Identifier("queueConsumers.queueId")),
+            "queueId {bad:?} must be rejected"
+        );
+        assert_eq!(
+            with_consumer(&good, Some(bad)),
+            Err(DesiredError::Identifier("queueConsumers.deadLetterQueueId")),
+            "deadLetterQueueId {bad:?} must be rejected"
+        );
+    }
 }
 
 #[test]
