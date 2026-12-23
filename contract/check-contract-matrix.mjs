@@ -61,7 +61,10 @@ const workerPkg = read('of-local/src/worker_pkg.rs')
 if (!workerPkg.includes('delivery_delay_seconds') || !workerPkg.includes('deny_unknown_fields')) {
   fail('worker package queue target does not carry/fail-close delivery_delay_seconds')
 }
-const protocol = read('snapshot-protocol/src/compute_desired.rs')
+const protocol = [
+  'snapshot-protocol/src/compute_desired.rs',
+  'snapshot-protocol/src/compute_desired/bindings.rs',
+].map(read).join('\n')
 for (const anchor of [
   'pub const MAX_QUEUE_DELIVERY_DELAY_SECS: u32 = 86_400;',
   'per-message (or per-batch) delay always wins, including `0`',
