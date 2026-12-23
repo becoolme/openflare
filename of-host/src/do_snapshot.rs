@@ -30,7 +30,9 @@ use std::sync::Arc;
 
 mod local_check;
 mod pre_deploy;
-use local_check::{sha256_hex, sqlite_health, SqliteHealth};
+use local_check::classify_local;
+#[cfg(test)]
+pub(crate) use local_check::local_restore_state;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 
 #[derive(Debug)]
@@ -194,7 +196,7 @@ pub(crate) fn upload_staged_files(
 /// was written under a held lease, so overwriting it would LOSE
 /// every post-snapshot commit — fail closed instead of clobbering.
 ///
-/// When the local dir is non-empty, [`local_restore_state`] classifies
+/// When the local dir is non-empty, [`classify_local`] classifies
 /// it against the snapshot meta before any replacement:
 ///
 /// - **Live** — files outside the manifest (a `-wal` holding frames,
@@ -314,7 +316,9 @@ pub fn restore_snapshot_with_deadline(
         );
     }
     if local_nonempty {
-        match local_restore_state(&scope.class_dir, &meta) {
+        let (state, unfinished) = classify_local(&scope.class_dir, &meta);
+        local_check::note_unfinished(scope, &unfinished);
+        match state {
             LocalDirState::Intact => {
                 if !allow_replace {
                     return Ok(false); // already the snapshot product — nothing to restore
@@ -742,95 +746,6 @@ fn has_sqlite_sidecar(dir: &Path, rel: &str) -> bool {
 fn sqlite_sidecar_base(rel: &str) -> Option<&str> {
     rel.strip_suffix("-wal")
         .or_else(|| rel.strip_suffix("-shm"))
-}
-
-pub(crate) fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
-    let mut files = Vec::new();
-    if collect_local_files(dir, dir, &mut files).is_err() {
-        return LocalDirState::Live; // cannot enumerate -> cannot determine -> conservatively treat as live
-    }
-    let meta_paths: std::collections::HashSet<&str> =
-        meta.files.iter().map(|f| f.path.as_str()).collect();
-    // Manifest files that are genuinely absent (not a broken symlink,
-    // which is handled as Live below). Needed before judging extra
-    // files: a sidecar beside an absent DB is a partial unlink and
-    // must not turn a deleted instance into a local-wins Live dir.
-    let missing: std::collections::HashSet<&str> = meta
-        .files
-        .iter()
-        .filter(|f| {
-            matches!(
-                std::fs::symlink_metadata(dir.join(&f.path)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
-        })
-        .map(|f| f.path.as_str())
-        .collect();
-    for rel in &files {
-        if meta_paths.contains(rel.as_str()) || is_inert_sidecar(dir, rel, &meta_paths) {
-            continue;
-        }
-        if sqlite_sidecar_base(rel).is_some_and(|base| missing.contains(base)) {
-            continue; // reported as a partial unlink by the manifest loop
-        }
-        return LocalDirState::Live;
-    }
-    let mut damaged: Vec<String> = Vec::new();
-    let mut changed: Vec<String> = Vec::new();
-    for f in &meta.files {
-        if !of_sql::do_snap::valid_relpath_pub(&f.path) {
-            return LocalDirState::Live; // hostile manifest — never act on it
-        }
-        let p = dir.join(&f.path);
-        let len = match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.is_file() => m.len(),
-            Ok(_) => return LocalDirState::Live,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if f.sqlite && !has_sqlite_sidecar(dir, &f.path) {
-                    // Retired instance: the reclaim unlinked the DB and
-                    // both sidecars. Local-wins, never resurrect it.
-                    changed.push(f.path.clone());
-                } else {
-                    damaged.push(format!("missing {}", f.path));
-                }
-                continue;
-            }
-            Err(_) => return LocalDirState::Live,
-        };
-        if len == f.size {
-            match sha256_hex(&p) {
-                Ok(h) if h == f.sha256 => continue, // identical to the snapshot
-                Ok(_) => {}
-                Err(_) => return LocalDirState::Live,
-            }
-        }
-        if !f.sqlite {
-            // Non-database content changed — nothing proves damage.
-            changed.push(f.path.clone());
-            continue;
-        }
-        if len == 0 {
-            damaged.push(format!("zero-length {}", f.path));
-            continue;
-        }
-        match sqlite_health(&p) {
-            SqliteHealth::Ok => changed.push(f.path.clone()),
-            SqliteHealth::Damaged(why) => damaged.push(format!("{} {}", why, f.path)),
-            SqliteHealth::Unknown => return LocalDirState::Live,
-        }
-    }
-    if !damaged.is_empty() {
-        let mut detail = damaged.join("; ");
-        if !changed.is_empty() {
-            detail.push_str(&format!("; newer-but-replaced {}", changed.join(",")));
-        }
-        return LocalDirState::Corrupt(detail);
-    }
-    if changed.is_empty() {
-        LocalDirState::Intact
-    } else {
-        LocalDirState::Newer(changed)
-    }
 }
 
 /// Collect the relative paths (`/`-separated) of all non-directory entries under a directory -- symlink,

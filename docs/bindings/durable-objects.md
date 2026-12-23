@@ -198,7 +198,14 @@ still drain normally up to the cap.
 **Checking the local data.** When a class has a committed snapshot, its local
 directory is checked against that snapshot before the new generation launches.
 The full check reads the databases listed in the snapshot from end to end, so
-its cost grows with the stored data. `of-host` skips that scan only when the
+its cost grows with the stored data. Each database gets `PRAGMA quick_check`,
+which always runs to the end and catches damage to the page structure, and
+then `PRAGMA integrity_check`, which also looks up every row in every index.
+All databases of a class share 5 seconds of `integrity_check`. When that runs
+out, the local data is kept on the quick check alone and
+`of_host_do_restore_integrity_unfinished_total` goes up. The time a class spends
+in this check or in a restore does not count against the launch's total budget,
+so one large class cannot make the whole tenant fail to start. `of-host` skips that scan only when the
 previous generation was the last writer of the directory, stopped on request
 with exit status 0 (not force-killed), and left no unfinished replay. A
 same-process switch proves that with its carried lease. A graceful host stop

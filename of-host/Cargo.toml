@@ -52,7 +52,7 @@ of-objstore = { path = "../of-objstore" }
 of-sql = { path = "../of-sql" }
 # W6-r2: reclaim-time empty-DB check (`_cf_KV.INSTANCE_METADATA`)
 # in wf_delete — same pinned version as of-sql, no new dependency.
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
 svg-hush = "0.9.7"
 uuid = { version = "1", features = ["v4"] }
 
