@@ -352,6 +352,7 @@ fn smoke_params(echo_host: &str, echo_port: u16) -> RuntimeParams {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     }
 }
 

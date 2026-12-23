@@ -366,6 +366,7 @@ fn render_write_with_crons(
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
     let input = TenantRenderInput {
         tenant: &tenant,

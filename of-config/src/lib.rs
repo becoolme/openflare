@@ -24,6 +24,7 @@ pub mod capnp;
 pub mod check;
 pub mod compat_flags;
 pub mod containers;
+pub mod do_unavailable;
 pub mod egress;
 pub mod error;
 mod escape;

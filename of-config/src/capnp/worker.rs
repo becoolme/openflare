@@ -485,9 +485,15 @@ pub(super) fn emit_tenant_worker(
     // (ActorStorageConfig @8) pointing at the per-worker DiskDirectory
     // service emitted in render_tenant_config. uniqueKey is the
     // server-minted storage identity; enableSql gates `storage.sql`.
-    if !worker.durable_object_classes.is_empty() {
-        let mut classes: Vec<&snapshot_protocol::compute_desired::DoClassDesired> =
-            worker.durable_object_classes.iter().collect();
+    // A class this generation launches without (`do_unavailable`) is
+    // left out, so workerd never opens its storage dir; its bindings
+    // render as stand-ins.
+    let mut classes: Vec<&snapshot_protocol::compute_desired::DoClassDesired> = worker
+        .durable_object_classes
+        .iter()
+        .filter(|c| !input.params.unavailable_do_classes.contains(&c.unique_key))
+        .collect();
+    if !classes.is_empty() {
         classes.sort_by(|a, b| utf16_cmp(&a.class_name, &b.class_name));
         out.push_str("      durableObjectNamespaces = [\n");
         for class in classes {

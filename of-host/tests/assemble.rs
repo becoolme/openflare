@@ -386,6 +386,7 @@ fn assemble_test_params(sys_digest: String) -> of_config::RuntimeParams {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     }
 }
 
@@ -1137,6 +1138,7 @@ fn assets_first_tenant_assembles_with_real_manifest() {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
     // Assets binding requires a materialized manifest in the shared
     // store (assemble.rs:340 fails closed without a configured sync).
@@ -1275,6 +1277,7 @@ fn experimental_params(sys_digest: &str) -> of_config::RuntimeParams {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     }
 }
 
@@ -1535,6 +1538,7 @@ fn binding_backend_dir_derives_per_tenant_socket() {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
 
     let backend_dir = fx.dir.path().join("provider-listeners");
@@ -1636,6 +1640,7 @@ fn binding_backend_dir_rekeys_fingerprint() {
                     container_session_id: String::new(),
                     container_runtime_dir: String::new(),
                     log_tail: of_config::LogTailParams::default(),
+                    unavailable_do_classes: Default::default(),
                 },
             },
             Default::default(),

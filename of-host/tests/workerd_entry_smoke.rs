@@ -850,9 +850,8 @@ const BACKEND_STUB: &str = r#"export default {
 }
 "#;
 
-/// RuntimeParams over the real facade manifest (same shape as
-/// of-config's test fixture — the checked-in artifact is the source
-/// of truth for system-worker module digests).
+/// RuntimeParams over the real facade manifest, the source of truth
+/// for system-worker module digests (same shape as of-config's fixture).
 fn smoke_params() -> RuntimeParams {
     let raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest = parse_facade_manifest(&raw).expect("facade manifest parses");
@@ -891,6 +890,7 @@ fn smoke_params() -> RuntimeParams {
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     }
 }
 
