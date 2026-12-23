@@ -54,6 +54,16 @@ pub struct TenantFailure {
     pub detail: Option<String>,
 }
 
+/// One tenant's left-out DO classes in the `/readyz` payload.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DegradedDo {
+    /// Tenant id.
+    pub tenant: String,
+    /// Class keys left out of the serving generation.
+    pub classes: Vec<String>,
+}
+
 /// Features this host build enforces. The controller claims one for the cell
 /// only when every host reports it; older hosts omit the object.
 #[derive(Clone, Debug, Serialize)]
@@ -89,6 +99,12 @@ pub struct PodReadyz {
     /// must not treat its absence as pod failure.
     #[serde(rename = "tenantFailures", skip_serializing_if = "Vec::is_empty")]
     pub tenant_failures: Vec<TenantFailure>,
+    /// Tenants serving a degraded generation: the listed DO classes
+    /// were left out after their launch failed, so requests to them
+    /// fail until the background probe switches the tenant back.
+    /// Diagnostic only, never a tenant failure (the deploy did land).
+    #[serde(rename = "degradedDo", skip_serializing_if = "Vec::is_empty")]
+    pub degraded_do: Vec<DegradedDo>,
     /// Aggregate pod state (`running`/`degraded`/`blocked`).
     pub state: &'static str,
     /// Typed reason when `ready == false` — whitelist codes only.
@@ -238,6 +254,7 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
     let mut tenant_failures: Vec<TenantFailure> = Vec::new();
     let mut pending = false;
     let mut blocked = inner.blocked_reason.clone();
+    let mut degraded_do: Vec<DegradedDo> = Vec::new();
     for (tenant_id, worker_id) in &inner.assigned {
         let mut serving_digest = None;
         let mut detail = None;
@@ -265,6 +282,15 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                     .as_ref()
                     .is_some_and(|p| !p.contains_key(tenant_id));
                 let state = rt.state();
+                if !degraded_do.iter().any(|d| &d.tenant == tenant_id) {
+                    let classes = rt.degraded_do_classes();
+                    if !classes.is_empty() {
+                        degraded_do.push(DegradedDo {
+                            tenant: tenant_id.clone(),
+                            classes,
+                        });
+                    }
+                }
                 serving_digest = rt.serving_digest();
                 named = rt.named_failure_workers();
                 // T25/L16: the launch-failure stderr tail is diagnostic
@@ -386,12 +412,13 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
             Some("workers-not-ready".to_string())
         };
     }
-    let degraded = !tenant_failures.is_empty();
+    let degraded = !tenant_failures.is_empty() || !degraded_do.is_empty();
     PodReadyz {
         ready: all_ready,
         revision: inner.revision,
         payload_digest: inner.payload_digest,
         tenant_failures,
+        degraded_do,
         state: if all_ready && !degraded {
             "running"
         } else if inner.revision.is_some() {

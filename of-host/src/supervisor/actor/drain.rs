@@ -527,6 +527,7 @@ impl Actor {
         // every other carry exit (no lease survives the attempt it
         // belonged to).
         self.drain_carried();
+        self.release_probed();
     }
 
     /// #409: reap service for aborted attempts. An entry completes

@@ -23,6 +23,15 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
 - **AlarmsStuckDue**: the index still has due entries but no successful wake.
   Check the pod control listener, the `WakeSourceKind::Alarm` wake metric and
   the class `_cf_ALARM` scan.
+- **DoClassDegraded**: a DO class failed to launch (lease, restore or
+  integrity check) and the tenant now serves without it; requests to that class
+  fail while the rest of the tenant serves. A background probe retries the
+  class with backoff (1 min doubling to 30 min) and switches the tenant back to
+  the full generation once it passes. Check the host log for
+  `do degrade probe failed` (stage and error), `/readyz` `degradedDo`, and
+  `of_host_do_degrade_probe_total`. A new deploy of the tenant retries at once.
+  The class data stays exportable through `/v1/do/export`, which reads the
+  committed snapshot and WAL from object storage.
 
 ## Scale-to-zero / alarm wake latency
 

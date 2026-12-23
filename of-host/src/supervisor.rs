@@ -194,6 +194,12 @@ enum Ev {
         seq: u64,
         results: Vec<crate::do_pre_deploy::PreDeployClassResult>,
     },
+    /// The background probe of the classes a degraded launch left out
+    /// finished off-actor. `seq` binds it to the probe that started it.
+    DegradeProbeDone {
+        seq: u64,
+        outcomes: Vec<crate::do_switch_pipeline::ProbeOutcome>,
+    },
     /// Scale-to-zero: the pre-commit aggregate waitUntil probe of the
     /// serving generation landed off-actor. `seq` binds it to the
     /// current `HibAttempt` — a stale result is dropped. #464:
@@ -317,6 +323,8 @@ pub fn spawn_supervisor(
         carried_leases: Vec::new(),
         carried_lost: Default::default(),
         carried_clean: Default::default(),
+        degrade_probe: Default::default(),
+        probed: Vec::new(),
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),

@@ -652,7 +652,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_lease_renewed_total",
-        "DO placement lease renewals by kind (active/held-departing/carried).",
+        "DO placement lease renewals by kind (active/held-departing/carried/probed).",
     );
     r.declare_counter(
         "of_host_do_liveness_withheld_total",
@@ -661,6 +661,14 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_do_lease_lost_total",
         "DO placement leases lost (fenced/precondition/lapsed) — writer       killed before expiry.",
+    );
+    r.declare_gauge(
+        "of_host_do_degraded_classes",
+        "DO classes left out of the serving generation after their launch failed (degraded launch).",
+    );
+    r.declare_counter(
+        "of_host_do_degrade_probe_total",
+        "Background probes of left-out DO classes by outcome (recovered/failed/stale).",
     );
     r.declare_gauge(
         "of_host_do_lease_remaining_seconds",

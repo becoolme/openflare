@@ -17,7 +17,7 @@ impl Actor {
             self.launch_deferred = true;
             return;
         }
-        if !self.excluded.is_empty() {
+        if !self.excluded.is_empty() || !self.degraded_do.is_empty() {
             // The reduced generation serves the SAME desired — stamp
             // the full fingerprint so `expected == serving` holds for
             // the workers it does run (the excluded ones report
@@ -232,6 +232,7 @@ impl Actor {
             // block gives leftover entries below).
             if desired.do_storage.is_none() {
                 self.drain_carried();
+                self.release_probed();
             }
             if let Some(do_spec) = &desired.do_storage {
                 // A departing `Final` upload for a class this
@@ -262,6 +263,16 @@ impl Actor {
                         .collect();
                 let carried_lost = std::mem::take(&mut self.carried_lost);
                 let carried_clean = std::mem::take(&mut self.carried_clean);
+                // Leases a passing probe holds for classes rejoining
+                // this launch: reaffirmed, and the restored dir kept
+                // without a rescan when nothing moved since.
+                let mut probed_map: std::collections::BTreeMap<
+                    (String, String),
+                    (DoLeaseEntry, crate::do_switch_pipeline::ProbeProof),
+                > = std::mem::take(&mut self.probed)
+                    .into_iter()
+                    .map(|p| ((p.0.scope.worker.clone(), p.0.scope.class_key.clone()), p))
+                    .collect();
                 let mut forced_release: Vec<DoLeaseEntry> = Vec::new();
                 let mut inputs: Vec<crate::do_switch_pipeline::PipeIn> = Vec::new();
                 let user_classes = self.degradable_do_classes(&desired);
@@ -304,6 +315,21 @@ impl Actor {
                             }
                             _ => crate::do_switch_pipeline::Carry::None,
                         };
+                        // A transferred class cycles its lease like
+                        // any other (see above), so its probe lease
+                        // goes back.
+                        let carry = match (carry, probed_map.remove(&pair)) {
+                            (crate::do_switch_pipeline::Carry::None, Some((_, proof)))
+                                if transfer_src.is_none() =>
+                            {
+                                crate::do_switch_pipeline::Carry::Probed(proof)
+                            }
+                            (carry, Some((l, _))) => {
+                                forced_release.push(l);
+                                carry
+                            }
+                            (carry, None) => carry,
+                        };
                         degradable.push(user_classes.contains(class_key));
                         inputs.push(crate::do_switch_pipeline::PipeIn {
                             scope,
@@ -312,6 +338,7 @@ impl Actor {
                         });
                     }
                 }
+                forced_release.extend(probed_map.into_values().map(|(l, _)| l));
                 if !forced_release.is_empty() {
                     Self::release_leases(&*self.deps.placement, &self.tenant_id, &forced_release);
                 }

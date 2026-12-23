@@ -282,6 +282,8 @@ impl Actor {
         {
             self.excluded.clear();
             self.degraded_do.clear();
+            self.reset_degrade_probe();
+            self.publish_degraded_do();
             self.attributed.clear();
             self.runtime.set_excluded_workers(Vec::new());
             self.runtime.set_attributed_workers(Vec::new());

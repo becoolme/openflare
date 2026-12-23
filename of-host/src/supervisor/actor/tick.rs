@@ -146,6 +146,7 @@ impl Actor {
         }
         self.service_do_leases(now);
         self.service_pre_deploy();
+        self.service_degrade_probe(now);
         self.service_do_snapshots();
         self.service_do_wal();
         self.service_departing_snapshots();
@@ -690,6 +691,9 @@ impl Actor {
             }
         }
         if let Some(t) = self.pre_deploy_wake() {
+            consider(t);
+        }
+        if let Some(t) = self.degrade_probe_wake() {
             consider(t);
         }
         if let Some(t) = self.retry_at {

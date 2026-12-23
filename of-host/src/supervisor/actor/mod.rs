@@ -4,6 +4,7 @@ use super::*;
 
 mod apply;
 mod degrade;
+mod degrade_probe;
 mod do_dirs;
 mod do_lease;
 mod do_snapshot;
@@ -288,6 +289,13 @@ pub(super) struct Actor {
     /// #1298: `(worker, class_key)` whose carried lease comes from a
     /// generation that exited cleanly (`Carry::LeaseClean`).
     pub(super) carried_clean: std::collections::BTreeSet<(String, String)>,
+    /// Background probe for the classes in `degraded_do`.
+    pub(super) degrade_probe: degrade_probe::DegradeProbe,
+    /// Leases a passing probe holds for classes about to rejoin.
+    /// Renewed like `carried_leases` (no writer runs on them) until
+    /// the next launch's pipeline consumes them as `Carry::Probed`;
+    /// a renewal failure voids the entry into `carried_lost`.
+    pub(super) probed: Vec<(DoLeaseEntry, crate::do_switch_pipeline::ProbeProof)>,
     /// MIG-17: bounded per-class placement pipeline tuning, from
     /// `SupervisorParams::do_pipeline`.
     pub(super) do_pipeline: crate::do_switch_pipeline::PipeCfg,
@@ -502,6 +510,7 @@ impl Drop for Actor {
         // MIG-17: a dropped mid-carry lease likewise — never leave it
         // to TTL when the holder can fence it now.
         leases.extend(self.carried_leases.iter().cloned());
+        leases.extend(self.probed.iter().map(|(l, _)| l.clone()));
         Self::release_leases_bounded(
             &*self.deps.placement,
             &self.tenant_id,
@@ -887,6 +896,7 @@ impl Actor {
             } => self.on_preflight_done(seq, result, elapsed_ms),
             Ev::PrewarmDone { seq, result } => self.on_prewarm_done(seq, result),
             Ev::PreDeploySnapDone { seq, results } => self.on_pre_deploy_snap_done(seq, results),
+            Ev::DegradeProbeDone { seq, outcomes } => self.on_degrade_probe_done(seq, outcomes),
             Ev::HibProbeResult {
                 gen,
                 seq,

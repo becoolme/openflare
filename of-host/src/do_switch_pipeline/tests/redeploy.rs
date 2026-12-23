@@ -133,7 +133,7 @@ fn redeploy_switch_restores_damaged_dir_and_keeps_backup() {
 
 /// A database page in the middle of the file is overwritten while its
 /// header and length stay valid, so only a full content scan notices.
-fn damage_a_middle_page(db: &std::path::Path) {
+pub(super) fn damage_a_middle_page(db: &std::path::Path) {
     let mut b = std::fs::read(db).unwrap();
     let page = usize::from(u16::from_be_bytes([b[16], b[17]]));
     assert!(b.len() >= 2 * page, "fixture has a second page");
@@ -157,7 +157,7 @@ fn scanned(fx: &B1Fx, carry: Carry) -> bool {
 
 /// The state a generation leaves behind after a normal launch: its
 /// lease epoch is recorded beside the dir.
-fn launched_fixture(tag: &str) -> B1Fx {
+pub(super) fn launched_fixture(tag: &str) -> B1Fx {
     let fx = b1_fixture_mode(tag, B1End::ClosedNewer);
     crate::do_snapshot::mark_local_dir_epoch(&fx.scope, fx.epoch.0).unwrap();
     fx
