@@ -5,7 +5,7 @@
   "contractCoveredModules": [
     {
       "id": "wire-compute-desired",
-      "file": "snapshot-protocol/src/compute_desired.rs",
+      "file": "snapshot-protocol/src/compute_desired{.rs,/*.rs}",
       "package": "snapshot-protocol",
       "contractBasis": "cross-repo signed compute.desired schema, queue delay/capability/wire validation"
     },

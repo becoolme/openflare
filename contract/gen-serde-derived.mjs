@@ -8,11 +8,17 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 
 const root = process.cwd()
-// The wire schema lives in `compute_desired.rs` plus the binding modules it
-// re-exports; the snapshot covers all of them so a type moved into its own
-// module stays in the reviewed surface.
+// The wire schema lives in `compute_desired.rs` (and its submodules) plus the
+// binding modules it re-exports; the snapshot covers all of them so a type
+// moved into its own module stays in the reviewed surface.
 const sourceFiles = [
   'snapshot-protocol/src/compute_desired.rs',
+  'snapshot-protocol/src/compute_desired/bindings.rs',
+  'snapshot-protocol/src/compute_desired/worker_items.rs',
+  'snapshot-protocol/src/compute_desired/error.rs',
+  'snapshot-protocol/src/compute_desired/verify.rs',
+  'snapshot-protocol/src/compute_desired/validate_worker.rs',
+  'snapshot-protocol/src/compute_desired/validators.rs',
   'snapshot-protocol/src/container_service_binding.rs',
   'snapshot-protocol/src/mtls_binding.rs',
 ]

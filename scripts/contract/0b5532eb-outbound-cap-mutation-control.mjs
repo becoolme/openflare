@@ -87,7 +87,7 @@ try {
   const baseline = spawnSync('cargo', ["test", "-p", "snapshot-protocol", "validate_table_driven", "--offline"], {
     cwd: copyRoot, env: { ...process.env, CARGO_TARGET_DIR: targetDir }, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024,
   })
-  report.baselinePassed = historicalRunPassed(baseline, 'compute_desired::tests::validate_table_driven')
+  report.baselinePassed = historicalRunPassed(baseline, 'compute_desired::tests::table::validate_table_driven')
   if (!report.baselinePassed) throw new Error(`historical baseline failed or test missing: ${baseline.stdout}${baseline.stderr}`)
   const applied = spawnSync("patch", ["-p1", "-i", patchPath, "-s"], {
     cwd: copyRoot,
@@ -121,7 +121,7 @@ try {
     .split("\n")
     .slice(-40)
     .join("\n");
-  report.mutationDetected = historicalMutationDetected(run, 'compute_desired::tests::validate_table_driven', 'quota-conns-high')
+  report.mutationDetected = historicalMutationDetected(run, 'compute_desired::tests::table::validate_table_driven', 'quota-conns-high')
   report.assertionOutput = (run.stdout ?? '').split('\n').slice(-35).join('\n');
   mkdirSync(path.dirname(outPath), { recursive: true });
   writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`);
