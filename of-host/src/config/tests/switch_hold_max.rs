@@ -46,9 +46,10 @@ fn switch_hold_max_ms_validation() {
 #[test]
 fn unset_switch_hold_max_ms_follows_a_large_switch_hold_ms() {
     for (hold, want) in [
-        (0, 30_000),
-        (10_000, 30_000),
-        (30_001, 30_001),
+        (0, 60_000),
+        (10_000, 60_000),
+        (30_001, 60_000),
+        (60_001, 60_001),
         (300_000, 300_000),
     ] {
         let cfg: IngressConfig =

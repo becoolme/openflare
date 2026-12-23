@@ -707,6 +707,13 @@ async fn run_async(
     // [geoip]: local MMDB fills `request.cf` geo/ASN fields the
     // verified upstream chain did not provide.
     .with_geoip(geoip.clone());
+    // A request for a hostname whose tenant is still launching waits
+    // for its route instead of failing at once with `host_starting`.
+    ingress_state.set_cold_start_hold(of_host::ingress::ColdStartHoldParams {
+        budget: Duration::from_millis(config.ingress.cold_start_hold_ms),
+        max_reqs: config.ingress.switch_hold_max_reqs,
+        max_bytes: config.ingress.switch_hold_max_bytes,
+    });
     // A4: optional cross-pod Workers Cache tier. A configured-but-unreachable
     // upper tier stays local-only — fail open, never a fake HIT.
     if let Some(upper) = config.cache_upper.as_ref() {
