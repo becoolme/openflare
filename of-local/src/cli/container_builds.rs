@@ -280,3 +280,173 @@ pub async fn print_container_build_logs(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_builds_project_build_deployments_and_honor_limit() {
+        let deployments = serde_json::json!({
+            "deployments": [
+                {
+                    "deploymentId": "dep-new",
+                    "active": true,
+                    "createdAt": "2026-12-10T03:00:00.000Z",
+                    "status": "ACTIVE",
+                    "imageDigest": "sha256:new",
+                    "build": {
+                        "buildId": "bld_aaaaaaaaaaaaaaaaaaaaaaaa",
+                        "status": "SUCCEEDED",
+                        "sourceKind": "github",
+                        "sourceRef": "sha256:ref",
+                        "sourceCommit": "0123456789abcdef0123456789abcdef01234567",
+                    },
+                },
+                {
+                    "deploymentId": "dep-old",
+                    "active": false,
+                    "createdAt": "2026-12-09T03:00:00.000Z",
+                    "status": "ACTIVE",
+                    "imageDigest": "sha256:old",
+                    "build": null,
+                },
+            ],
+        });
+        let builds = container_builds(&deployments, None);
+        assert_eq!(builds.len(), 1);
+        assert_eq!(
+            builds[0]["buildId"].as_str(),
+            Some("bld_aaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(builds[0]["deploymentId"].as_str(), Some("dep-new"));
+        assert_eq!(builds[0]["status"].as_str(), Some("SUCCEEDED"));
+        assert_eq!(builds[0]["active"].as_bool(), Some(true));
+        assert_eq!(builds[0]["sourceKind"].as_str(), Some("github"));
+        assert_eq!(builds[0]["sourceCommit"].as_str().map(str::len), Some(40));
+        assert_eq!(
+            builds[0]["createdAt"].as_str(),
+            Some("2026-12-10T03:00:00.000Z")
+        );
+        assert_eq!(builds[0]["imageDigest"].as_str(), Some("sha256:new"));
+        assert_eq!(
+            container_builds(&deployments, Some(0)).len(),
+            0,
+            "an explicit limit truncates after filtering"
+        );
+    }
+
+    #[test]
+    fn container_build_lookup_and_terminal_statuses_are_build_specific() {
+        let deployments = serde_json::json!({
+            "deployments": [
+                {
+                    "deploymentId": "dep-image",
+                    "status": "ACTIVE",
+                    "build": null,
+                },
+                {
+                    "deploymentId": "dep-building",
+                    "status": "BUILDING",
+                    "build": {"buildId": "bld_b", "status": "BUILDING"},
+                },
+                {
+                    "deploymentId": "dep-failed",
+                    "status": "FAILED",
+                    "build": {"buildId": "bld_f", "status": "FAILED"},
+                },
+            ],
+        });
+        assert_eq!(
+            container_build_status(container_build_deployment(&deployments, "bld_b").unwrap()),
+            Some("BUILDING")
+        );
+        assert_eq!(
+            container_build_status(container_build_deployment(&deployments, "bld_f").unwrap()),
+            Some("FAILED")
+        );
+        assert!(container_build_deployment(&deployments, "missing").is_none());
+        for status in ["SUCCEEDED", "ACTIVE", "FAILED", "CANCELED", "SUPERSEDED"] {
+            assert!(container_build_status_is_terminal(status), "{status}");
+        }
+        for status in ["QUEUED", "PREPARING", "BUILDING", "PUSHING"] {
+            assert!(!container_build_status_is_terminal(status), "{status}");
+        }
+        assert!(valid_container_build_id("bld_aaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!valid_container_build_id(""));
+        assert!(!valid_container_build_id("bld/other"));
+    }
+
+    #[test]
+    fn build_log_control_characters_are_escaped() {
+        for value in (0u32..=0x1f).chain(0x7f..=0x9f) {
+            let ch = char::from_u32(value).unwrap();
+            let raw = format!("before{ch}after");
+            let safe = escape_build_log_control_chars(&raw);
+            if matches!(ch, '\n' | '\t') {
+                assert_eq!(safe, raw);
+            } else {
+                assert!(!safe.contains(ch), "U+{value:04X} was not escaped");
+            }
+        }
+        assert_eq!(
+            escape_build_log_control_chars("red: \u{1b}[31mhidden\u{1b}[0m"),
+            "red: \\u{1b}[31mhidden\\u{1b}[0m"
+        );
+        assert_eq!(
+            escape_build_log_control_chars("line one\rline two\n\tindent"),
+            "line one\\rline two\n\tindent"
+        );
+    }
+
+    #[test]
+    fn container_build_errors_are_actionable() {
+        let disabled = map_container_build_error(
+            "plane API HTTP 409 [OF_IMAGE_BUILDS_DISABLED]: Image builds are disabled".into(),
+            "list image builds for the app",
+        );
+        assert!(disabled.contains("cannot list image builds"), "{disabled}");
+        assert!(disabled.contains("image builds are disabled"), "{disabled}");
+        let missing = map_container_build_error(
+            "plane API HTTP 404 [OF_CONTAINER_NOT_FOUND]: Container not found".into(),
+            "read the image build log",
+        );
+        assert!(missing.contains("of containers list"), "{missing}");
+        let no_build = map_container_build_error(
+            "plane API HTTP 404 [OF_BUILD_NOT_FOUND]: missing".into(),
+            "read the image build log",
+        );
+        assert!(no_build.contains("no linked image build"), "{no_build}");
+        let unknown = "plane API HTTP 500 [E2E]: boom".to_string();
+        assert_eq!(
+            map_container_build_error(unknown.clone(), "list image builds for the app"),
+            unknown
+        );
+    }
+
+    #[test]
+    fn container_build_stage_order_is_attempt_then_time_then_stage() {
+        let stages = serde_json::json!([
+            {"attempt": 2, "stage": "prepare", "createdAt": "2026-12-10T03:00:00.000Z"},
+            {"attempt": 1, "stage": "push", "createdAt": "2026-12-10T02:00:02.000Z"},
+            {"attempt": 1, "stage": "build", "createdAt": "2026-12-10T02:00:01.000Z"},
+            {"attempt": 1, "stage": "prepare", "createdAt": "2026-12-10T02:00:00.000Z"},
+        ]);
+        let mut rows: Vec<&serde_json::Value> = stages.as_array().unwrap().iter().collect();
+        rows.sort_by_key(|stage| container_build_stage_sort_key(stage));
+        let order: Vec<(u64, String)> = rows
+            .iter()
+            .map(|stage| container_build_stage_fields(stage).unwrap())
+            .map(|(attempt, stage)| (attempt as u64, stage))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (1, "prepare".to_string()),
+                (1, "build".to_string()),
+                (1, "push".to_string()),
+                (2, "prepare".to_string()),
+            ]
+        );
+    }
+}
