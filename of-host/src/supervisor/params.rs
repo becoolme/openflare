@@ -152,7 +152,9 @@ impl Default for SupervisorParams {
             wait_until_grace: Duration::from_secs(30),
             do_switch_wait_until_grace: Duration::from_secs(2),
             switch_hold_budget: Some(Duration::from_secs(10)),
-            switch_hold_hard_budget: Some(Duration::from_secs(30)),
+            switch_hold_hard_budget: Some(Duration::from_millis(
+                crate::config::DEFAULT_SWITCH_HOLD_MAX_MS,
+            )),
             monitor_interval: Duration::from_secs(5),
             max_switch_failures: 5,
             preflight_timeout: Duration::from_secs(15),

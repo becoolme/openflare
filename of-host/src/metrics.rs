@@ -299,6 +299,19 @@ fn declare_all(r: &Registry) {
         "of_host_switch_hold_rejects_total",
         "Requests refused during a switch hold (capacity|timeout).",
     );
+    // Cold-start request hold (route not live yet after a restart).
+    r.declare_counter(
+        "of_host_cold_start_held_requests_total",
+        "Requests held while their hostname waited for its first generation.",
+    );
+    r.declare_counter(
+        "of_host_cold_start_hold_rejects_total",
+        "Requests refused during a cold-start hold (capacity|timeout).",
+    );
+    r.declare_gauge(
+        "of_host_cold_start_held_inflight",
+        "Requests currently held for a cold start.",
+    );
     // IMG1 (#1127): `/cdn-cgi/image/` transform permit queueing and
     // capacity rejections.
     r.declare_histogram(

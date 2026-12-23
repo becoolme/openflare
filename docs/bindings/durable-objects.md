@@ -172,6 +172,20 @@ Cron triggers, queue deliveries and workflow operations are held for at most
 fixed timeouts, and the retryable `503` they get instead leaves the event
 undelivered, so it can be sent again after the switch.
 
+**Host restarts (cold start).** When `of-host` itself restarts (an upgrade
+or a crash), there is no old generation to serve from: a tenant's hostnames
+are not routed until its first generation is ready, and before the first
+route table is published no hostname is. Requests for those hostnames are
+held at ingress for up to `ingress.coldStartHoldMs` (default 60 s) and
+continue as soon as the route goes live. A hostname that turns out not to
+be configured once the table is installed gets the usual `404`
+`unknown_host`; a request still waiting when the budget runs out gets the
+retryable `503` `host_starting` with `Retry-After: 1`. Held requests are
+bounded per tenant by `switchHoldMaxReqs` and `switchHoldMaxBytes`; requests
+that arrive before any table names their hostname share one extra bucket
+with the same caps. Rejects increment
+`of_host_cold_start_hold_rejects_total{reason="timeout"|"capacity"}`.
+
 **What the hold does not cover.** It does not hold requests when
 `switchHoldMs = 0` (holding disabled: immediate `503` with reason
 `timeout`) or after the gate closes on an abandoned/failed switch (held
@@ -238,7 +252,8 @@ The hold is configured in the `[ingress]` section of `of-host.toml`:
 ```toml
 [ingress]
 switchHoldMs = 10000          # drain budget / old-generation switch-hold budget
-switchHoldMaxMs = 30000       # ceiling on the extended wait, from switch start
+switchHoldMaxMs = 60000       # ceiling on the extended wait, from switch start
+coldStartHoldMs = 60000       # wait for a hostname whose tenant is still launching
 switchHoldMaxReqs = 256       # per-tenant cap on simultaneously held requests
 switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared bytes)
 
@@ -250,7 +265,8 @@ doStandbySwitch = false         # activate a waiting process instead of reloadin
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `ingress.switchHoldMs` | `10000` | `0`-`300000` | Base serialized-switch budget. Caps the old generation's drain at `switchHoldMs - doSwitchWaitUntilGraceMs`. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
-| `ingress.switchHoldMaxMs` | `30000`, or `switchHoldMs` if that is larger | `1`-`600000` | Ceiling on the extended wait of requests held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when both are set and holding is on. |
+| `ingress.switchHoldMaxMs` | `60000`, or `switchHoldMs` if that is larger | `1`-`600000` | Ceiling on the extended wait of requests held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when both are set and holding is on. |
+| `ingress.coldStartHoldMs` | `60000` | `0`-`300000` | Longest wait for a hostname while the host is starting (no route table yet, or the tenant's first generation not ready). `0` disables it: an immediate `503` `host_starting`. |
 | `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
 | `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
 | `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
@@ -265,10 +281,16 @@ Sizing guidance:
 - `switchHoldMs` controls the old generation's drain cap. Keep
   `switchHoldMaxMs` larger than the realistic whole switch (drain, placement
   pipeline, swap/reload and readiness); a switch is typically a few seconds
-  and the default gives 30 s of headroom. Raise `switchHoldMaxMs` if
+  and the default gives 60 s of headroom. Raise `switchHoldMaxMs` if
   `reason="timeout"` rejects appear during deploys and clients tolerate the
   extra latency. Keep it below your upstream proxy and client timeouts, or
   the client gives up before the host answers.
+- The 60 s defaults of `switchHoldMaxMs` and `coldStartHoldMs` match the
+  bundled cell-router's upgrade hold (`EDGE_UPSTREAM_HOLD_MS`, 60 s), which
+  covers the moment `of-host` is not listening at all, and stay well below
+  the roughly 100 s origin timeout of a proxying CDN. `switchHoldMs` stays
+  at 10 s: it also caps the old generation's drain and is the whole wait
+  for cron, queue and workflow events, whose callers have fixed timeouts.
 - In-flight requests on the old generation drain for up to
   `supervisor.drainTimeoutMs` (default `30000`) on ordinary drains.
   On the serialized-switch path the wait is capped at
@@ -577,6 +599,13 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-23: Requests for a hostname whose tenant is still launching after
+  a host restart are now held at ingress (new `ingress.coldStartHoldMs`,
+  default 60000; `0` restores the immediate `503` `host_starting`) instead of
+  failing at once. The `ingress.switchHoldMaxMs` default rises from 30000 to
+  60000. New metrics `of_host_cold_start_held_requests_total`,
+  `of_host_cold_start_hold_rejects_total` and
+  `of_host_cold_start_held_inflight`.
 - 2026-12-20: Added the cell-controller relay for pre-deploy snapshot
   list/restore (`DO_PRE_DEPLOY_SNAPSHOT_LIST`/`DO_PRE_DEPLOY_RESTORE`
   cell-op kinds, desired-resolved identity, exclusion-aware rendezvous pod

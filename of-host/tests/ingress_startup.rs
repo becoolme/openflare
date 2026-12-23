@@ -4,19 +4,40 @@
 mod common;
 
 use common::*;
-use of_host::ingress::IngressState;
+use of_host::ingress::{ColdStartHoldParams, IngressState};
 use of_host::supervisor::TenantRegistry;
 use snapshot_protocol::compute_desired::{ComputeDesired, RouteDesired};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Ingress state with the cold-start hold disabled: these tests pin the
+/// immediate classification of a miss (`host_starting` vs `unknown_host`).
 fn state() -> Arc<IngressState> {
-    IngressState::new(
+    held_state(Duration::ZERO, 256)
+}
+
+fn held_state(budget: Duration, max_reqs: usize) -> Arc<IngressState> {
+    let state = IngressState::new(
         TenantRegistry::new(),
         Duration::from_secs(5),
         Duration::from_millis(500),
         1024,
-    )
+    );
+    state.set_cold_start_hold(ColdStartHoldParams {
+        budget,
+        max_reqs,
+        max_bytes: 1024 * 1024,
+    });
+    state
+}
+
+/// Wait until `n` requests are held for `tenant` (`None`: unattributed).
+async fn wait_held(state: &IngressState, tenant: Option<&str>, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.cold_start_held(tenant) != n {
+        assert!(Instant::now() < deadline, "held count never reached {n}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn desired() -> ComputeDesired {
@@ -153,6 +174,97 @@ async fn intentionally_empty_first_table_is_installed() {
     let ig = start_ingress(&state).await;
 
     assert_error(ig.addr, "unknown.test", 404, "unknown_host").await;
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_hold_releases_when_the_route_goes_live() {
+    let state = held_state(Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let started = Instant::now();
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+
+    // t1's generation becomes ready: the held request continues with the
+    // new table. This routing-only fixture has no tenant runtime, so it
+    // reaches the ordinary tenant error, never the startup one.
+    state.publish_converged_routes(&desired, &desired, None, |tenant_id| tenant_id == "t1");
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("tenant_unavailable"));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_hold_times_out_as_host_starting() {
+    let state = held_state(Duration::from_millis(300), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let started = Instant::now();
+    let headers = assert_error(ig.addr, "one.test", 503, "host_starting").await;
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_before_the_first_table_an_unknown_host_ends_as_404() {
+    let state = held_state(Duration::from_secs(30), 256);
+    let ig = start_ingress(&state).await;
+
+    // No table yet: nothing names the hostname, so the request waits in
+    // the unattributed bucket.
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "unknown.test", "/", &[]).await });
+    wait_held(&state, None, 1).await;
+
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |tenant_id| tenant_id == "t1");
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("unknown_host"));
+    assert_eq!(state.cold_start_held(None), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_hold_is_bounded_per_tenant() {
+    let state = held_state(Duration::from_secs(30), 1);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+
+    // t1 is at its cap: the next request is refused at once, while t2
+    // still has its own slot.
+    let started = Instant::now();
+    assert_error(ig.addr, "one.test", 503, "host_starting").await;
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let other = tokio::spawn(async move { http_get(addr, "two.test", "/", &[]).await });
+    wait_held(&state, Some("t2"), 1).await;
+
+    state.publish_converged_routes(&desired, &desired, None, |_| true);
+    for task in [held, other] {
+        let (status, headers, body) = task.await.unwrap();
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(header(&headers, "x-of-error"), Some("tenant_unavailable"));
+    }
 
     assert!(ig.stop().await);
 }
