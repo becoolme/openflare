@@ -198,6 +198,7 @@ impl Actor {
         // the exclusions carry the reporting from here.
         self.runtime
             .set_excluded_workers(self.excluded.iter().cloned().collect());
+        self.publish_degraded_do();
         self.attributed.clear();
         self.runtime.set_attributed_workers(Vec::new());
         // #433 test seam: the new maps are live and the gate is closed,

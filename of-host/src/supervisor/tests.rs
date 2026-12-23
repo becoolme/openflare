@@ -234,6 +234,8 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         carried_leases: Vec::new(),
         carried_lost: Default::default(),
         carried_clean: Default::default(),
+        degrade_probe: Default::default(),
+        probed: Vec::new(),
         do_pipeline: params.do_pipeline,
         do_snap_due: Default::default(),
         do_snap_ok_at: Default::default(),

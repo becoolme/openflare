@@ -58,6 +58,8 @@ use of_objstore::ObjectStore;
 
 mod budget;
 use budget::{budget_gate, refresh_due_leases, Abort};
+mod probe;
+pub use probe::{probe, ProbeOutcome, ProbeProof};
 
 /// Hard ceiling on the fan-out regardless of configured value — the
 /// pool is OS threads doing blocking store calls; unbounded fan-out
@@ -122,6 +124,11 @@ pub enum Carry {
     /// window — fail closed (no launch), exactly like an acquire
     /// failure; the entry was already fenced best-effort when voided.
     Lost,
+    /// A lease a background probe took for a class the degraded
+    /// generation left out — `reaffirm` revalidates it. No workerd
+    /// opened the dir since, so it is kept without a rescan when the
+    /// lease, the writer epoch and the dir marker all still match.
+    Probed(ProbeProof),
 }
 
 /// One class's launch inputs — immutable across both phases.
@@ -448,6 +455,7 @@ fn phase_one(
     // only when already due) instead of release + re-acquire ----
     let (acq, acq_elapsed) = timed(tenant, "acquire", || match input.carry {
         Carry::Lease(epoch) | Carry::LeaseClean(epoch) => deps.placement.reaffirm(scope, epoch),
+        Carry::Probed(proof) => deps.placement.reaffirm(scope, proof.epoch),
         _ => deps.placement.acquire(scope),
     });
     let mut out = Phase1Out {
@@ -807,7 +815,11 @@ fn phase_one(
                                 rec_writer_epoch,
                                 local_epoch,
                             )
-                        })));
+                        }))
+                    || matches!(input.carry, Carry::Probed(p)
+                        if p.epoch.0 == epoch
+                            && p.writer_epoch == rec_writer_epoch
+                            && p.local_epoch == local_epoch));
             let _restoring = abort.restoring();
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
@@ -1503,6 +1515,41 @@ fn scope_lock_arcs(keys: &[ScopeKey]) -> Vec<Arc<Mutex<()>>> {
         .collect()
 }
 
+/// Try-lock every scope in `keys` (sorted). `None` when a concurrent
+/// run holds one: the partial set is released and the refusal logged.
+fn lock_scopes<'a>(
+    deps: &PipeDeps<'_>,
+    keys: &[ScopeKey],
+    arcs: &'a [Arc<Mutex<()>>],
+) -> Option<Vec<MutexGuard<'a, ()>>> {
+    let mut held: Vec<MutexGuard<'a, ()>> = Vec::with_capacity(arcs.len());
+    for (key, arc) in keys.iter().zip(arcs) {
+        match arc.try_lock() {
+            Ok(guard) => held.push(guard),
+            // A holder panicked while holding: the mutex is free and
+            // recovering it preserves exclusivity — the panic is
+            // already surfaced as that run's typed failure.
+            Err(TryLockError::Poisoned(poisoned)) => held.push(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_switch_scope_busy_total",
+                    &[("tenant", deps.tenant)],
+                    1.0,
+                );
+                tracing::error!(
+                    tenant = %deps.tenant,
+                    worker = %key.worker,
+                    class = %key.class_key,
+                    class_dir = %key.class_dir.display(),
+                    "do switch pipeline run refused: a concurrent run already holds this scope (fail closed, retry after the holder finishes)"
+                );
+                return None;
+            }
+        }
+    }
+    Some(held)
+}
+
 /// #417: undo the writer-epoch stamps of a phase-2 set that will not
 /// launch. Called only after the claim fan-out joined and only when
 /// at least one claim failed; every class whose stamp landed is
@@ -1602,36 +1649,8 @@ pub fn run_degrading(
     }
     let keys = scope_keys(deps, inputs);
     let lock_arcs = scope_lock_arcs(&keys);
-    let mut held: Vec<MutexGuard<'_, ()>> = Vec::with_capacity(lock_arcs.len());
-    let mut busy: Option<&ScopeKey> = None;
-    for (key, arc) in keys.iter().zip(&lock_arcs) {
-        match arc.try_lock() {
-            Ok(guard) => held.push(guard),
-            // A holder panicked while holding: the mutex is free and
-            // recovering it preserves exclusivity — the panic is
-            // already surfaced as that run's typed failure.
-            Err(TryLockError::Poisoned(poisoned)) => held.push(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                busy = Some(key);
-                break;
-            }
-        }
-    }
-    if let Some(key) = &busy {
-        crate::metrics::registry().inc(
-            "of_host_do_switch_scope_busy_total",
-            &[("tenant", deps.tenant)],
-            1.0,
-        );
-        tracing::error!(
-            tenant = %deps.tenant,
-            worker = %key.worker,
-            class = %key.class_key,
-            class_dir = %key.class_dir.display(),
-            "do switch pipeline run refused: a concurrent run already holds this scope (fail closed, retry after the holder finishes)"
-        );
-        // `held` drops here, releasing the partial lock set; no
-        // placement or restore work has run in this call.
+    let Some(_held) = lock_scopes(deps, &keys, &lock_arcs) else {
+        // No placement or restore work has run in this call.
         return inputs
             .iter()
             .map(|input| PipeOutcome {
@@ -1642,8 +1661,8 @@ pub fn run_degrading(
                 result: Err(PipeFail::ScopeBusy),
             })
             .collect();
-    }
-    // `held` stays in scope until this function returns, covering
+    };
+    // `_held` stays in scope until this function returns, covering
     // both phases (phase 2's claim is already CAS-fenced by the
     // lease, but the dir/seq-label reads share the same run).
     let k = deps.cfg.concurrency.clamp(1, MAX_CONCURRENCY).min(n);
@@ -1761,6 +1780,7 @@ mod tests {
 
     mod budget;
     mod degrade;
+    mod probe;
     mod redeploy;
 
     use crate::do_placement::PlacementScope;

@@ -334,6 +334,9 @@ impl Actor {
                 }
             }
         }
+        if let Some(at) = self.renew_probed(now, now_ms, renew_margin) {
+            wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
+        }
         if min_remaining_ms != u64::MAX {
             crate::metrics::registry().set(
                 "of_host_do_lease_remaining_seconds",

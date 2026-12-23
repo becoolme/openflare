@@ -919,6 +919,7 @@ impl Actor {
                     .iter()
                     .any(|l| &l.scope.class_key == key)
                 || self.carried_lost.iter().any(|(_, k)| k == key)
+                || self.probed.iter().any(|(l, _)| &l.scope.class_key == key)
             {
                 kill_pending = true;
             }

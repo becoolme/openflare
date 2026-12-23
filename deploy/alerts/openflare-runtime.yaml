@@ -49,6 +49,13 @@ groups:
         annotations:
           summary: Due DO alarms are not being acknowledged by a wake
           runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoClassDegraded
+        expr: max by (tenant) (of_host_do_degraded_classes) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: A tenant serves with DO classes left out after their launch failed
+          runbook: docs/runtime-alerts.md
 
   - name: openflare-scale-to-zero
     rules:

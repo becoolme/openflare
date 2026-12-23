@@ -175,6 +175,10 @@ pub struct TenantRuntime {
     /// on this generation — surfaced as `config-load` tenant failures
     /// so the control plane marks exactly them.
     excluded_workers: arc_swap::ArcSwap<Vec<String>>,
+    /// DO class keys the serving generation left out because their
+    /// launch failed (degraded launch). Their workers serve, but every
+    /// request to those classes fails until the recovery switch lands.
+    degraded_do_classes: arc_swap::ArcSwap<Vec<String>>,
     /// Scale-to-zero: runtime construction instant — the anchor of
     /// `last_activity_ms`.
     born: Instant,
@@ -243,6 +247,7 @@ impl TenantRuntime {
             ),
             attributed_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
             excluded_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
+            degraded_do_classes: arc_swap::ArcSwap::from_pointee(Vec::new()),
             born: Instant::now(),
             activity_seq: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(0),
@@ -414,6 +419,16 @@ impl TenantRuntime {
     /// Publish the exclusion set installed with the latest generation.
     pub fn set_excluded_workers(&self, ids: Vec<String>) {
         self.excluded_workers.store(Arc::new(ids));
+    }
+
+    /// DO class keys left out of the serving generation.
+    pub fn degraded_do_classes(&self) -> Vec<String> {
+        self.degraded_do_classes.load().as_ref().clone()
+    }
+
+    /// Publish the left-out DO class set of the latest generation.
+    pub fn set_degraded_do_classes(&self, keys: Vec<String>) {
+        self.degraded_do_classes.store(Arc::new(keys));
     }
 
     /// MIG-4: union of attributed + excluded ids — the "named" set a
