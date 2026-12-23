@@ -160,7 +160,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of do-snapshot` | `--class <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of doctor` | `--env <value>` `--json` `--root <value>` `--strict` | `--json` |
 | `of durable-objects delete` (destructive) | `--class <value>` `--profile <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
-| `of durable-objects export` | `--class <value>` `--dry-run` `--force` `--id <value>` `--json` `--name <value>` `--output <value>` `--profile <value>` `--timeout-ms <value>` (default: `600000`) `--worker <value>` | `--json` |
+| `of durable-objects export` | `--class <value>` `--dry-run` `--id <value>` `--json` `--name <value>` `--output <value>` `--profile <value>` `--timeout-ms <value>` (default: `600000`) `--worker <value>` | `--json` |
 | `of durable-objects instances` | `--json` `--profile <value>` | `--json` |
 | `of durable-objects list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
 | `of durable-objects rename` (destructive) | `--from <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
@@ -885,8 +885,8 @@ server-minted storage key, queues a read-only cell operation, and returns a
 digest-checked artifact; the CLI verifies the digest, folds an optional SQLite
 journal sidecar into the reconstructed image, validates SQLite integrity, and
 only then renames the result into `--output`. Without `--output`, the command
-writes `<name-or-id>.sqlite` in the current directory. Existing output files
-are never replaced unless `--force` is passed; replacement is atomic.
+writes `<name-or-id>.sqlite` in the current directory and refuses to replace
+an existing file; an explicit `--output` path may be replaced atomically.
 `--dry-run` performs no export and prints the resolved cell, namespace key and
 object stem. An incomplete export still exits 0: scripts must inspect the
 `incomplete` field in `--json` output rather than inferring freshness from the

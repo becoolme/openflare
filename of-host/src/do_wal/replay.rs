@@ -12,6 +12,7 @@ use of_sql::seg::{self, SegFrame, Segment};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 // ---------- errors ----------
 
@@ -25,6 +26,15 @@ pub enum WalErr {
     Seg(#[from] seg::SegError),
     #[error("integrity: {0}")]
     Integrity(String),
+    #[error("replay deadline exceeded")]
+    Deadline,
+}
+
+fn check_replay_deadline(deadline: Option<Instant>) -> Result<(), WalErr> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(WalErr::Deadline);
+    }
+    Ok(())
 }
 
 // ---------- reports ----------
@@ -190,7 +200,9 @@ fn scan_stem_chain(
     replay_max_bytes: u64,
     total_bytes: &mut u64,
     tenant: &str,
+    deadline: Option<Instant>,
 ) -> Result<StemChain, WalErr> {
+    check_replay_deadline(deadline)?;
     // RV-R28 #3: the chain listing is scoped to THIS stem's own
     // `{stem}/{epoch}/{seq}/` prefix -- bounded by that chain's
     // segment count, never the whole class's key space.
@@ -241,6 +253,7 @@ fn scan_stem_chain(
             out.corrupt += 1;
             break;
         }
+        check_replay_deadline(deadline)?;
         let Some(obj) = of_objstore::block_on_store(store.get(&e.key)).map_err(WalErr::Store)?
         else {
             if later(ei) {
@@ -483,6 +496,7 @@ pub fn replay_stem(
     baseline: &SnapRef,
     writer_epoch: u64,
     replay_max_bytes: u64,
+    deadline: Option<Instant>,
     tenant: &str,
 ) -> Result<StemReplay, WalErr> {
     let mut out = StemReplay::default();
@@ -502,6 +516,7 @@ pub fn replay_stem(
         replay_max_bytes,
         &mut total_bytes,
         tenant,
+        deadline,
     )?;
     out.listed = scan.listed;
     let scan_stop = if scan.capped > 0 {
@@ -518,6 +533,7 @@ pub fn replay_stem(
     }
     out.stop = scan_stop;
     out.incomplete = scan_stop.is_some();
+    check_replay_deadline(deadline)?;
     let Some((image_frame, image_end)) =
         read_image_anchor(store, class_key, stem, writer_epoch, baseline.seq, tenant)?
     else {
@@ -540,6 +556,7 @@ pub fn replay_stem(
         }
         ChainCut::Commit { frame, lsn, .. } => {
             out.frames_applied = frames.len();
+            check_replay_deadline(deadline)?;
             apply_frames_to_image(staged_db, stem, writer_epoch, scan.page_size, frames)?;
             out.replayed_through_lsn = Some(lsn);
             out.last_commit_frame = Some(frame);
@@ -676,6 +693,7 @@ pub fn replay_for_restore(
             replay_max_bytes,
             &mut total_bytes,
             tenant,
+            None,
         )?;
         // Loss visibility: listed-but-unadopted segments for THIS
         // stem. Interior-corrupt and capped segs count separately,

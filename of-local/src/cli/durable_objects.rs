@@ -13,7 +13,7 @@ pub async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
         _ => false,
     };
     if !arity_ok {
-        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|export --worker <worker> --class <class> (--name <objectName>|--id <objectId>) [--output <file>] [--force]|stats <class>|instances <class> [--profile <name>]".into());
+        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|export --worker <worker> --class <class> (--name <objectName>|--id <objectId>) [--output <file>]|stats <class>|instances <class> [--profile <name>]".into());
     }
     if action == "export" {
         return crate::cli::do_export::cmd_durable_objects_export(args).await;

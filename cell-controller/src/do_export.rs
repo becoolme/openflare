@@ -363,18 +363,40 @@ impl DoExportExecutor {
             if header_bytes > MAX_EXPORT_ARTIFACT_BYTES {
                 return Err(("host artifact exceeds the byte cap".to_string(), false));
             }
-            let incomplete = headers
+            let incomplete = match headers
                 .get(snapshot_protocol::do_export::EXPORT_INCOMPLETE_HEADER)
                 .and_then(|v| v.to_str().ok())
-                .map(|v| v == "true")
-                .ok_or_else(|| ("host missing incomplete header".to_string(), false))?;
+            {
+                Some("true") => true,
+                Some("false") => false,
+                Some(_) => {
+                    return Err(("host returned invalid incomplete header".to_string(), false))
+                }
+                None => return Err(("host missing incomplete header".to_string(), false)),
+            };
             let stop = headers
                 .get(snapshot_protocol::do_export::EXPORT_STOP_HEADER)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("none")
-                .chars()
-                .take(80)
-                .collect::<String>();
+                .unwrap_or("none");
+            if !matches!(
+                stop,
+                "none"
+                    | "chain_truncated"
+                    | "chain_corrupt"
+                    | "replay_cap"
+                    | "anchor_missing"
+                    | "chain_starts_above_image"
+                    | "chain_short_of_image_end"
+            ) {
+                return Err(("host returned invalid stop header".to_string(), false));
+            }
+            let stop = stop.to_string();
+            if incomplete != (stop != "none") {
+                return Err((
+                    "host incomplete/stop provenance mismatch".to_string(),
+                    false,
+                ));
+            }
             let snapshot_epoch = Self::parse_u64_header(
                 &headers,
                 snapshot_protocol::do_export::EXPORT_SNAPSHOT_EPOCH_HEADER,
@@ -385,10 +407,22 @@ impl DoExportExecutor {
                 snapshot_protocol::do_export::EXPORT_SNAPSHOT_SEQ_HEADER,
             )
             .map_err(|e| (e, false))?;
-            let replayed_through_lsn = headers
-                .get(snapshot_protocol::do_export::EXPORT_REPLAYED_LSN_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
+            let replayed_through_lsn =
+                match headers.get(snapshot_protocol::do_export::EXPORT_REPLAYED_LSN_HEADER) {
+                    None => None,
+                    Some(value) => Some(
+                        value
+                            .to_str()
+                            .ok()
+                            .and_then(|v| v.parse::<u64>().ok())
+                            .ok_or_else(|| {
+                                (
+                                    "host returned invalid replayed lsn header".to_string(),
+                                    false,
+                                )
+                            })?,
+                    ),
+                };
             let spool = TempSpool::create(op_id).map_err(|e| (e, false))?;
             let (sha256, bytes) = crate::d1ops::stream_response_to_file(
                 resp,

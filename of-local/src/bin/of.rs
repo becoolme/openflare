@@ -249,7 +249,7 @@ USAGE:
   of durable-objects delete --worker <name> --class <class> [--profile <name>]
   of durable-objects stats <class> [--profile <name>] [--json]
   of durable-objects instances <class> [--profile <name>] [--json]
-  of durable-objects export --worker <name> --class <class> (--name <objectName>|--id <objectId>) [--output <file>] [--timeout-ms <n>] [--dry-run] [--force] [--profile <name>] [--json]
+  of durable-objects export --worker <name> --class <class> (--name <objectName>|--id <objectId>) [--output <file>] [--timeout-ms <n>] [--dry-run] [--profile <name>] [--json]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]

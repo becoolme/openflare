@@ -152,7 +152,7 @@ fn output_is_available(path: &Path, must_not_exist: bool) -> Result<(), String> 
     }
     if must_not_exist && std::fs::symlink_metadata(path).is_ok() {
         return Err(format!(
-            "output file {} already exists; pass --force or choose another output path",
+            "output file {} already exists; choose another output path or name it explicitly with --output",
             path.display()
         ));
     }
@@ -165,6 +165,36 @@ fn output_is_available(path: &Path, must_not_exist: bool) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+fn write_bytes_sync(path: &Path, bytes: &[u8], create_new: bool) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    if create_new {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync {}: {e}", path.display()))
+}
+
+fn sync_output_parent(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("sync output directory {}: {e}", parent.display()))
 }
 
 struct TempOutput {
@@ -220,11 +250,15 @@ impl TempOutput {
                     self.final_path.display()
                 )
             })?;
+            // The hard-link commit has already succeeded. Losing the
+            // temporary unlink race must not misreport a committed output as
+            // failed; Drop retries the same cleanup.
+            let _ = std::fs::remove_file(&self.path);
         } else {
             std::fs::rename(&self.path, &self.final_path)
                 .map_err(|e| format!("move export into {}: {e}", self.final_path.display()))?;
         }
-        Ok(())
+        sync_output_parent(&self.final_path)
     }
 }
 
@@ -289,11 +323,9 @@ fn materialize_export(
     let wal_path = PathBuf::from(format!("{}-wal", temp.path.display()));
     let shm_path = PathBuf::from(format!("{}-shm", temp.path.display()));
     let write_result = (|| {
-        std::fs::write(&temp.path, main)
-            .map_err(|e| format!("write temporary export file: {e}"))?;
+        write_bytes_sync(&temp.path, main, false)?;
         if let Some(wal) = wal {
-            std::fs::write(&wal_path, wal)
-                .map_err(|e| format!("write temporary export WAL file: {e}"))?;
+            write_bytes_sync(&wal_path, wal, true)?;
             let folded = of_sql::wal::fold_journal_into_single_file(&temp.path)
                 .map_err(|e| format!("export sqlite journal fold: {e}"))?;
             let _ = std::fs::remove_file(&wal_path);
@@ -500,8 +532,7 @@ async fn durable_objects_export_with_client(
         .map(str::to_string)
         .unwrap_or_else(|| default_output_name(&selector));
     let out_path = PathBuf::from(&output_text);
-    let overwrite = args.iter().any(|arg| arg == "--force");
-    let output_must_not_exist = !overwrite;
+    let output_must_not_exist = explicit_output.is_none();
     if !dry_run {
         output_is_available(&out_path, output_must_not_exist)?;
     }
@@ -693,6 +724,14 @@ mod tests {
             std::fs::read(&out).unwrap(),
             std::fs::read(&final_db).unwrap()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]
