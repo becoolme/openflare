@@ -28,6 +28,11 @@ fn unknown_flags_are_rejected_with_the_offending_token_and_suggestion() {
             Some("did you mean '--bucket'?"),
         ),
         (&["containers", "list", "--bogus"], "--bogus", None),
+        (
+            &["features", "disable", "queues", "--tem", "t"],
+            "--tem",
+            Some("did you mean '--team'?"),
+        ),
         (&["versions", "prune", "--bogus"], "--bogus", None),
     ];
     for (case, token, suggestion) in cases {
@@ -119,6 +124,11 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
             &["queues", "consumer", "htp", "add", "queue"],
             "unknown queues consumer subcommand 'htp' \u{2014} did you mean 'http'?",
             "valid queues consumer subcommands: http",
+        ),
+        (
+            &["features", "enabel", "queues"],
+            "unknown features subcommand 'enabel' \u{2014} did you mean 'enable'?",
+            "valid features subcommands: list, impact, enable, disable, reset",
         ),
         (
             &["vectorize", "lst"],

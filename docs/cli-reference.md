@@ -166,6 +166,11 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of durable-objects rename` (destructive) | `--from <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
 | `of durable-objects stats` | `--json` `--profile <value>` | `--json` |
 | `of durable-objects transfer` (destructive) | `--from <value>` `--from-script <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of features disable` | `--json` `--profile <value>` `--scope <team\|instance>` `--team <value>` | `--json` |
+| `of features enable` | `--json` `--profile <value>` `--scope <team\|instance>` `--team <value>` | `--json` |
+| `of features impact` | `--json` `--profile <value>` `--scope <team\|instance>` `--team <value>` | `--json` |
+| `of features list` | `--json` `--profile <value>` `--scope <team\|instance>` `--team <value>` | `--json` |
+| `of features reset` | `--json` `--profile <value>` `--scope <team\|instance>` `--team <value>` | `--json` |
 | `of flagship delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
 | `of flagship get` | `--json` `--profile <value>` | `--json` |
 | `of flagship list` | `--json` `--profile <value>` | `--json` |
@@ -352,6 +357,50 @@ Once logged in, every control-plane command — `of deploy`, `of secret`,
 One-off overrides still win: `of deploy --root <dir>` stays standalone
 and `of deploy --url <mgmt> --token-file <p>` keeps its standalone
 remote meaning.
+
+## Control-plane features
+
+`of features` reads and switches entries of the control plane's feature
+registry (optional products such as Apps or Browser Run, and hideable core
+primitives such as Queues, Hyperdrive, Workflows, Durable Objects, R2 public
+access and D1 time travel). Hiding a feature removes its console navigation,
+pages, management API routes and feature-owned background work; it never
+stops deployed Workers or deletes existing resources.
+
+```sh
+of features list                          # the profile's team
+of features list --scope instance         # the installation (master admin token)
+of features impact queues                 # what turning it off would affect
+of features disable queues --team team-a  # hide Queues for one team
+of features reset queues --team team-a    # follow the installation again
+of features enable browserRun --scope instance   # installation-only feature
+```
+
+- **Scope.** The default scope is the team of the selected profile;
+  `--team <team-id>` names another team. `--scope instance` targets the
+  installation and cannot be combined with `--team`.
+- **Who can write.** Installation writes need the master admin token. Team
+  writes need the team owner role with the member credential, or the master
+  admin token; personal member API keys are refused. Other team members see
+  only each feature's on/off state, and `list` shows the narrower view.
+- **Instance ceiling.** A team can turn off a feature the installation
+  allows. It can opt into a beta or labs feature only when the installation
+  has turned it on; the installation turning a feature off always wins, and
+  the plane answers `OF_FEATURE_UNAVAILABLE`.
+- **Compare-and-swap.** Each write reads the feature's current revision and
+  sends it back. A concurrent change answers `OF_FEATURE_CONFLICT` and nothing
+  is written; run the command again.
+- **Step-up.** When the installation's step-up policy protects
+  `teams.features.update` or `system.features.update`, a member credential
+  cannot complete the second-factor check from the CLI; change the feature in
+  the console instead.
+- **Team-scoped features.** Only features registered with the team scope
+  (today the six core primitives above) appear in a team list and accept team
+  writes; every other feature is installation-only.
+- `reset` clears the override (`enabled: null`), so the feature follows its
+  registry default again; inside a team that applies only while the
+  installation has the feature on. `--json` prints the plane's response
+  unchanged.
 
 ## Control-plane deploy target resolution
 
