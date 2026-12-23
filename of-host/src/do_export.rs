@@ -370,17 +370,17 @@ fn export_staged(
     // 3. Adopt the one stem's uploaded chain through the same chain scanner
     // and invariants as restore. Final/mismatched baselines intentionally
     // adopt nothing; the staged image is already their complete state.
-    let replay = match crate::do_wal::replay_stem(
+    let replay = match crate::do_wal::replay_stem(crate::do_wal::StemReplayJob {
         store,
-        &scope.class_key,
+        class_key: &scope.class_key,
         stem,
-        &reconstructed_db,
-        snap,
+        staged_db: &reconstructed_db,
+        baseline: snap,
         writer_epoch,
         replay_max_bytes,
         deadline,
-        &scope.tenant,
-    ) {
+        tenant: &scope.tenant,
+    }) {
         Err(WalErr::Deadline) => return Err(ExportError::Timeout),
         outcome => outcome?,
     };

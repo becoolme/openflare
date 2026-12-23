@@ -186,22 +186,33 @@ struct StemChain {
     cap_at: Option<(u64, u64)>,
 }
 
+struct ChainScanCtx<'a> {
+    store: &'a Arc<dyn ObjectStore>,
+    class_key: &'a str,
+    stem: &'a str,
+    writer_epoch: u64,
+    snap_seq: u64,
+    replay_max_bytes: u64,
+    tenant: &'a str,
+}
+
 /// List, decode and chain-verify every contiguous segment of one stem at
 /// `{writer_epoch}/{snap_seq}`. `total_bytes` is cumulative across stems in
 /// the restore path and is advanced exactly like the pre-refactor scanner:
 /// bytes of successfully decoded segments count even when a later segment
 /// rejects that stem.
 fn scan_stem_chain(
-    store: &Arc<dyn ObjectStore>,
-    class_key: &str,
-    stem: &str,
-    writer_epoch: u64,
-    snap_seq: u64,
-    replay_max_bytes: u64,
+    ctx: &ChainScanCtx<'_>,
     total_bytes: &mut u64,
-    tenant: &str,
     deadline: Option<Instant>,
 ) -> Result<StemChain, WalErr> {
+    let store = ctx.store;
+    let class_key = ctx.class_key;
+    let stem = ctx.stem;
+    let writer_epoch = ctx.writer_epoch;
+    let snap_seq = ctx.snap_seq;
+    let replay_max_bytes = ctx.replay_max_bytes;
+    let tenant = ctx.tenant;
     check_replay_deadline(deadline)?;
     // RV-R28 #3: the chain listing is scoped to THIS stem's own
     // `{stem}/{epoch}/{seq}/` prefix -- bounded by that chain's
@@ -488,17 +499,39 @@ fn apply_frames_to_image(
 ///
 /// `replay_max_bytes` is a hard decoding bound. A cap stop still exports
 /// the decodable committed prefix, marked incomplete.
-pub fn replay_stem(
-    store: &Arc<dyn ObjectStore>,
-    class_key: &str,
-    stem: &str,
-    staged_db: &Path,
-    baseline: &SnapRef,
-    writer_epoch: u64,
-    replay_max_bytes: u64,
-    deadline: Option<Instant>,
-    tenant: &str,
-) -> Result<StemReplay, WalErr> {
+pub struct StemReplayJob<'a> {
+    /// Object store holding the uploaded WAL chain and image anchor.
+    pub store: &'a Arc<dyn ObjectStore>,
+    /// Placement class key that namespaces the stem.
+    pub class_key: &'a str,
+    /// Single object stem to replay.
+    pub stem: &'a str,
+    /// Staged image receiving the committed WAL frames.
+    pub staged_db: &'a Path,
+    /// Baseline placement record the chain must belong to.
+    pub baseline: &'a SnapRef,
+    /// Epoch of the writer whose segments are adoptable.
+    pub writer_epoch: u64,
+    /// Hard bound on decoded frame bytes.
+    pub replay_max_bytes: u64,
+    /// Optional export deadline.
+    pub deadline: Option<Instant>,
+    /// Tenant label used in logs and metrics.
+    pub tenant: &'a str,
+}
+
+pub fn replay_stem(job: StemReplayJob<'_>) -> Result<StemReplay, WalErr> {
+    let StemReplayJob {
+        store,
+        class_key,
+        stem,
+        staged_db,
+        baseline,
+        writer_epoch,
+        replay_max_bytes,
+        deadline,
+        tenant,
+    } = job;
     let mut out = StemReplay::default();
     // I1: segments are adoptable only on top of a baseline the LAST
     // writer committed itself -- and a Final image is already complete.
@@ -508,14 +541,16 @@ pub fn replay_stem(
     }
     let mut total_bytes = 0u64;
     let scan = scan_stem_chain(
-        store,
-        class_key,
-        stem,
-        writer_epoch,
-        baseline.seq,
-        replay_max_bytes,
+        &ChainScanCtx {
+            store,
+            class_key,
+            stem,
+            writer_epoch,
+            snap_seq: baseline.seq,
+            replay_max_bytes,
+            tenant,
+        },
         &mut total_bytes,
-        tenant,
         deadline,
     )?;
     out.listed = scan.listed;
@@ -685,14 +720,16 @@ pub fn replay_for_restore(
             continue;
         }
         let scan = scan_stem_chain(
-            store,
-            class_key,
-            stem,
-            writer_epoch,
-            snap_seq,
-            replay_max_bytes,
+            &ChainScanCtx {
+                store,
+                class_key,
+                stem,
+                writer_epoch,
+                snap_seq,
+                replay_max_bytes,
+                tenant,
+            },
             &mut total_bytes,
-            tenant,
             None,
         )?;
         // Loss visibility: listed-but-unadopted segments for THIS

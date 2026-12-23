@@ -59,7 +59,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod replay;
-pub use replay::{replay_for_restore, replay_stem, ReplayReport, StemReplay, StemStop, WalErr};
+pub use replay::{
+    replay_for_restore, replay_stem, ReplayReport, StemReplay, StemReplayJob, StemStop, WalErr,
+};
 
 // ---------- config ----------
 

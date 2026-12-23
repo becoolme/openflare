@@ -588,7 +588,7 @@ async fn durable_objects_export_with_client(
         .and_then(|v| v.as_str())
         .ok_or("plane export response has no opId")?;
     let spinner = start_export_spinner(!json_mode && std::io::stderr().is_terminal());
-    let result = wait_export_op(&client, &cell, op_id, timeout_ms).await;
+    let result = wait_export_op(client, cell, op_id, timeout_ms).await;
     stop_export_spinner(spinner).await;
     let result = result?;
     let export = parse_export_result(&result)?;
@@ -640,7 +640,7 @@ async fn durable_objects_export_with_client(
     if export.incomplete {
         eprintln!(
             "warning: export is incomplete ({})",
-            &crate::terminal_text::sanitize_terminal_text(
+            crate::terminal_text::sanitize_terminal_text(
                 export.stop.as_deref().unwrap_or("unknown stop")
             )
         );
