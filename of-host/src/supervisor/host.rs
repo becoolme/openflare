@@ -161,6 +161,23 @@ pub trait TenantAssembler: Send + Sync {
         self.assemble(tenant, revision, generation)
     }
 
+    /// Render one generation that launches without the DO classes in
+    /// `unavailable` (class unique keys): their bindings become
+    /// stand-ins that reject every call as retryable. An assembler that
+    /// cannot render stand-ins refuses, and the launch fails closed.
+    fn assemble_degraded(
+        &self,
+        _tenant: &snapshot_protocol::compute_desired::TenantDesired,
+        _revision: u64,
+        _generation: u64,
+        _unavailable: &std::collections::BTreeSet<String>,
+    ) -> Result<TenantLaunchSpec, crate::assemble::AssembleError> {
+        Err(crate::assemble::AssembleError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this assembler cannot launch without a DO class",
+        )))
+    }
+
     /// RV-R53.5: bounded asset-store mark-and-sweep. `keep` maps
     /// tenant → manifest digests still referenced by desired state.
     /// Default no-op (None) for assemblers without an asset store.

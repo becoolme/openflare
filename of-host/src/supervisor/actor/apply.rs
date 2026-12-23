@@ -281,6 +281,7 @@ impl Actor {
             .is_some_and(|s| s.config_digest != digest)
         {
             self.excluded.clear();
+            self.degraded_do.clear();
             self.attributed.clear();
             self.runtime.set_excluded_workers(Vec::new());
             self.runtime.set_attributed_workers(Vec::new());

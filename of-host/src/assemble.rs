@@ -32,7 +32,7 @@ use crate::supervisor::TenantAssembler;
 use of_config::{render_tenant_config, EmbedKind, RuntimeParams, TenantRenderInput, VersionBundle};
 use snapshot_protocol::compute_desired::TenantDesired;
 use snapshot_protocol::traffic_split::traffic_split_origin;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -600,7 +600,18 @@ impl TenantAssembler for Assembler {
         let inputs = self.inputs.load().inspect_err(|_| {
             crate::metrics::registry().inc("of_host_render_inputs_unavailable", &[], 1.0);
         })?;
-        self.assemble_with_loaded_inputs(tenant, revision, generation, &inputs)
+        self.assemble_with_loaded_inputs(tenant, revision, generation, &inputs, &BTreeSet::new())
+    }
+
+    fn assemble_degraded(
+        &self,
+        tenant: &TenantDesired,
+        revision: u64,
+        generation: u64,
+        unavailable: &BTreeSet<String>,
+    ) -> Result<TenantLaunchSpec, AssembleError> {
+        let inputs = self.inputs.load()?;
+        self.assemble_with_loaded_inputs(tenant, revision, generation, &inputs, unavailable)
     }
 
     fn assemble_with_inputs(
@@ -610,7 +621,7 @@ impl TenantAssembler for Assembler {
         generation: u64,
         inputs: &RenderInputs,
     ) -> Result<TenantLaunchSpec, AssembleError> {
-        self.assemble_with_loaded_inputs(tenant, revision, generation, inputs)
+        self.assemble_with_loaded_inputs(tenant, revision, generation, inputs, &BTreeSet::new())
     }
 }
 
@@ -625,6 +636,7 @@ impl Assembler {
         revision: u64,
         generation: u64,
         inputs: &RenderInputs,
+        unavailable: &BTreeSet<String>,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         if tenant.workers.is_empty() {
             return Err(AssembleError::Io(io::Error::new(
@@ -637,7 +649,8 @@ impl Assembler {
         let gen_dir = self.work_root.join(&seg).join(format!("gen-{generation}"));
         of_securefs::ensure_secure_dir(&gen_dir).map_err(AssembleError::Io)?;
 
-        let built = self.assemble_after_dir(tenant, revision, generation, &gen_dir, &inputs);
+        let built =
+            self.assemble_after_dir(tenant, revision, generation, &gen_dir, &inputs, unavailable);
         match built {
             Ok(spec) => Ok(spec),
             Err(error) => {
@@ -659,6 +672,7 @@ impl Assembler {
         generation: u64,
         gen_dir: &std::path::Path,
         inputs: &RenderInputs,
+        unavailable: &BTreeSet<String>,
     ) -> Result<TenantLaunchSpec, AssembleError> {
         // Per-worker quotas: a cell whose workerd has no `limits`
         // enforcement must never host a tenant that declared one. The
@@ -700,14 +714,26 @@ impl Assembler {
             EmitMode::StubJson => {
                 self.assemble_stub(expanded_tenant, generation, gen_dir, inputs)?
             }
-            EmitMode::Capnp { params } => self.assemble_capnp(
-                expanded_tenant,
-                revision,
-                params,
-                generation,
-                gen_dir,
-                inputs,
-            )?,
+            EmitMode::Capnp { params } => {
+                let degraded;
+                let params = if unavailable.is_empty() {
+                    params
+                } else {
+                    degraded = RuntimeParams {
+                        unavailable_do_classes: unavailable.clone(),
+                        ..params.clone()
+                    };
+                    &degraded
+                };
+                self.assemble_capnp(
+                    expanded_tenant,
+                    revision,
+                    params,
+                    generation,
+                    gen_dir,
+                    inputs,
+                )?
+            }
         };
         // Spec digest: semantic fingerprint of the tenant fragment +
         // params + FRESH inputs, generation-path independent. `inputs`

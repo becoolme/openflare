@@ -81,6 +81,16 @@ impl Actor {
         &self,
         desired: &TenantLaunchSpec,
     ) -> Option<Result<Box<TenantLaunchSpec>, crate::assemble::AssembleError>> {
+        self.reassemble_without(desired, &self.degraded_do)
+    }
+
+    /// [`Self::reassemble_fresh`] launching without the DO classes in
+    /// `degraded` instead of the recorded `degraded_do`.
+    pub(super) fn reassemble_without(
+        &self,
+        desired: &TenantLaunchSpec,
+        degraded: &std::collections::BTreeSet<String>,
+    ) -> Option<Result<Box<TenantLaunchSpec>, crate::assemble::AssembleError>> {
         let asm = self.deps.assembler.as_ref()?;
         let rl = desired.relaunch.as_ref()?;
         let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -90,14 +100,16 @@ impl Actor {
         let tenant = crate::exclusion::filtered_tenant(&rl.tenant, &self.excluded)
             .unwrap_or_else(|| rl.tenant.clone());
         Some(
-            off_worker(|| asm.assemble(&tenant, rl.revision, gen)).map(|mut s| {
-                if !self.excluded.is_empty() {
-                    s.config_digest = desired.config_digest.clone();
-                }
-                // Only the converger sets this; the next restart needs it.
-                s.relaunch = desired.relaunch.clone();
-                Box::new(s)
-            }),
+            off_worker(|| assemble_without(asm.as_ref(), &tenant, rl.revision, gen, degraded)).map(
+                |mut s| {
+                    if !self.excluded.is_empty() || !degraded.is_empty() {
+                        s.config_digest = desired.config_digest.clone();
+                    }
+                    // Only the converger sets this; the next restart needs it.
+                    s.relaunch = desired.relaunch.clone();
+                    Box::new(s)
+                },
+            ),
         )
     }
 
@@ -127,6 +139,22 @@ impl Actor {
             let _ = std::fs::remove_dir_all(&fresh.work_dir);
         }
         started
+    }
+}
+
+/// One rebuild of `tenant`: the DO classes in `degraded` render as
+/// stand-ins until a full generation is back.
+pub(super) fn assemble_without(
+    asm: &dyn TenantAssembler,
+    tenant: &snapshot_protocol::compute_desired::TenantDesired,
+    revision: u64,
+    gen: u64,
+    degraded: &std::collections::BTreeSet<String>,
+) -> Result<TenantLaunchSpec, crate::assemble::AssembleError> {
+    if degraded.is_empty() {
+        asm.assemble(tenant, revision, gen)
+    } else {
+        asm.assemble_degraded(tenant, revision, gen, degraded)
     }
 }
 

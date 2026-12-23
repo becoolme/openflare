@@ -1581,6 +1581,21 @@ fn rollback_partial_claims(
 /// Try-lock (never blocking) keeps a re-entrant or racing call from
 /// deadlocking or extending the switch hold behind another run.
 pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
+    run_degrading(deps, inputs, &[], &mut |_| false)
+}
+
+/// [`run`], except that a phase-1 failure of an input marked in
+/// `degradable` neither aborts its siblings nor, by itself, the launch.
+/// When every failure is on such an input, `accept` gets their indices;
+/// if it returns true, phase 2 claims the rest and the launch goes
+/// ahead without them. Their outcomes keep the error, and any lease
+/// they took, for the caller to release.
+pub fn run_degrading(
+    deps: &PipeDeps<'_>,
+    inputs: &[PipeIn],
+    degradable: &[bool],
+    accept: &mut dyn FnMut(&[usize]) -> bool,
+) -> Vec<PipeOutcome> {
     let n = inputs.len();
     if n == 0 {
         return Vec::new();
@@ -1636,19 +1651,41 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     // the flag before every op and skip instead of starting new
     // acquire/download work (fail-fast, never a partial launch).
     let abort = Abort::new();
-    let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| phase_one_guard(deps, &inputs[i], &abort));
+    let may_degrade = |i: usize| degradable.get(i).copied().unwrap_or(false);
+    let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| {
+        if may_degrade(i) {
+            phase_one_guard(deps, &inputs[i], &abort.contained())
+        } else {
+            phase_one_guard(deps, &inputs[i], &abort)
+        }
+    });
+    let failed =
+        |p1: &[Phase1Out]| -> Vec<usize> { (0..n).filter(|&i| p1[i].result.is_err()).collect() };
     // A long restore unit can outlive the leases taken before it; the
     // claim and the launch must not run on a lease already due.
-    if p1.iter().all(|o| o.result.is_ok()) {
+    if failed(&p1).into_iter().all(may_degrade) {
         refresh_due_leases(deps, inputs, &mut p1, k, &abort);
     }
-    let all_ok = p1.iter().all(|o| o.result.is_ok());
-    // WAL1 invariant: no writer-epoch claim until EVERY class's
-    // acquire+handoff+restore succeeded — a failed launch never
-    // advances `writer_epoch`. Phase 2 is skipped wholesale on any
-    // phase-1 failure.
-    let p2: Vec<Phase2Out> = if all_ok {
-        fan_out(n, k, |i| phase_two_guard(deps, &inputs[i], &p1[i], &abort))
+    let failed = failed(&p1);
+    // WAL1 invariant: no writer-epoch claim for a class until every
+    // class this launch opens finished acquire+handoff+restore — a
+    // failed launch never advances `writer_epoch`. Phase 2 is skipped
+    // wholesale on any phase-1 failure the caller does not launch
+    // without. No phase-1 work is in flight any more, so a degradable
+    // failure's renew verdict is cleared before the claims gate on it.
+    let launch: Vec<bool> = if failed.is_empty() {
+        vec![true; n]
+    } else if failed.iter().copied().all(may_degrade) && accept(&failed) {
+        abort.store(false, Ordering::SeqCst);
+        p1.iter().map(|o| o.result.is_ok()).collect()
+    } else {
+        vec![false; n]
+    };
+    let p2: Vec<Phase2Out> = if launch.contains(&true) {
+        fan_out(n, k, |i| match launch[i] {
+            true => phase_two_guard(deps, &inputs[i], &p1[i], &abort),
+            false => Phase2Out::plain(0),
+        })
     } else {
         Vec::new()
     };
@@ -1669,16 +1706,16 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
         .iter()
         .zip(p1)
         .map(|(input, o1)| {
-            let result = match (o1.result, all_ok) {
+            // Phase 2 ran for all n slots or for none; a slot it did
+            // not launch is `plain(0)`.
+            let o2 = p2.next();
+            let result = match (o1.result, o2) {
                 (Err(e), _) => Err(e),
-                (Ok(()), true) => match p2.next().expect("phase2 slot").result {
-                    Ok(seq_label) => Ok(PipeOk { seq_label }),
-                    Err(e) => Err(e),
-                },
+                (Ok(()), Some(o2)) => o2.result.map(|seq_label| PipeOk { seq_label }),
                 // Phase 2 skipped wholesale — this class's phase-1
                 // lease is still reported via `acquired` so the
                 // partial set releases exactly like the serial path.
-                (Ok(()), false) => Ok(PipeOk { seq_label: 0 }),
+                (Ok(()), None) => Ok(PipeOk { seq_label: 0 }),
             };
             PipeOutcome {
                 scope: input.scope.clone(),
@@ -1723,6 +1760,7 @@ mod tests {
     use super::*;
 
     mod budget;
+    mod degrade;
     mod redeploy;
 
     use crate::do_placement::PlacementScope;

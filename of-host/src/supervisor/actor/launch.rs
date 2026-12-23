@@ -803,20 +803,21 @@ impl Actor {
         // MIG-4/MIG-9: initial attempt = the full desired, or the
         // reduced re-assembly when exclusions are already recorded
         // (identical to the old launch_attempt_spec prelude).
-        let attempt: Box<TenantLaunchSpec> = if self.excluded.is_empty() {
-            Box::new((*desired_spec).clone())
-        } else {
-            match self.assemble_excluded(&desired_spec) {
-                Ok(spec) => spec,
-                Err(why) => {
-                    self.on_launch_failed(SpawnFailure {
-                        reason: "assemble",
-                        detail: Some(why),
-                    });
-                    return;
+        let attempt: Box<TenantLaunchSpec> =
+            if self.excluded.is_empty() && self.degraded_do.is_empty() {
+                Box::new((*desired_spec).clone())
+            } else {
+                match self.assemble_excluded(&desired_spec) {
+                    Ok(spec) => spec,
+                    Err(why) => {
+                        self.on_launch_failed(SpawnFailure {
+                            reason: "assemble",
+                            detail: Some(why),
+                        });
+                        return;
+                    }
                 }
-            }
-        };
+            };
         self.preflight_or_launch(attempt, desired_spec);
     }
 

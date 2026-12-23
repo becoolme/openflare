@@ -94,6 +94,9 @@ impl Actor {
                 }
             }
         }
+        // Set when DO classes are left out of this launch: the
+        // generation rebuilt without them.
+        let mut degraded_spec: Option<Box<TenantLaunchSpec>> = None;
         {
             let new_has_do = desired.do_storage.is_some();
             let old_has_do = self
@@ -261,8 +264,15 @@ impl Actor {
                 let carried_clean = std::mem::take(&mut self.carried_clean);
                 let mut forced_release: Vec<DoLeaseEntry> = Vec::new();
                 let mut inputs: Vec<crate::do_switch_pipeline::PipeIn> = Vec::new();
+                let user_classes = self.degradable_do_classes(&desired);
+                let mut degradable: Vec<bool> = Vec::new();
                 for (worker_id, keys) in &do_spec.worker_classes {
                     for class_key in keys {
+                        // Left out of this generation: no lease, no
+                        // restore; its binding is a stand-in.
+                        if self.degraded_do.contains(class_key) {
+                            continue;
+                        }
                         let scope = crate::do_placement::PlacementScope {
                             tenant: self.tenant_id.clone(),
                             worker: worker_id.clone(),
@@ -294,6 +304,7 @@ impl Actor {
                             }
                             _ => crate::do_switch_pipeline::Carry::None,
                         };
+                        degradable.push(user_classes.contains(class_key));
                         inputs.push(crate::do_switch_pipeline::PipeIn {
                             scope,
                             carry,
@@ -310,6 +321,12 @@ impl Actor {
                 }
                 let pipe_t0 = Instant::now();
                 let pipe_cfg = self.do_pipeline;
+                // A user DO class whose placement or restore failed is
+                // left out instead of holding the tenant down: the hook
+                // rebuilds the generation without it BEFORE any writer
+                // claim lands, so a failed rebuild still takes the
+                // plain fail-closed path below.
+                let mut degraded: Option<(Box<TenantLaunchSpec>, BTreeSet<String>)> = None;
                 let outcomes = {
                     let deps = crate::do_switch_pipeline::PipeDeps {
                         tenant: &self.tenant_id,
@@ -325,8 +342,48 @@ impl Actor {
                         cfg: pipe_cfg,
                         t0: pipe_t0,
                     };
-                    crate::do_switch_pipeline::run(&deps, &inputs)
+                    let mut accept = |failed: &[usize]| {
+                        let mut set = self.degraded_do.clone();
+                        set.extend(failed.iter().map(|&i| inputs[i].scope.class_key.clone()));
+                        match self.reassemble_without(&desired, &set) {
+                            Some(Ok(spec)) => {
+                                degraded = Some((spec, set));
+                                true
+                            }
+                            Some(Err(error)) => {
+                                tracing::warn!(
+                                    tenant = %self.tenant_id,
+                                    %error,
+                                    "do degraded reassembly failed; refusing to launch (fail closed)"
+                                );
+                                false
+                            }
+                            None => false,
+                        }
+                    };
+                    crate::do_switch_pipeline::run_degrading(
+                        &deps,
+                        &inputs,
+                        &degradable,
+                        &mut accept,
+                    )
                 };
+                // A claim refused after the rebuild fails the attempt
+                // closed after all: the rebuilt dir is never used.
+                if let Some((spec, set)) = degraded.take() {
+                    let claim_failed = outcomes.iter().any(|o| {
+                        o.result
+                            .as_ref()
+                            .is_err_and(|_| !set.contains(&o.scope.class_key))
+                    });
+                    if claim_failed {
+                        if !self.dir_referenced(&spec.work_dir) {
+                            let _ = std::fs::remove_dir_all(&spec.work_dir);
+                        }
+                    } else {
+                        degraded = Some((spec, set));
+                    }
+                }
                 // Fold outcomes back into the serial shape: `leases`
                 // is the held set — the partial set on failure — and
                 // `first_fail` reproduces the serial pass's verdict
@@ -335,14 +392,20 @@ impl Actor {
                 // failure is the earliest STAGE, first in spec
                 // order).
                 let mut leases: Vec<DoLeaseEntry> = Vec::new();
+                let mut left_out: Vec<DoLeaseEntry> = Vec::new();
                 let mut carried_n = 0usize;
                 for o in &outcomes {
                     if let Some(lease) = &o.acquired {
-                        leases.push(DoLeaseEntry {
+                        let entry = DoLeaseEntry {
                             scope: o.scope.clone(),
                             epoch: lease.epoch,
                             expires_at_ms: lease.expires_at_ms,
-                        });
+                        };
+                        if degraded.is_some() && o.result.is_err() {
+                            left_out.push(entry);
+                        } else {
+                            leases.push(entry);
+                        }
                         self.do_class_keys.insert(o.scope.class_key.clone());
                     }
                     if o.carried {
@@ -350,19 +413,24 @@ impl Actor {
                     }
                 }
                 let mut first_fail: Option<(usize, crate::do_switch_pipeline::FailStage)> = None;
-                for want in [
-                    crate::do_switch_pipeline::FailStage::Acquire,
-                    crate::do_switch_pipeline::FailStage::Handoff,
-                    crate::do_switch_pipeline::FailStage::Restore,
-                    crate::do_switch_pipeline::FailStage::Claim,
-                    // #439: a concurrent run holds a scope — every
-                    // outcome of the refused run carries this stage.
-                    crate::do_switch_pipeline::FailStage::Busy,
-                    // H3: sibling-skipped classes sort LAST — a real
-                    // failure always exists beside an `Aborted` and
-                    // must own `last_error`.
-                    crate::do_switch_pipeline::FailStage::Aborted,
-                ] {
+                for want in degraded
+                    .is_none()
+                    .then_some([
+                        crate::do_switch_pipeline::FailStage::Acquire,
+                        crate::do_switch_pipeline::FailStage::Handoff,
+                        crate::do_switch_pipeline::FailStage::Restore,
+                        crate::do_switch_pipeline::FailStage::Claim,
+                        // #439: a concurrent run holds a scope — every
+                        // outcome of the refused run carries this stage.
+                        crate::do_switch_pipeline::FailStage::Busy,
+                        // H3: sibling-skipped classes sort LAST — a real
+                        // failure always exists beside an `Aborted` and
+                        // must own `last_error`.
+                        crate::do_switch_pipeline::FailStage::Aborted,
+                    ])
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(pos) = outcomes
                         .iter()
                         .position(|o| o.result.as_ref().err().is_some_and(|f| f.stage() == want))
@@ -479,6 +547,9 @@ impl Actor {
                     self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                     return;
                 }
+                if let Some((_, set)) = &degraded {
+                    self.leave_out_do_classes(&outcomes, set, &left_out);
+                }
                 // All leases held — next fenced episode logs fresh.
                 self.fenced_log = (None, Duration::from_secs(5));
                 // WAL1: start tailing only AFTER claims succeed —
@@ -487,7 +558,7 @@ impl Actor {
                 if let Some(snap) = &self.deps.do_snap {
                     if let Some(wal) = &snap.wal {
                         for o in &outcomes {
-                            let Some(lease) = &o.acquired else {
+                            let (Some(lease), Ok(_)) = (&o.acquired, &o.result) else {
                                 continue;
                             };
                             // MIG-17c: reaffirm adopted a NEWER
@@ -550,6 +621,7 @@ impl Actor {
                     );
                 }
                 self.pending_do_leases = leases;
+                degraded_spec = degraded.map(|(spec, _)| spec);
             }
         }
         // MIG-13: a warm generation swaps its live config instead of
@@ -558,6 +630,9 @@ impl Actor {
         // M3-r2: consume BEFORE the retry reassembly — a reassembled
         // spec would allocate a fresh gen-<n> dir the warm process
         // never uses (a leaked dir per retry).
+        if degraded_spec.is_some() {
+            self.discard_prewarm_for_degraded();
+        }
         if let Some(ctx) = self.prewarm.take() {
             // MIG-13-r3: once the episode produces its launch attempt
             // it is spent — a failed swap's retry takes the serialized
@@ -674,7 +749,10 @@ impl Actor {
         let retry = self.attempted_once || self.prewarm_burned;
         self.attempted_once = true;
         self.spent_dir = Some(desired.work_dir.clone());
-        let fresh = retry.then(|| self.reassemble_fresh(&desired)).flatten();
+        let fresh = match degraded_spec {
+            Some(spec) => Some(Ok(spec)),
+            None => retry.then(|| self.reassemble_fresh(&desired)).flatten(),
+        };
         let spec = match fresh {
             Some(Ok(s)) => s,
             Some(Err(error)) => {
