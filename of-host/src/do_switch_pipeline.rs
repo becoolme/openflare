@@ -33,7 +33,10 @@
 //! - any failure releases every lease the pipeline took (the
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
-//!   `Budget` instead of pinning the switch hold.
+//!   `Budget` instead of pinning the switch hold. Restore units are not
+//!   charged to the wall budget (a large class's local scan has no
+//!   useful upper bound); leases that fell due meanwhile are renewed
+//!   before the claim, and a lost lease fails the launch closed.
 //!
 //! MIG-17 lease carry: classes the just-exited generation still held
 //! under the SAME worker arrive as [`Carry::Lease`] and are
@@ -73,6 +76,11 @@ pub struct PipeCfg {
     pub op_timeout: Duration,
     /// Whole-pipeline wall budget measured from `PipeDeps::t0` —
     /// checked before every op; past it, unstarted ops fail `Budget`.
+    /// Wall time during which any class's restore unit was running is
+    /// not charged: that work has its own bound (`restore_timeout`, or
+    /// none for a local dir that wins), and charging it here refused
+    /// every claim after a long local scan, so a large class could never
+    /// launch on a cold page cache.
     pub total_budget: Duration,
     /// MIG-17-r2 (B1): bound on the WHOLE restore unit (snapshot
     /// download + epoch mark + WAL replay). The download stage
@@ -287,12 +295,18 @@ fn mark_epoch_before_launch(
 }
 
 /// Total-budget gate run BEFORE an op — past `total_budget` nothing
-/// new starts (fail closed; the class never launches).
-fn budget_gate(deps: &PipeDeps<'_>, op: &'static str) -> Result<(), PipeFail> {
-    if deps.t0.elapsed() > deps.cfg.total_budget {
+/// new starts (fail closed; the class never launches). Time spent in
+/// restore units is excluded (see [`PipeCfg::total_budget`]).
+fn budget_gate(deps: &PipeDeps<'_>, abort: &Abort, op: &'static str) -> Result<(), PipeFail> {
+    let wall = deps.t0.elapsed();
+    let restoring = abort.restore_wall();
+    let charged = wall.saturating_sub(restoring);
+    if charged > deps.cfg.total_budget {
         tracing::error!(
             tenant = %deps.tenant,
             %op,
+            charged_ms = charged.as_millis() as u64,
+            restore_ms = restoring.as_millis() as u64,
             "do placement pipeline budget exhausted; refusing op (fail closed)"
         );
         return Err(PipeFail::Budget(op));
@@ -300,13 +314,77 @@ fn budget_gate(deps: &PipeDeps<'_>, op: &'static str) -> Result<(), PipeFail> {
     Ok(())
 }
 
-/// MIG-17-r2 (H3): the shared fail-fast flag. Any class's real
-/// failure — acquire/refusal, store error, budget, panic — flips it
-/// once; every class checks it before EVERY external op and skips
+/// Wall time during which at least one restore unit was in flight —
+/// the union of the units' intervals, so concurrent restores are not
+/// counted twice.
+#[derive(Default)]
+struct RestoreWall {
+    active: usize,
+    since: Option<Instant>,
+    done: Duration,
+}
+
+/// Per-run control shared by every class of one pipeline run.
+///
+/// MIG-17-r2 (H3): `dead` is the shared fail-fast flag. Any class's
+/// real failure — acquire/refusal, store error, budget, panic — flips
+/// it once; every class checks it before EVERY external op and skips
 /// with `PipeFail::Aborted` instead of starting new acquire/restore/
 /// download work after the launch is already dead. Leases already
 /// taken still ride `Phase1Out::acquired` into the unified release.
-type Abort = AtomicBool;
+///
+/// `restore` tracks restore-unit wall time for the budget gate.
+#[derive(Default)]
+struct Abort {
+    dead: AtomicBool,
+    restore: Mutex<RestoreWall>,
+}
+
+/// Marks a restore unit in flight until dropped.
+struct Restoring<'a>(&'a Abort);
+
+impl Abort {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn load(&self, order: Ordering) -> bool {
+        self.dead.load(order)
+    }
+
+    fn store(&self, v: bool, order: Ordering) {
+        self.dead.store(v, order)
+    }
+
+    fn restoring(&self) -> Restoring<'_> {
+        let mut w = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        if w.active == 0 {
+            w.since = Some(Instant::now());
+        }
+        w.active += 1;
+        Restoring(self)
+    }
+
+    fn restore_wall(&self) -> Duration {
+        let w = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        w.done
+            + w.since
+                .filter(|_| w.active > 0)
+                .map_or(Duration::ZERO, |t| t.elapsed())
+    }
+}
+
+impl Drop for Restoring<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.restore.lock().unwrap_or_else(|e| e.into_inner());
+        w.active = w.active.saturating_sub(1);
+        if w.active == 0 {
+            if let Some(t) = w.since.take() {
+                w.done += t.elapsed();
+            }
+        }
+    }
+}
 
 /// Abort+budget gate run BEFORE an op — a dead attempt starts no new
 /// work; a spent budget fails closed. Order: `Aborted` wins over
@@ -315,7 +393,7 @@ fn gate(deps: &PipeDeps<'_>, abort: &Abort, op: &'static str) -> Result<(), Pipe
     if abort.load(Ordering::SeqCst) {
         return Err(PipeFail::Aborted(op));
     }
-    budget_gate(deps, op)
+    budget_gate(deps, abort, op)
 }
 
 /// Uniform phase-1 failure: mark the attempt dead (siblings stop
@@ -405,6 +483,74 @@ fn fan_out<T: Send>(n: usize, k: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T>
         .into_iter()
         .map(|o| o.expect("fan_out slot"))
         .collect()
+}
+
+fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Renew, between the phases, every lease that already fell inside the
+/// placement's renew margin. Restore units are not charged to the total
+/// budget, so phase 1 can legitimately outlast a lease taken at its
+/// start; claiming and launching on it would hand the supervisor a
+/// writer whose lease is already at (or past) its kill deadline. A
+/// renew only succeeds while the record still names this holder at
+/// this epoch, so a takeover during the restore fails the class closed
+/// at the acquire stage and the whole attempt is released.
+fn refresh_due_leases(
+    deps: &PipeDeps<'_>,
+    inputs: &[PipeIn],
+    p1: &mut [Phase1Out],
+    k: usize,
+    abort: &Abort,
+) {
+    let margin = deps.placement.renew_margin_ms();
+    let now = wall_now_ms();
+    let due: Vec<usize> = p1
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| {
+            let l = o.acquired.as_ref()?;
+            (l.expires_at_ms < u64::MAX / 4 && now >= l.expires_at_ms.saturating_sub(margin))
+                .then_some(i)
+        })
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let scopes: Vec<(PlacementScope, PlacementEpoch)> = due
+        .iter()
+        .map(|&i| {
+            let l = p1[i].acquired.as_ref().expect("due lease");
+            (inputs[i].scope.clone(), l.epoch)
+        })
+        .collect();
+    let renewed = fan_out(scopes.len(), k.min(scopes.len()), |j| {
+        let (scope, epoch) = &scopes[j];
+        let (r, _el) = timed(deps.tenant, "renew", || deps.placement.renew(scope, *epoch));
+        r
+    });
+    for (&i, r) in due.iter().zip(renewed) {
+        match r {
+            Ok(expiry) => {
+                if let Some(l) = p1[i].acquired.as_mut() {
+                    l.expires_at_ms = expiry;
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    tenant = %deps.tenant,
+                    class = %inputs[i].scope.class_key,
+                    %e,
+                    "do lease lapsed during restore and could not be renewed; refusing to launch (fail closed)"
+                );
+                abort.store(true, Ordering::SeqCst);
+                p1[i].result = Err(PipeFail::Acquire(e));
+            }
+        }
+    }
 }
 
 /// Consume the one-shot clean-exit proof, logging and stringing a
@@ -819,6 +965,7 @@ fn phase_one(
                                 local_epoch,
                             )
                         })));
+            let _restoring = abort.restoring();
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
             // bounds the whole unit, and the snapshot download is the
@@ -1180,6 +1327,7 @@ fn phase_one(
                             PipeFail::Restore(format!("replay marker write: {e}")),
                         );
                     }
+                    let _restoring = abort.restoring();
                     let unit_t0 = Instant::now();
                     let (rep, _el) = timed(tenant, "restore_read", || {
                         crate::do_wal::replay_for_restore(
@@ -1644,8 +1792,13 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     // MIG-17-r2 (H3): one failure kills the attempt — siblings check
     // the flag before every op and skip instead of starting new
     // acquire/download work (fail-fast, never a partial launch).
-    let abort = AtomicBool::new(false);
-    let p1: Vec<Phase1Out> = fan_out(n, k, |i| phase_one_guard(deps, &inputs[i], &abort));
+    let abort = Abort::new();
+    let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| phase_one_guard(deps, &inputs[i], &abort));
+    // A long restore unit can outlive the leases taken before it; the
+    // claim and the launch must not run on a lease already due.
+    if p1.iter().all(|o| o.result.is_ok()) {
+        refresh_due_leases(deps, inputs, &mut p1, k, &abort);
+    }
     let all_ok = p1.iter().all(|o| o.result.is_ok());
     // WAL1 invariant: no writer-epoch claim until EVERY class's
     // acquire+handoff+restore succeeded — a failed launch never
@@ -2356,6 +2509,130 @@ mod tests {
             "at least the first gate reports the real Budget cause"
         );
         assert_eq!(p.acquires.load(AOrd::SeqCst), 0, "no op ran past budget");
+    }
+
+    /// opencounter outage (2026-12-23): a cold local scan of a large
+    /// class outlived the 30 s total budget and the claim gate refused
+    /// the whole tenant. Restore-unit wall time is not charged to the
+    /// budget; everything else still is.
+    #[test]
+    fn total_budget_excludes_restore_unit_wall_time() {
+        let p = SpyPlacement::new(Duration::ZERO);
+        let dir = pipe_dir("tb-restore");
+        let deps = mk_deps(
+            &p,
+            &dir,
+            PipeCfg {
+                total_budget: Duration::from_millis(100),
+                ..cfg(8)
+            },
+        );
+        let abort = Abort::new();
+        {
+            // Two overlapping restore units: their union is charged
+            // once, not twice.
+            let _a = abort.restoring();
+            std::thread::sleep(Duration::from_millis(150));
+            let _b = abort.restoring();
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                gate(&deps, &abort, "claim").is_ok(),
+                "in-flight restore time is excluded"
+            );
+        }
+        let excluded = abort.restore_wall();
+        assert!(excluded >= Duration::from_millis(300), "{excluded:?}");
+        assert!(
+            excluded < deps.t0.elapsed() + Duration::from_millis(1),
+            "overlapping units are not double counted: {excluded:?}"
+        );
+        assert!(
+            gate(&deps, &abort, "claim").is_ok(),
+            "a 300 ms restore does not spend a 100 ms budget"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            matches!(gate(&deps, &abort, "claim"), Err(PipeFail::Budget("claim"))),
+            "time outside restore units still spends the budget"
+        );
+    }
+
+    /// A lease that fell inside the renew margin during phase 1 (a long
+    /// restore) is renewed before the claim; a renew refusal fails the
+    /// launch closed instead of launching on a lapsing lease.
+    #[test]
+    fn due_lease_is_renewed_before_claim_or_fails_closed() {
+        let store = std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+        let clock = {
+            let now = now.clone();
+            std::sync::Arc::new(move || now.load(AOrd::SeqCst))
+        };
+        let placement = crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-a",
+            10_000,
+            1_000,
+        )
+        .with_clock(clock);
+        let sc = scope("w", "renew-cls");
+        let lease = placement.acquire(&sc).unwrap();
+        let ins = vec![PipeIn {
+            scope: sc.clone(),
+            carry: Carry::None,
+            transfer_src: None,
+        }];
+        let dir = pipe_dir("renew-due");
+        let deps = PipeDeps {
+            tenant: "t",
+            tenant_dir: &dir,
+            placement: &placement,
+            snap: None,
+            cfg: cfg(1),
+            t0: Instant::now(),
+        };
+        // Lease already past its renew margin by wall clock.
+        let stale = PlacementLease {
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms().saturating_sub(1),
+        };
+        let mk = || {
+            vec![Phase1Out {
+                acquired: Some(stale.clone()),
+                carried: false,
+                stale_tail_epoch: None,
+                writer_epoch_before_claim: None,
+                result: Ok(()),
+            }]
+        };
+        let abort = Abort::new();
+        let mut p1 = mk();
+        refresh_due_leases(&deps, &ins, &mut p1, 1, &abort);
+        assert!(p1[0].result.is_ok(), "same holder renews");
+        assert_eq!(
+            p1[0].acquired.as_ref().unwrap().expires_at_ms,
+            now.load(AOrd::SeqCst) + 10_000,
+            "renewed expiry is carried to the launch"
+        );
+        assert!(!abort.load(AOrd::SeqCst));
+
+        // Another holder took the class while we were restoring.
+        now.fetch_add(20_000, AOrd::SeqCst);
+        let other =
+            crate::do_placement_store::ManifestDoPlacement::new(store, "cell-b", 10_000, 1_000)
+                .with_clock({
+                    let now = now.clone();
+                    std::sync::Arc::new(move || now.load(AOrd::SeqCst))
+                });
+        other.acquire(&sc).unwrap();
+        let abort = Abort::new();
+        let mut p1 = mk();
+        refresh_due_leases(&deps, &ins, &mut p1, 1, &abort);
+        assert!(
+            matches!(p1[0].result, Err(PipeFail::Acquire(_))),
+            "a lost lease fails the class closed"
+        );
+        assert!(abort.load(AOrd::SeqCst), "and aborts the run");
     }
 
     /// Bounded-parallel release: 6 leases × 40 ms fences at K=6 ≈
@@ -3950,7 +4227,7 @@ mod tests {
             writer_epoch_before_claim: None,
             result: Ok(()),
         };
-        let abort = AtomicBool::new(false);
+        let abort = Abort::new();
         let input = PipeIn {
             scope,
             carry: Carry::None,
