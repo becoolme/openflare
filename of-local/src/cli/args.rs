@@ -137,3 +137,16 @@ pub fn url_component(value: &str) -> String {
         })
         .collect()
 }
+
+/// Whether an option appears before the POSIX end-of-options marker. A token
+/// after `--` is an operand, even when it is spelled like a flag.
+pub fn has_option(args: &[String], name: &str) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == name)
+}
+
+#[cfg(test)]
+pub(crate) fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| part.to_string()).collect()
+}

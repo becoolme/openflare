@@ -276,14 +276,6 @@ fn strict_usage(command: &str) -> String {
     command_usage(top).unwrap_or_else(|| format!("  of {command}\n"))
 }
 
-/// Whether an option appears before the POSIX end-of-options marker. A token
-/// after `--` is an operand, even when it is spelled like a flag.
-pub(super) fn has_option(args: &[String], name: &str) -> bool {
-    args.iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| arg == name)
-}
-
 pub(super) fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
