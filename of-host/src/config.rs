@@ -1641,7 +1641,7 @@ impl SupervisorConfig {
             // #1268: default mirrors `ingress.switchHoldMaxMs`; the
             // binary wires the actual ingress config and clears it
             // when holding is disabled.
-            switch_hold_hard_budget: Some(Duration::from_secs(30)),
+            switch_hold_hard_budget: Some(Duration::from_millis(DEFAULT_SWITCH_HOLD_MAX_MS)),
             monitor_interval: Duration::from_millis(self.monitor_interval_ms),
             max_switch_failures: self.max_switch_failures,
             preflight_timeout: Duration::from_millis(self.preflight_timeout_ms),
@@ -1998,6 +1998,13 @@ pub struct IngressConfig {
     /// placement/swap/reload). Unset: `effective_switch_hold_max_ms`.
     #[serde(default)]
     pub switch_hold_max_ms: Option<u64>,
+    /// Longest one request waits for its hostname while the host is
+    /// starting (route table not installed yet, or the tenant's first
+    /// generation not ready). 0 disables the hold (immediate retryable
+    /// `host_starting` 503). Range 0..=300000, default 60000; bounded
+    /// per tenant by `switchHoldMaxReqs` / `switchHoldMaxBytes`.
+    #[serde(default = "default_cold_start_hold_ms")]
+    pub cold_start_hold_ms: u64,
     /// W4-r2: per-tenant bound on simultaneously held requests.
     #[serde(default = "default_switch_hold_reqs")]
     pub switch_hold_max_reqs: usize,
@@ -2422,6 +2429,12 @@ fn default_max_connections() -> usize {
 fn default_switch_hold_ms() -> u64 {
     10_000
 }
+/// Default `switchHoldMaxMs`: matches the cell-router upgrade hold and
+/// stays well inside a proxying CDN's origin timeout.
+pub const DEFAULT_SWITCH_HOLD_MAX_MS: u64 = 60_000;
+fn default_cold_start_hold_ms() -> u64 {
+    60_000
+}
 fn default_switch_hold_reqs() -> usize {
     256
 }
@@ -2475,6 +2488,13 @@ impl IngressConfig {
                 "ingress.switchHoldMaxMs must be >= ingress.switchHoldMs",
             ));
         }
+        ensure_range!(
+            self.cold_start_hold_ms,
+            "ingress.coldStartHoldMs",
+            0,
+            300_000,
+            err
+        );
         ensure_range!(
             self.switch_hold_max_reqs,
             "ingress.switchHoldMaxReqs",
@@ -2586,11 +2606,11 @@ fn valid_dev_allowed_host(host: &str) -> bool {
 }
 
 impl IngressConfig {
-    /// #1268: an unset ceiling follows a `switchHoldMs` above 30 s, so a
+    /// #1268: an unset ceiling follows a `switchHoldMs` above 60 s, so a
     /// config written before the key existed still validates.
     pub fn effective_switch_hold_max_ms(&self) -> u64 {
         self.switch_hold_max_ms
-            .unwrap_or(self.switch_hold_ms.max(30_000))
+            .unwrap_or(self.switch_hold_ms.max(DEFAULT_SWITCH_HOLD_MAX_MS))
     }
 }
 
@@ -2605,6 +2625,7 @@ impl Default for IngressConfig {
             max_connections: default_max_connections(),
             switch_hold_ms: default_switch_hold_ms(),
             switch_hold_max_ms: None,
+            cold_start_hold_ms: default_cold_start_hold_ms(),
             switch_hold_max_reqs: default_switch_hold_reqs(),
             switch_hold_max_bytes: default_switch_hold_bytes(),
             forwarded_proto: ForwardedProtoMode::default(),

@@ -171,7 +171,10 @@ maxBodyBytes = 1048576
 # Request hold during a Durable Object redeploy switch (defaults shown;
 # see docs/bindings/durable-objects.md "Redeploys and the switch hold").
 # switchHoldMs = 10000
-# switchHoldMaxMs = 30000
+# switchHoldMaxMs = 60000
+# Wait for a hostname whose tenant is still launching after a restart
+# (0 = immediate 503 host_starting).
+# coldStartHoldMs = 60000
 # switchHoldMaxReqs = 256
 # switchHoldMaxBytes = 33554432
 # MIG-7: standalone is reached directly over plaintext — the

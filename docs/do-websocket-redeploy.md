@@ -561,7 +561,7 @@ closes when the switch starts. New WebSocket handshakes are ordinary held HTTP
 requests. They are bounded per tenant by `ingress.switchHoldMaxReqs` (256 by
 default) and wait for the serialized switch, whose old-generation drain is
 itself bounded by `ingress.switchHoldMs` (10 seconds by default), up to the
-`ingress.switchHoldMaxMs` ceiling (30 seconds by default). The 32 MiB
+`ingress.switchHoldMaxMs` ceiling (60 seconds by default). The 32 MiB
 `ingress.switchHoldMaxBytes` body budget is not a WebSocket-message budget;
 upgrade handshakes do not carry the message stream. There is no additional
 hidden WebSocket message buffer.
