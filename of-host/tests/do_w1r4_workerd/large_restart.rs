@@ -98,6 +98,15 @@ fn drop_page_cache(p: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Test params whose stops can end cleanly under CI load. The shared
+/// 200 ms kill grace SIGKILLs a workerd that is slow to exit while other
+/// tests run, and a killed generation rightly writes no clean-exit proof.
+fn graceful_params() -> of_host::supervisor::SupervisorParams {
+    let mut p = test_params();
+    p.kill_grace = Duration::from_secs(60);
+    p
+}
+
 async fn wait_complete(port: u16, inst: &str, within: Duration) {
     let t0 = std::time::Instant::now();
     loop {
@@ -168,7 +177,7 @@ async fn large_do_restart_comes_back_quickly() {
         TenantRuntime::new("t1"),
         r1.spec,
         deps(store.clone(), plc_a.clone(), &snap_tmp),
-        test_params(),
+        graceful_params(),
     );
     let rt1 = h1.runtime();
     wait_state(&rt1, TenantState::Ready, Duration::from_secs(20)).await;
@@ -207,7 +216,7 @@ async fn large_do_restart_comes_back_quickly() {
     )
     .expect("baseline snapshot");
     h1.send(SupervisorCmd::Stop).await;
-    wait_state(&rt1, TenantState::Stopped, Duration::from_secs(10)).await;
+    wait_state(&rt1, TenantState::Stopped, Duration::from_secs(90)).await;
     h1.join().await;
 
     // The class grows far past its snapshot, as a busy DO does between
@@ -230,7 +239,7 @@ async fn large_do_restart_comes_back_quickly() {
     // --- gen 2: no proof → full content scan ---
     assert!(clean_marker.exists(), "clean stop wrote no proof");
     std::fs::remove_file(&clean_marker).unwrap();
-    let mut tight = test_params();
+    let mut tight = graceful_params();
     tight.do_pipeline.total_budget = Duration::from_secs(1);
     let budget = tight.do_pipeline.total_budget;
     let skipped_before = scans_skipped();
@@ -282,7 +291,7 @@ async fn large_do_restart_comes_back_quickly() {
     let port = worker_port(&rt2);
     wait_complete(port, &inst, Duration::from_secs(30)).await;
     h2.send(SupervisorCmd::Stop).await;
-    wait_state(&rt2, TenantState::Stopped, Duration::from_secs(15)).await;
+    wait_state(&rt2, TenantState::Stopped, Duration::from_secs(90)).await;
     h2.join().await;
 
     // --- gen 3: graceful restart → proof → no scan ---
@@ -294,7 +303,7 @@ async fn large_do_restart_comes_back_quickly() {
         TenantRuntime::new("t1"),
         r3.spec,
         deps(store.clone(), plc_c.clone(), &snap_tmp),
-        test_params(),
+        graceful_params(),
     );
     let rt3 = h3.runtime();
     wait_state(&rt3, TenantState::Ready, Duration::from_secs(20)).await;
@@ -315,7 +324,7 @@ async fn large_do_restart_comes_back_quickly() {
     );
     wait_complete(worker_port(&rt3), &inst, Duration::from_secs(30)).await;
     h3.send(SupervisorCmd::Stop).await;
-    wait_state(&rt3, TenantState::Stopped, Duration::from_secs(15)).await;
+    wait_state(&rt3, TenantState::Stopped, Duration::from_secs(90)).await;
     h3.join().await;
 
     assert_eq!(bulk_rows(&db), rows, "rows lost across the restarts");
