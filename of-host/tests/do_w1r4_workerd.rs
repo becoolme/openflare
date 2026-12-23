@@ -1400,3 +1400,6 @@ async fn switch_soak(standby: bool) {
     h.join().await;
     assert_databases_sound(&scope.class_dir, "after stop");
 }
+
+#[path = "do_w1r4_workerd/large_restart.rs"]
+mod large_restart;

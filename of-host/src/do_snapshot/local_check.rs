@@ -1,20 +1,39 @@
 //! Checks on the database files of a local class dir: the full
-//! content scans, and the constant-time check that stands in for them
-//! after a clean same-host switch (#1298).
+//! classification against the committed snapshot, and the
+//! constant-time check that stands in for it after a clean same-host
+//! switch (#1298).
 
-use super::has_sqlite_sidecar;
+use super::{
+    collect_local_files, has_sqlite_sidecar, is_inert_sidecar, sqlite_sidecar_base, LocalDirState,
+};
+use crate::do_placement::PlacementScope;
 use of_sql::do_snap::SnapshotMeta;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Wall time `integrity_check` may take across all databases of one
+/// class dir. `quick_check` always runs to the end: it reads every
+/// b-tree page once and catches structural damage. `integrity_check`
+/// also looks up every row in every index, which on a cold multi-GB
+/// class took 76-94 s (opencounter, 2026-12-23) while the class, and
+/// before #1345 the whole tenant, stayed down. Same split as the
+/// snapshot commit check (`do_snapshot_check`).
+pub(super) const LOCAL_INTEGRITY_BUDGET: Duration = Duration::from_secs(5);
 
 pub(super) enum SqliteHealth {
     Ok,
+    /// `quick_check` passed, but `integrity_check` did not finish
+    /// before the deadline. Kept like `Ok`: nothing proves damage.
+    Unfinished,
     Damaged(&'static str),
     /// Could not be judged (busy, permissions, …) — never a reason
     /// to destroy data.
     Unknown,
 }
 
-pub(super) fn sqlite_health(p: &Path) -> SqliteHealth {
+/// `PRAGMA quick_check` to the end, then `PRAGMA integrity_check`
+/// until `deadline`.
+pub(super) fn sqlite_health(p: &Path, deadline: Instant) -> SqliteHealth {
     use rusqlite::{ffi::ErrorCode, Connection, OpenFlags};
     fn classify(e: rusqlite::Error) -> SqliteHealth {
         match e.sqlite_error_code() {
@@ -24,18 +43,161 @@ pub(super) fn sqlite_health(p: &Path) -> SqliteHealth {
             _ => SqliteHealth::Unknown,
         }
     }
-    let conn = match Connection::open_with_flags(
+    fn passes(conn: &Connection, pragma: &str) -> rusqlite::Result<bool> {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, String>(0))
+            .map(|v| v == "ok")
+    }
+    let mut conn = match Connection::open_with_flags(
         p,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) {
         Ok(c) => c,
         Err(e) => return classify(e),
     };
-    match conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)) {
-        Ok(ok) if ok == "ok" => SqliteHealth::Ok,
-        Ok(_) => SqliteHealth::Damaged("integrity"),
+    match passes(&conn, "quick_check") {
+        Ok(true) => {}
+        Ok(false) => return SqliteHealth::Damaged("quick_check"),
+        Err(e) => return classify(e),
+    }
+    if Instant::now() >= deadline {
+        return SqliteHealth::Unfinished;
+    }
+    if let Err(e) = conn.progress_handler(10_000, Some(move || Instant::now() >= deadline)) {
+        return classify(e);
+    }
+    match passes(&conn, "integrity_check") {
+        Ok(true) => SqliteHealth::Ok,
+        Ok(false) => SqliteHealth::Damaged("integrity"),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+            SqliteHealth::Unfinished
+        }
         Err(e) => classify(e),
     }
+}
+
+/// Count and log the databases [`classify_local`] kept on
+/// `quick_check` alone.
+pub(super) fn note_unfinished(scope: &PlacementScope, unfinished: &[String]) {
+    if unfinished.is_empty() {
+        return;
+    }
+    crate::metrics::registry().inc(
+        "of_host_do_restore_integrity_unfinished_total",
+        &[("tenant", &scope.tenant)],
+        unfinished.len() as f64,
+    );
+    tracing::warn!(
+        tenant = %scope.tenant,
+        class_key = %scope.class_key,
+        databases = %unfinished.join(","),
+        budget_ms = LOCAL_INTEGRITY_BUDGET.as_millis() as u64,
+        "do local integrity_check did not finish in its budget; kept the local data on quick_check"
+    );
+}
+
+/// Classify a non-empty local class dir against its committed snapshot.
+/// See [`classify_local`] for the bounded database check.
+#[cfg(test)]
+pub(crate) fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
+    classify_local(dir, meta).0
+}
+
+/// [`local_restore_state`], plus the databases kept on `quick_check`
+/// alone because `integrity_check` ran out of [`LOCAL_INTEGRITY_BUDGET`].
+pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState, Vec<String>) {
+    let deadline = Instant::now() + LOCAL_INTEGRITY_BUDGET;
+    let mut unfinished: Vec<String> = Vec::new();
+    let mut files = Vec::new();
+    if collect_local_files(dir, dir, &mut files).is_err() {
+        return (LocalDirState::Live, unfinished); // cannot enumerate -> cannot determine -> conservatively treat as live
+    }
+    let meta_paths: std::collections::HashSet<&str> =
+        meta.files.iter().map(|f| f.path.as_str()).collect();
+    // Manifest files that are genuinely absent (not a broken symlink,
+    // which is handled as Live below). Needed before judging extra
+    // files: a sidecar beside an absent DB is a partial unlink and
+    // must not turn a deleted instance into a local-wins Live dir.
+    let missing: std::collections::HashSet<&str> = meta
+        .files
+        .iter()
+        .filter(|f| {
+            matches!(
+                std::fs::symlink_metadata(dir.join(&f.path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        })
+        .map(|f| f.path.as_str())
+        .collect();
+    for rel in &files {
+        if meta_paths.contains(rel.as_str()) || is_inert_sidecar(dir, rel, &meta_paths) {
+            continue;
+        }
+        if sqlite_sidecar_base(rel).is_some_and(|base| missing.contains(base)) {
+            continue; // reported as a partial unlink by the manifest loop
+        }
+        return (LocalDirState::Live, unfinished);
+    }
+    let mut damaged: Vec<String> = Vec::new();
+    let mut changed: Vec<String> = Vec::new();
+    for f in &meta.files {
+        if !of_sql::do_snap::valid_relpath_pub(&f.path) {
+            return (LocalDirState::Live, unfinished); // hostile manifest — never act on it
+        }
+        let p = dir.join(&f.path);
+        let len = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return (LocalDirState::Live, unfinished),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if f.sqlite && !has_sqlite_sidecar(dir, &f.path) {
+                    // Retired instance: the reclaim unlinked the DB and
+                    // both sidecars. Local-wins, never resurrect it.
+                    changed.push(f.path.clone());
+                } else {
+                    damaged.push(format!("missing {}", f.path));
+                }
+                continue;
+            }
+            Err(_) => return (LocalDirState::Live, unfinished),
+        };
+        if len == f.size {
+            match sha256_hex(&p) {
+                Ok(h) if h == f.sha256 => continue, // identical to the snapshot
+                Ok(_) => {}
+                Err(_) => return (LocalDirState::Live, unfinished),
+            }
+        }
+        if !f.sqlite {
+            // Non-database content changed — nothing proves damage.
+            changed.push(f.path.clone());
+            continue;
+        }
+        if len == 0 {
+            damaged.push(format!("zero-length {}", f.path));
+            continue;
+        }
+        match sqlite_health(&p, deadline) {
+            SqliteHealth::Ok => changed.push(f.path.clone()),
+            SqliteHealth::Unfinished => {
+                changed.push(f.path.clone());
+                unfinished.push(f.path.clone());
+            }
+            SqliteHealth::Damaged(why) => damaged.push(format!("{} {}", why, f.path)),
+            SqliteHealth::Unknown => return (LocalDirState::Live, unfinished),
+        }
+    }
+    if !damaged.is_empty() {
+        let mut detail = damaged.join("; ");
+        if !changed.is_empty() {
+            detail.push_str(&format!("; newer-but-replaced {}", changed.join(",")));
+        }
+        return (LocalDirState::Corrupt(detail), unfinished);
+    }
+    let state = if changed.is_empty() {
+        LocalDirState::Intact
+    } else {
+        LocalDirState::Newer(changed)
+    };
+    (state, unfinished)
 }
 
 pub(super) fn sha256_hex(p: &Path) -> std::io::Result<String> {
@@ -187,5 +349,73 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         std::fs::write(d.path().join("a.sqlite-wal"), b"").unwrap();
         assert!(!plausible_without_scan(d.path(), &m), "partial unlink");
+    }
+
+    fn health(p: &Path, budget: Duration) -> &'static str {
+        match sqlite_health(p, Instant::now() + budget) {
+            SqliteHealth::Ok => "ok",
+            SqliteHealth::Unfinished => "unfinished",
+            SqliteHealth::Damaged(_) => "damaged",
+            SqliteHealth::Unknown => "unknown",
+        }
+    }
+
+    fn indexed_db(dir: &Path) -> std::path::PathBuf {
+        let p = dir.join("idx.sqlite");
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute_batch(
+            "CREATE TABLE t(a INTEGER, b INTEGER);
+             CREATE INDEX i ON t(a);
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000)
+             INSERT INTO t SELECT x, x + 100000 FROM n;",
+        )
+        .unwrap();
+        p
+    }
+
+    /// The structural check always runs; only the index cross-check is
+    /// cut off, and a cut-off check keeps the data instead of
+    /// replacing it.
+    #[test]
+    fn integrity_check_out_of_budget_keeps_a_sound_database() {
+        let d = tempfile::tempdir().unwrap();
+        let p = indexed_db(d.path());
+        assert_eq!(health(&p, Duration::from_secs(60)), "ok");
+        assert_eq!(health(&p, Duration::ZERO), "unfinished");
+    }
+
+    /// An index that disagrees with its table passes `quick_check` and
+    /// is caught by `integrity_check` while the budget lasts.
+    #[test]
+    fn integrity_check_in_budget_rejects_an_index_that_disagrees_with_its_table() {
+        let d = tempfile::tempdir().unwrap();
+        let p = indexed_db(d.path());
+        {
+            let c = rusqlite::Connection::open(&p).unwrap();
+            c.execute_batch(
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE INDEX i ON t(b)' WHERE name = 'i';",
+            )
+            .unwrap();
+        }
+        let c = rusqlite::Connection::open(&p).unwrap();
+        let quick: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(quick, "ok", "quick_check does not read index contents");
+        drop(c);
+        assert_eq!(health(&p, Duration::from_secs(60)), "damaged");
+        assert_eq!(health(&p, Duration::ZERO), "unfinished");
+    }
+
+    /// Structural damage is found by `quick_check`, with no budget at all.
+    #[test]
+    fn quick_check_rejects_a_damaged_page_without_any_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let p = indexed_db(d.path());
+        let mut bytes = std::fs::read(&p).unwrap();
+        let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        assert!(bytes.len() >= 4 * page, "several pages");
+        bytes[2 * page..3 * page].fill(0xA5);
+        std::fs::write(&p, bytes).unwrap();
+        assert_eq!(health(&p, Duration::ZERO), "damaged");
     }
 }

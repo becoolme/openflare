@@ -33,7 +33,10 @@
 //! - any failure releases every lease the pipeline took (the
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
-//!   `Budget` instead of pinning the switch hold.
+//!   `Budget` instead of pinning the switch hold. Restore units are not
+//!   charged to the wall budget (a large class's local scan has no
+//!   useful upper bound); leases that fell due meanwhile are renewed
+//!   before the claim, and a lost lease fails the launch closed.
 //!
 //! MIG-17 lease carry: classes the just-exited generation still held
 //! under the SAME worker arrive as [`Carry::Lease`] and are
@@ -41,7 +44,7 @@
 //! when already due) instead of release+re-acquire.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,6 +55,9 @@ use crate::do_placement_store::ManifestDoPlacement;
 use crate::do_wal::DoWalReplicator;
 use crate::supervisor::DoLeaseEntry;
 use of_objstore::ObjectStore;
+
+mod budget;
+use budget::{budget_gate, refresh_due_leases, Abort};
 
 /// Hard ceiling on the fan-out regardless of configured value — the
 /// pool is OS threads doing blocking store calls; unbounded fan-out
@@ -73,6 +79,11 @@ pub struct PipeCfg {
     pub op_timeout: Duration,
     /// Whole-pipeline wall budget measured from `PipeDeps::t0` —
     /// checked before every op; past it, unstarted ops fail `Budget`.
+    /// Wall time during which any class's restore unit was running is
+    /// not charged: that work has its own bound (`restore_timeout`, or
+    /// none for a local dir that wins), and charging it here refused
+    /// every claim after a long local scan, so a large class could never
+    /// launch on a cold page cache.
     pub total_budget: Duration,
     /// MIG-17-r2 (B1): bound on the WHOLE restore unit (snapshot
     /// download + epoch mark + WAL replay). The download stage
@@ -286,28 +297,6 @@ fn mark_epoch_before_launch(
     })
 }
 
-/// Total-budget gate run BEFORE an op — past `total_budget` nothing
-/// new starts (fail closed; the class never launches).
-fn budget_gate(deps: &PipeDeps<'_>, op: &'static str) -> Result<(), PipeFail> {
-    if deps.t0.elapsed() > deps.cfg.total_budget {
-        tracing::error!(
-            tenant = %deps.tenant,
-            %op,
-            "do placement pipeline budget exhausted; refusing op (fail closed)"
-        );
-        return Err(PipeFail::Budget(op));
-    }
-    Ok(())
-}
-
-/// MIG-17-r2 (H3): the shared fail-fast flag. Any class's real
-/// failure — acquire/refusal, store error, budget, panic — flips it
-/// once; every class checks it before EVERY external op and skips
-/// with `PipeFail::Aborted` instead of starting new acquire/restore/
-/// download work after the launch is already dead. Leases already
-/// taken still ride `Phase1Out::acquired` into the unified release.
-type Abort = AtomicBool;
-
 /// Abort+budget gate run BEFORE an op — a dead attempt starts no new
 /// work; a spent budget fails closed. Order: `Aborted` wins over
 /// `Budget` (the report should name the real cause).
@@ -315,7 +304,7 @@ fn gate(deps: &PipeDeps<'_>, abort: &Abort, op: &'static str) -> Result<(), Pipe
     if abort.load(Ordering::SeqCst) {
         return Err(PipeFail::Aborted(op));
     }
-    budget_gate(deps, op)
+    budget_gate(deps, abort, op)
 }
 
 /// Uniform phase-1 failure: mark the attempt dead (siblings stop
@@ -819,6 +808,7 @@ fn phase_one(
                                 local_epoch,
                             )
                         })));
+            let _restoring = abort.restoring();
             let unit_t0 = Instant::now();
             // Total deadline for the download stage: `restore_timeout`
             // bounds the whole unit, and the snapshot download is the
@@ -1180,6 +1170,7 @@ fn phase_one(
                             PipeFail::Restore(format!("replay marker write: {e}")),
                         );
                     }
+                    let _restoring = abort.restoring();
                     let unit_t0 = Instant::now();
                     let (rep, _el) = timed(tenant, "restore_read", || {
                         crate::do_wal::replay_for_restore(
@@ -1644,8 +1635,13 @@ pub fn run(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<PipeOutcome> {
     // MIG-17-r2 (H3): one failure kills the attempt — siblings check
     // the flag before every op and skip instead of starting new
     // acquire/download work (fail-fast, never a partial launch).
-    let abort = AtomicBool::new(false);
-    let p1: Vec<Phase1Out> = fan_out(n, k, |i| phase_one_guard(deps, &inputs[i], &abort));
+    let abort = Abort::new();
+    let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| phase_one_guard(deps, &inputs[i], &abort));
+    // A long restore unit can outlive the leases taken before it; the
+    // claim and the launch must not run on a lease already due.
+    if p1.iter().all(|o| o.result.is_ok()) {
+        refresh_due_leases(deps, inputs, &mut p1, k, &abort);
+    }
     let all_ok = p1.iter().all(|o| o.result.is_ok());
     // WAL1 invariant: no writer-epoch claim until EVERY class's
     // acquire+handoff+restore succeeded — a failed launch never
@@ -1726,6 +1722,7 @@ pub(crate) fn release_all(
 mod tests {
     use super::*;
 
+    mod budget;
     mod redeploy;
 
     use crate::do_placement::PlacementScope;
@@ -3950,7 +3947,7 @@ mod tests {
             writer_epoch_before_claim: None,
             result: Ok(()),
         };
-        let abort = AtomicBool::new(false);
+        let abort = Abort::new();
         let input = PipeIn {
             scope,
             carry: Carry::None,
