@@ -113,7 +113,7 @@ pub(super) fn normalize_cli_args(args: &[String]) -> Vec<String> {
                 normalize_action_alias(&mut normalized, 1);
             }
         }
-        "apps" | "queues" | "flagship" | "vectorize" | "hyperdrive" | "pg" | "k2"
+        "apps" | "queues" | "flagship" | "features" | "vectorize" | "hyperdrive" | "pg" | "k2"
         | "secrets-store" | "workflows" | "durable-objects" => {
             normalize_action_alias(&mut normalized, 1);
         }

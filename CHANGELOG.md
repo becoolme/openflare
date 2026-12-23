@@ -13,6 +13,12 @@ or minor releases and are called out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- Added `of features list|impact|enable|disable|reset` to read and switch
+  control-plane features for a team or, with the master admin token, the
+  installation.
+
 ## [0.1.22] - 2026-12-22
 
 ### Added

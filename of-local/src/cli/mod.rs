@@ -18,6 +18,7 @@ pub mod d1_data;
 pub mod deploy;
 pub mod do_export;
 pub mod durable_objects;
+pub mod features;
 pub mod flagship;
 pub mod host;
 pub mod hyperdrive;

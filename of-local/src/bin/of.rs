@@ -15,6 +15,7 @@ use of_local::cli::containers::{cmd_apps, cmd_containers, reject_container_creat
 use of_local::cli::d1::cmd_d1;
 use of_local::cli::deploy::cmd_deploy;
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
+use of_local::cli::features::cmd_features;
 use of_local::cli::flagship::cmd_flagship;
 use of_local::cli::host::{
     cmd_do_admin, cmd_health, cmd_metrics, cmd_probe, cmd_queue_metrics, cmd_wfop, host_status_view,
@@ -132,6 +133,9 @@ USAGE:
   of flagship put <app-id> <config-file|-> [--profile <name>]
   of flagship delete <app-id> [--profile <name>]
   of flagship publish [--profile <name>]
+  of features list [--scope team|instance] [--team <team-id>] [--profile <name>] [--json]
+  of features impact <feature-id> [--scope team|instance] [--team <team-id>] [--profile <name>] [--json]
+  of features enable|disable|reset <feature-id> [--scope team|instance] [--team <team-id>] [--profile <name>] [--json]
   of vectorize list [--profile <name>] [--json]
   of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
   of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
@@ -285,6 +289,7 @@ Resources
 
 More
   of whoami | logout | profiles   account and profiles
+  of features                     list and switch installation or team features
   of doctor                       diagnose local setup (standalone root or control plane)
   of upgrade                      update of to the latest release
   of --version
@@ -375,6 +380,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "d1" => cmd_d1(&args[1..]).await,
         "queues" => cmd_queues(&args[1..]).await,
         "flagship" => cmd_flagship(&args[1..]).await,
+        "features" => cmd_features(&args[1..]).await,
         "vectorize" => cmd_vectorize(&args[1..]).await,
         "hyperdrive" => cmd_hyperdrive(&args[1..]).await,
         "pg" => cmd_pg(&args[1..]).await,
