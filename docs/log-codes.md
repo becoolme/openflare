@@ -31,6 +31,8 @@ listed here.
 events. `host_starting` is the retryable 503 used before the first usable
 route table exists, or while a configured hostname is still waiting for its
 initial generation; once the table is installed an unconfigured hostname remains
-404 `unknown_host`. At most one record per
+404 `unknown_host`. Such a request is first held for up to
+`ingress.coldStartHoldMs` (default 60 s) and only gets `host_starting` if
+its route is still not live when that runs out. At most one record per
 `(worker, code)` per second is emitted; the number of coalesced events is
 attached to the next record.

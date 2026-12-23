@@ -163,7 +163,9 @@ pub enum ForwardedProto {
     TrustedHeader { trusted: Vec<of_config::Cidr> },
 }
 
+mod cold_hold;
 mod security;
+pub use cold_hold::ColdStartHoldParams;
 
 impl ForwardedProto {
     /// Whether `peer` may supply the trusted `x-forwarded-*` values.
@@ -741,6 +743,7 @@ pub struct IngressState {
     /// boundary turns panics into typed 500s, never into a reset.
     pub panic_once: std::sync::atomic::AtomicBool,
     routes: ArcSwap<RouteTable>,
+    cold_hold: Arc<cold_hold::ColdStartHold>,
     registry: Arc<TenantRegistry>,
     request_timeout: Duration,
     connect_timeout: Duration,
@@ -826,6 +829,7 @@ impl IngressState {
     ) -> Arc<Self> {
         Arc::new(Self {
             routes: ArcSwap::from_pointee(RouteTable::default()),
+            cold_hold: Arc::default(),
             registry,
             request_timeout,
             connect_timeout,
@@ -955,6 +959,7 @@ impl IngressState {
         // SAFETY-of-shape: fields are private; construct directly.
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
+            cold_hold: self.cold_hold.clone(),
             registry: next.registry.clone(),
             request_timeout: next.request_timeout,
             connect_timeout: next.connect_timeout,
@@ -997,6 +1002,7 @@ impl IngressState {
     pub fn with_forwarded_proto(self: &Arc<Self>, policy: ForwardedProto) -> Arc<Self> {
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
+            cold_hold: self.cold_hold.clone(),
             registry: self.registry.clone(),
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
@@ -1047,6 +1053,7 @@ impl IngressState {
     ) -> Arc<Self> {
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
+            cold_hold: self.cold_hold.clone(),
             registry: self.registry.clone(),
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
@@ -1090,6 +1097,7 @@ impl IngressState {
     pub fn with_geoip(self: &Arc<Self>, geo: Option<Arc<crate::geoip::GeoIp>>) -> Arc<Self> {
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
+            cold_hold: self.cold_hold.clone(),
             registry: self.registry.clone(),
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
@@ -1139,6 +1147,7 @@ impl IngressState {
         let at_least = |d: Duration| d.max(Duration::from_millis(1));
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
+            cold_hold: self.cold_hold.clone(),
             registry: self.registry.clone(),
             request_timeout: self.request_timeout,
             connect_timeout: self.connect_timeout,
@@ -1179,6 +1188,7 @@ impl IngressState {
     pub fn set_routes(&self, mut table: RouteTable) {
         table.mark_installed();
         self.routes.store(Arc::new(table));
+        self.cold_hold.notify_routes_changed();
     }
 
     /// Converge-time publication (issue #411).
@@ -1216,6 +1226,7 @@ impl IngressState {
         let previous = self.routes.load_full();
         let merged = RouteTable::publish_when_ready(&previous, next, hold_back);
         self.routes.store(Arc::new(merged));
+        self.cold_hold.notify_routes_changed();
     }
 
     /// Currently published route table — diagnostics and tests.
@@ -2026,17 +2037,12 @@ async fn proxy_inner(
     // Host resolution: origin-form carries `Host`; absolute-form and h2/h3 `:authority`
     // expose the target in `uri.authority()`, which wins over `Host` per RFC 9112 §3.2.2.
     let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
-    let routes = state.routes.load();
+    // A cold-start miss waits here until its route goes live (cold_hold).
+    let routes = cold_hold::resolve_routes(&state, &host, req.headers()).await?;
     let target = routes
         .lookup(&host)
         .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
-        .ok_or_else(|| {
-            if !routes.is_installed() || routes.host_pending(&host) {
-                IngressError::HostStarting
-            } else {
-                IngressError::UnknownHost
-            }
-        })?;
+        .ok_or(IngressError::UnknownHost)?;
     // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
     // tenant work. Missing/expired/mismatched tokens are a hard 403 —
     // there is no anonymous mode and no fallback to the production
@@ -4065,49 +4071,7 @@ mod invocation_id_tests {
 }
 
 #[cfg(test)]
-mod platform_code_tests {
-    use super::*;
-    use crate::logs::PlatformCode as C;
-
-    #[test]
-    fn platform_log_code_is_the_documented_error_code_not_the_metric_reason() {
-        // Metric label stays `timeout`; the log code is `upstream_timeout`.
-        assert_eq!(
-            IngressError::UpstreamTimeout.metric_reason(),
-            Some("timeout")
-        );
-        let e = IngressError::UpstreamTimeout;
-        assert_eq!(e.platform_code(), Some(C::UpstreamTimeout));
-        assert_eq!(e.platform_code().unwrap().as_str(), e.to_string());
-        assert_eq!(e.status_and_detail().0, StatusCode::GATEWAY_TIMEOUT);
-    }
-
-    #[test]
-    fn worker_attributable_errors_have_codes_matching_the_wire_code() {
-        for e in [
-            IngressError::UpstreamConnect,
-            IngressError::UpstreamError,
-            IngressError::WorkerUnavailable,
-            IngressError::CircuitOpen,
-            IngressError::Internal,
-        ] {
-            let c = e.platform_code().expect("has code");
-            assert_eq!(c.as_str(), e.to_string());
-            assert!(C::ALL.contains(&c));
-        }
-        assert_eq!(
-            IngressError::TenantUnavailable("x").platform_code(),
-            Some(C::TenantUnavailable)
-        );
-        for e in [
-            IngressError::BadHost,
-            IngressError::UnknownHost,
-            IngressError::PayloadTooLarge,
-        ] {
-            assert_eq!(e.platform_code(), None);
-        }
-    }
-}
+mod platform_code_tests;
 
 #[cfg(test)]
 mod relay_deadline_tests {

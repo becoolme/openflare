@@ -181,7 +181,9 @@ pub struct RouteTable {
     /// Configured worker hostnames withheld until their tenant first
     /// serves. They are temporary cold-start gaps, never unknown hosts,
     /// even when another tenant has already installed the first table.
-    pending: Arc<HashSet<String>>,
+    /// Each maps to its tenant so a held cold-start request is charged
+    /// to the tenant that owns the hostname.
+    pending: Arc<HashMap<String, String>>,
     /// Whether this table is the first usable installation (or a later
     /// one). The default table is not installed: a cold start whose
     /// routes are all withheld has no definitive host answer yet.
@@ -265,7 +267,12 @@ impl RouteTable {
     }
 
     pub(crate) fn host_pending(&self, host: &str) -> bool {
-        self.pending.contains(host)
+        self.pending.contains_key(host)
+    }
+
+    /// Tenant owning a pending (cold-start) hostname.
+    pub(crate) fn pending_tenant(&self, host: &str) -> Option<&str> {
+        self.pending.get(host).map(String::as_str)
     }
 
     pub(crate) fn mark_installed(&mut self) {
@@ -432,7 +439,7 @@ impl RouteTable {
             security,
             rejected_security,
             map: Arc::new(map),
-            pending: Arc::new(HashSet::new()),
+            pending: Arc::new(HashMap::new()),
             installed: false,
             catch_all: (worker_count == 1)
                 .then_some(only_target)
@@ -475,7 +482,7 @@ impl RouteTable {
         hold_back: impl Fn(&str) -> bool,
     ) -> RouteTable {
         let mut map: HashMap<String, RouteTarget> = HashMap::new();
-        let mut pending = HashSet::new();
+        let mut pending = HashMap::new();
         let previously_serving: HashSet<&str> = previous
             .map
             .values()
@@ -501,7 +508,7 @@ impl RouteTable {
                     // Cold-start gap only. A served tenant's new route
                     // stays invisible (404) until its generation flips,
                     // preserving the issue #411 previous-generation table.
-                    pending.insert(host.clone());
+                    pending.insert(host.clone(), target.tenant_id().to_owned());
                 }
             } else {
                 map.insert(host.clone(), target.clone());
