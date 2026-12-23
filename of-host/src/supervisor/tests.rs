@@ -8,6 +8,7 @@ mod clean_exit_carry;
 mod cold_start;
 mod damaged_snapshot;
 mod departing_final;
+mod do_degrade;
 mod do_liveness;
 mod do_usage;
 mod early_flip_taint;
@@ -184,6 +185,7 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         latched_digest: None,
         attributed: std::collections::BTreeSet::new(),
         excluded: std::collections::BTreeSet::new(),
+        degraded_do: std::collections::BTreeSet::new(),
         max_switch_failures: params.max_switch_failures,
         runaway: None,
         runaway_kill: None,

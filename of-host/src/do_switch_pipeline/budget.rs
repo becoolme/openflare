@@ -53,8 +53,18 @@ struct RestoreWall {
 /// taken still ride `Phase1Out::acquired` into the unified release.
 ///
 /// `restore` tracks restore-unit wall time for the budget gate.
+///
+/// A degrade-mode run hands a class that may be left out a
+/// [`Abort::contained`] view: it still sees the shared flag, but its
+/// own failure never flips it, so its siblings carry on.
 #[derive(Default)]
 pub(super) struct Abort {
+    shared: Arc<Shared>,
+    contained: bool,
+}
+
+#[derive(Default)]
+struct Shared {
     dead: AtomicBool,
     restore: Mutex<RestoreWall>,
 }
@@ -67,16 +77,30 @@ impl Abort {
         Self::default()
     }
 
+    /// A view of the same run whose own failures stay with its class.
+    pub(super) fn contained(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            contained: true,
+        }
+    }
+
     pub(super) fn load(&self, order: Ordering) -> bool {
-        self.dead.load(order)
+        self.shared.dead.load(order)
     }
 
     pub(super) fn store(&self, v: bool, order: Ordering) {
-        self.dead.store(v, order)
+        if !(v && self.contained) {
+            self.shared.dead.store(v, order)
+        }
     }
 
     pub(super) fn restoring(&self) -> Restoring<'_> {
-        let mut w = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self
+            .shared
+            .restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if w.active == 0 {
             w.since = Some(Instant::now());
         }
@@ -85,7 +109,11 @@ impl Abort {
     }
 
     pub(super) fn restore_wall(&self) -> Duration {
-        let w = self.restore.lock().unwrap_or_else(|e| e.into_inner());
+        let w = self
+            .shared
+            .restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         w.done
             + w.since
                 .filter(|_| w.active > 0)
@@ -95,7 +123,12 @@ impl Abort {
 
 impl Drop for Restoring<'_> {
     fn drop(&mut self) {
-        let mut w = self.0.restore.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self
+            .0
+            .shared
+            .restore
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         w.active = w.active.saturating_sub(1);
         if w.active == 0 {
             if let Some(t) = w.since.take() {
@@ -133,7 +166,7 @@ pub(super) fn refresh_due_leases(
         .iter()
         .enumerate()
         .filter_map(|(i, o)| {
-            let l = o.acquired.as_ref()?;
+            let l = o.acquired.as_ref().filter(|_| o.result.is_ok())?;
             (l.expires_at_ms < u64::MAX / 4 && now >= l.expires_at_ms.saturating_sub(margin))
                 .then_some(i)
         })

@@ -284,6 +284,7 @@ pub fn spawn_supervisor(
         latched_digest: None,
         attributed: std::collections::BTreeSet::new(),
         excluded: std::collections::BTreeSet::new(),
+        degraded_do: std::collections::BTreeSet::new(),
         attempted_once: false,
         next_monitor: Instant::now() + params.monitor_interval,
         seg_dir: None,

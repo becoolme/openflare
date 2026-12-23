@@ -363,7 +363,10 @@ impl Actor {
             return Err("every worker was excluded as a config-load failure".to_string());
         };
         let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        match memory::off_worker(|| asm.assemble(&tenant, rl.revision, gen)) {
+        let degraded = &self.degraded_do;
+        match memory::off_worker(|| {
+            memory::assemble_without(asm.as_ref(), &tenant, rl.revision, gen, degraded)
+        }) {
             Ok(mut spec) => {
                 spec.relaunch = desired.relaunch.clone();
                 Ok(Box::new(spec))

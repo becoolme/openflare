@@ -3,6 +3,7 @@
 use super::*;
 
 mod apply;
+mod degrade;
 mod do_dirs;
 mod do_lease;
 mod do_snapshot;
@@ -117,6 +118,12 @@ pub(super) struct Actor {
     /// exclusion plan (bounded per desired). Empty ⇒ full generation.
     /// Cleared when the desired digest changes.
     pub(super) excluded: std::collections::BTreeSet<String>,
+    /// DO classes (unique keys) the current generation launches
+    /// without: their placement or restore failed, so their bindings
+    /// are stand-ins that reject every call as retryable. Empty ⇒
+    /// every class launched. Applied on every rebuild like `excluded`
+    /// and cleared when the desired digest changes.
+    pub(super) degraded_do: std::collections::BTreeSet<String>,
     /// PT1: runaway watchdog state for the ACTIVE generation —
     /// reset whenever a new generation installs (cpu_seconds and the
     /// consecutive-failure counter are per-pid).
