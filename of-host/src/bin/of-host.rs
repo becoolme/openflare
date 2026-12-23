@@ -598,6 +598,13 @@ async fn run_async(
                 poll: std::time::Duration::from_millis(100),
                 wal_replay_max_bytes,
             });
+            // Exports stage under the migrator tmp root and clean up via
+            // drop guards; a crash mid-export leaves those behind. No export
+            // runs yet at this point, so every leftover is stale.
+            let swept = of_host::do_export::sweep_stale_export_temps(&mig.tmp_root);
+            if swept > 0 {
+                tracing::info!(swept, "do export: removed stale temp entries");
+            }
             (Some(ctx), Some(mig))
         }
         None => (None, None),

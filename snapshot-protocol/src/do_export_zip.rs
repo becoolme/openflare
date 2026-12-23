@@ -329,6 +329,7 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<ZipEntry<'_>>> {
     }
 
     let mut entries = Vec::with_capacity(count as usize);
+    let mut seen_names = std::collections::HashSet::with_capacity(count as usize);
     let mut pos = central_offset;
     for _ in 0..count {
         if read_u32(bytes, pos)? != CENTRAL_SIG {
@@ -371,10 +372,7 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<ZipEntry<'_>>> {
         if !valid_zip_name(name) {
             return Err(invalid_data("unsafe zip entry name"));
         }
-        if entries
-            .iter()
-            .any(|entry: &ZipEntry<'_>| entry.name == name)
-        {
+        if !seen_names.insert(name) {
             return Err(invalid_data("duplicate zip entry name"));
         }
 

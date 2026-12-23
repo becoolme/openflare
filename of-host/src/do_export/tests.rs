@@ -721,3 +721,22 @@ fn genesis_segments_fail_closed() {
     let err = export(&store, &dir, STEM).unwrap_err();
     assert!(matches!(err, ExportError::UnsupportedSource(_)));
 }
+
+#[test]
+fn startup_sweep_removes_only_export_leftovers() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("do-export-abc-1-0")).unwrap();
+    std::fs::write(root.path().join("do-export-abc-1-0").join("x.sqlite"), b"x").unwrap();
+    std::fs::write(root.path().join("do-export-artifact-abc-u.zip"), b"z").unwrap();
+    std::fs::create_dir(root.path().join("mig-stage-keep")).unwrap();
+    assert_eq!(super::sweep_stale_export_temps(root.path()), 2);
+    let left: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, vec!["mig-stage-keep".to_string()]);
+    assert_eq!(
+        super::sweep_stale_export_temps(&root.path().join("missing")),
+        0
+    );
+}

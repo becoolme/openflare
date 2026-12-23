@@ -152,6 +152,34 @@ struct HostArtifact {
     replayed_through_lsn: Option<u64>,
 }
 
+/// Spool dirs are keyed by controller pid; remove the ones whose process is
+/// gone so a crashed controller's half-written artifacts do not pile up.
+fn sweep_dead_spool_dirs(tmp: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return;
+    };
+    let me = std::process::id();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("of-doexport-"))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        // SAFETY: kill with signal 0 only probes for existence.
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !alive {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Temp spool guard -- the artifact copy is deleted when the guard drops,
 /// whatever path execution takes.
 struct TempSpool(std::path::PathBuf);
@@ -159,6 +187,8 @@ impl TempSpool {
     fn create(op_id: &str) -> Result<Self, String> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!("of-doexport-{}", std::process::id()));
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| sweep_dead_spool_dirs(&std::env::temp_dir()));
         of_securefs::ensure_secure_dir(&dir).map_err(|e| format!("export spool dir setup: {e}"))?;
         let safe_op: String = op_id
             .chars()
@@ -657,7 +687,14 @@ impl DoExportExecutor {
             Err(execution) => return execution,
         };
         let mut inflight = self.inflight.lock().unwrap();
-        if inflight.len() >= DO_EXPORT_CONCURRENCY {
+        // Count only running tasks: a finished entry whose op is never
+        // redelivered (cancelled plane-side) holds no host work and must not
+        // block new exports until its expiry.
+        let running = inflight
+            .values()
+            .filter(|e| !e.handle.is_finished())
+            .count();
+        if running >= DO_EXPORT_CONCURRENCY {
             return DoExportExecution::Defer;
         }
         let exec = self.clone();

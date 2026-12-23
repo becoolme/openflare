@@ -93,6 +93,35 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), ExportError> {
     Ok(())
 }
 
+/// Remove `do-export-*` stage dirs and artifact zips left in `root` by a
+/// previous process (crash or kill mid-export). Call only before any export
+/// can start in this process. Returns how many entries were removed.
+pub fn sweep_stale_export_temps(root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("do-export-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let gone = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
+            Ok(_) => std::fs::remove_file(&path).is_ok(),
+            Err(_) => false,
+        };
+        if gone {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn stage_path(out_dir: &Path, stem: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
