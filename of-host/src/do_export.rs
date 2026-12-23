@@ -37,22 +37,12 @@ pub enum ExportError {
     Corrupt(String),
     #[error("durable object not found")]
     ObjectNotFound,
-    #[error("no committed snapshot exists for the class")]
-    NoSnapshot,
     #[error("export source is not supported: {0}")]
     UnsupportedSource(String),
     #[error("object state is not exportable from cold storage: {0}")]
     Unexportable(String),
     #[error("export deadline exceeded")]
     Timeout,
-}
-
-/// Whether the object-store state can be exported at all. This enum exists
-/// as the typed boundary for the host admin route; cold-only phase 1 has no
-/// unsupported-source cases of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportSupport {
-    Supported,
 }
 
 /// Reconstructed export artifact. `file` (and the optional SQLite journal
@@ -604,7 +594,7 @@ fn export_error_response(err: &ExportError) -> (StatusCode, &'static str) {
     }
     match err {
         ExportError::ObjectNotFound => (StatusCode::NOT_FOUND, "object not found"),
-        ExportError::NoSnapshot | ExportError::UnsupportedSource(_) => (
+        ExportError::UnsupportedSource(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported export source",
         ),

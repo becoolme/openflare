@@ -52,7 +52,6 @@ const BARE_FLAGS: &[&str] = &[
     "--yes",
     "--pipe",
     "--follow",
-    "--force",
     "--strict",
     "--preview",
     "--auto",

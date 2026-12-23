@@ -891,6 +891,9 @@ an existing file; an explicit `--output` path may be replaced atomically.
 object stem. An incomplete export still exits 0: scripts must inspect the
 `incomplete` field in `--json` output rather than inferring freshness from the
 status code. The command also prints a human-readable warning in that case.
+Export artifacts are capped at 1 GiB end to end (the same transfer-artifact
+ceiling as database exports); a larger object fails the operation instead of
+producing a truncated file.
 
 Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
