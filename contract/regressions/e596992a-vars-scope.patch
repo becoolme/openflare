@@ -1,6 +1,6 @@
---- a/vrt-config/src/capnp.rs
-+++ b/vrt-config/src/capnp.rs
-@@ -3404,9 +3404,9 @@ pub fn resolve_var<'m>(
+--- a/of-config/src/capnp/names.rs
++++ b/of-config/src/capnp/names.rs
+@@ -52,9 +52,9 @@ pub fn resolve_var<'m>(
      tenant_id: &str,
      var_ref: &str,
  ) -> Result<&'m str, ConfigError> {

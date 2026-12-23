@@ -60,7 +60,7 @@ try {
   for (const anchor of ['vars.get(tenant_id)', 'vars.values()', 'find_map(|m| m.get(var_ref))']) {
     if (!patchText.includes(anchor)) throw new Error(`regression patch is missing anchor ${anchor}`)
   }
-  const sourcePath = path.join(copyRoot, 'of-config/src/capnp.rs')
+  const sourcePath = path.join(copyRoot, 'of-config/src/capnp/names.rs')
   const source = readFileSync(sourcePath, 'utf8')
   if (!source.includes(fixed)) throw new Error('fixed tenant-scoped lookup anchor not found')
   const targetDir = process.env.OPENFLARE_MUTATION_TARGET_DIR ?? path.join(copyRoot, '.cargo-target')
