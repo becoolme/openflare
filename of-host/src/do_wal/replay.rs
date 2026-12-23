@@ -32,7 +32,7 @@ pub enum WalErr {
 /// Outcome of one replay pass (restore path).
 #[derive(Debug, Default)]
 pub struct ReplayReport {
-    /// `{epoch}/0/` stems skipped by policy (P0-C — never adoptable).
+    /// `{epoch}/0/` stems skipped by policy (P0-C -- never adoptable).
     pub genesis_segments_skipped: u64,
     pub stems_seen: usize,
     pub stems_applied: usize,
@@ -44,38 +44,38 @@ pub struct ReplayReport {
     pub segs_skipped: usize,
     /// Chain ended early (gap / corrupt / missing head).
     pub truncated: bool,
-    /// Adoption vetoed by invariant I1 — the baseline was committed
+    /// Adoption vetoed by invariant I1 -- the baseline was committed
     /// by a different epoch or is a `Final` image; segments were
     /// never consulted.
     pub epoch_mismatch: bool,
     /// Stems whose chain was SELECTED (anchor proved coverage,
     /// frames above the image boundary existed) but whose
-    /// fold/apply/integrity step then FAILED — i.e. data that should
+    /// fold/apply/integrity step then FAILED -- i.e. data that should
     /// have been adopted was not. Callers must treat `>0` as a
     /// restore failure (retryable), never as a clean restore: the
     /// image alone is self-consistent but silently NEWER-state-
     /// dropping. Distinct from `segs_skipped`, which counts
-    /// policy-legitimate skips — foreign epochs/seqs, empty chains,
+    /// policy-legitimate skips -- foreign epochs/seqs, empty chains,
     /// frames below the image floor, torn tails, and the I3
     /// coverage-proven "serve the image" shapes.
     pub stems_rejected: usize,
     /// MIG-17c-r2: listed segs that broke the chain while LATER
     /// segments at the same `{epoch}/{seq}` label provably exist in
-    /// the listing — an interior hole or a corrupt interior object
+    /// the listing -- an interior hole or a corrupt interior object
     /// (bad sha/magic, wrong epoch/id/lsn, broken wal_begin link),
     /// NOT a torn tail. Interior corruption is repairable state loss
-    /// → every stem it hits counts into `stems_rejected` (fail
+    /// -> every stem it hits counts into `stems_rejected` (fail
     /// closed) and `of_host_do_wal_replay_segs_corrupt_total`. A
-    /// break with NO later segments stays `truncated` — the classic
+    /// break with NO later segments stays `truncated` -- the classic
     /// writer-died-mid-upload tail, a legitimate skip.
     pub segs_corrupt: usize,
     /// MIG-17c-r3: listed segs that could not be adopted because the
     /// cumulative frame bytes crossed `replay_max_bytes`. NOT
-    /// corruption — a configured bound, unfixable by retry alone
+    /// corruption -- a configured bound, unfixable by retry alone
     /// (needs a larger `doWalReplayMaxBytes` or chain abandonment
-    /// per the §13 runbook). Every stem it hits still counts into
+    /// per the section 13 runbook). Every stem it hits still counts into
     /// `stems_rejected`: the capped-out segments ARE committed
-    /// writes, and serving image+prefix would silently drop them —
+    /// writes, and serving image+prefix would silently drop them --
     /// even when the cap lands exactly on the chain's tail (that
     /// last seg is committed data, not a torn tail).
     pub cap_exceeded: usize,
@@ -142,7 +142,7 @@ pub struct StemReplay {
 /// block has early `?` returns (stage creation, baseline copy,
 /// swap rename) and a `continue` (unfoldable image journal) that
 /// bypass end-of-iteration cleanup; the guard makes removal happen
-/// on every exit path. A host crash cannot run `Drop` — that
+/// on every exit path. A host crash cannot run `Drop` -- that
 /// leftover is the sweep's job, through the stage suffix in
 /// `crate::do_placement::LEASE_FILE_SUFFIXES`.
 struct ReplayStageGuard(PathBuf);
@@ -192,7 +192,7 @@ fn scan_stem_chain(
     tenant: &str,
 ) -> Result<StemChain, WalErr> {
     // RV-R28 #3: the chain listing is scoped to THIS stem's own
-    // `{stem}/{epoch}/{seq}/` prefix — bounded by that chain's
+    // `{stem}/{epoch}/{seq}/` prefix -- bounded by that chain's
     // segment count, never the whole class's key space.
     let pfx = format!(
         "{}{stem}/{writer_epoch:016x}/{snap_seq:016x}/",
@@ -216,8 +216,8 @@ fn scan_stem_chain(
     let mut expect_wal_begin: Option<u64> = None;
     // MIG-17c-r2: is the break INTERIOR corruption or a torn
     // tail? `later(idx)` = the listing still contains chain segs
-    // for this `{epoch}/{seq}` label after `idx` — the gap is
-    // interior (repairable corruption → reject), not a tail.
+    // for this `{epoch}/{seq}` label after `idx` -- the gap is
+    // interior (repairable corruption -> reject), not a tail.
     let later = |at: usize| -> bool {
         entries[at + 1..].iter().any(|x| {
             matches!(
@@ -236,7 +236,7 @@ fn scan_stem_chain(
         }
         out.listed += 1;
         if lsn != expect_lsn {
-            // Missing head/interior seg — the entry itself IS a
+            // Missing head/interior seg -- the entry itself IS a
             // later chain seg, so the hole is always interior.
             out.corrupt += 1;
             break;
@@ -258,7 +258,7 @@ fn scan_stem_chain(
                     tracing::error!(
                         tenant = %tenant, class = %class_key, stem = %stem,
                         lsn, err = %se, key = %e.key,
-                        "do wal replay: interior segment undecodable — stem rejected"
+                        "do wal replay: interior segment undecodable -- stem rejected"
                     );
                 } else {
                     out.truncated = true;
@@ -273,7 +273,20 @@ fn scan_stem_chain(
                 tracing::error!(
                     tenant = %tenant, class = %class_key, stem = %stem,
                     lsn, seg_epoch = s.epoch, seg_db = %s.database_id,
-                    "do wal replay: interior segment failed identity re-verify — stem rejected"
+                    "do wal replay: interior segment failed identity re-verify -- stem rejected"
+                );
+            } else {
+                out.truncated = true;
+            }
+            break;
+        }
+        if out.page_size != 0 && s.page_size != out.page_size {
+            if later(ei) {
+                out.corrupt += 1;
+                tracing::error!(
+                    tenant = %tenant, class = %class_key, stem = %stem,
+                    lsn, seg_page_size = s.page_size, chain_page_size = out.page_size,
+                    "do wal replay: interior segment page size mismatch -- stem rejected"
                 );
             } else {
                 out.truncated = true;
@@ -287,7 +300,7 @@ fn scan_stem_chain(
                     tracing::error!(
                         tenant = %tenant, class = %class_key, stem = %stem,
                         lsn, seg_wal_begin = s.wal_begin, expect_wal_begin = wb,
-                        "do wal replay: interior chain link broken — stem rejected"
+                        "do wal replay: interior chain link broken -- stem rejected"
                     );
                 } else {
                     out.truncated = true;
@@ -334,8 +347,8 @@ fn read_image_anchor(
     snap_seq: u64,
     tenant: &str,
 ) -> Result<Option<(u64, u64)>, WalErr> {
-    // I3/P0-B: anchor v2 {B,E} — B = boundary below which the
-    // image provably covers; E = WAL end at image-taken (≥ M).
+    // I3/P0-B: anchor v2 {B,E} -- B = boundary below which the
+    // image provably covers; E = WAL end at image-taken (>= M).
     let akey = anchor_key(class_key, stem, writer_epoch, snap_seq);
     match of_objstore::block_on_store(store.get(&akey)) {
         Ok(Some(o)) if o.body.len() == 17 && o.body[0] == 2 => Ok(Some((
@@ -344,10 +357,10 @@ fn read_image_anchor(
         ))),
         Ok(_) => {
             // A chain EXISTS at our label but the anchor is
-            // missing/legacy → cannot prove coverage →
+            // missing/legacy -> cannot prove coverage ->
             // serve the image alone (I3). Acceptable: the
             // image is self-consistent and the chain's
-            // coverage boundary is unprovable — adopting
+            // coverage boundary is unprovable -- adopting
             // unbound frames could regress the image.
             crate::metrics::registry().inc(
                 "of_host_do_wal_replay_anchor_missing_total",
@@ -357,7 +370,7 @@ fn read_image_anchor(
             tracing::warn!(
                 tenant = %tenant, class = %class_key, stem = %stem,
                 epoch = writer_epoch, seq = snap_seq,
-                "do wal replay: no v2 anchor for baseline seq — stem skipped"
+                "do wal replay: no v2 anchor for baseline seq -- stem skipped"
             );
             Ok(None)
         }
@@ -383,9 +396,9 @@ fn cut_chain_at_commit(
     image_end: u64,
 ) -> (Vec<ChainFrame>, ChainCut) {
     // I3: drop every frame below the image boundary, then require
-    // the chain to actually CONTAIN the boundary — a chain that
+    // the chain to actually CONTAIN the boundary -- a chain that
     // starts past `image_frame` leaves a hole the image does not
-    // cover → never applied.
+    // cover -> never applied.
     frames.retain(|f| f.index >= image_frame);
     if frames.is_empty() {
         return (frames, ChainCut::EmptyBelowFloor);
@@ -394,15 +407,15 @@ fn cut_chain_at_commit(
         let chain_start = frames[0].index;
         return (frames, ChainCut::StartsAboveFloor { chain_start });
     }
-    // Apply only through the last commit boundary — a torn tail
+    // Apply only through the last commit boundary -- a torn tail
     // is never installed.
     let Some(lc) = frames.iter().rposition(|f| f.frame.commit_db_size != 0) else {
         return (frames, ChainCut::NoCommit);
     };
     // P0-B (I3): the image is a FLOOR. The applied cut must reach
-    // ≥ E (WAL end at image-taken ≥ image mxFrame) — a chain cut
+    // >= E (WAL end at image-taken >= image mxFrame) -- a chain cut
     // short inside (B,E) would revert pages the image already
-    // holds a NEWER version of → apply NOTHING for this stem.
+    // holds a NEWER version of -> apply NOTHING for this stem.
     if frames[lc].index + 1 < image_end {
         let last_commit = frames[lc].index;
         return (frames, ChainCut::ShortOfImageEnd { last_commit });
@@ -442,7 +455,7 @@ fn apply_frames_to_image(
         .open(staged)
         .map_err(WalErr::Io)?;
     seg::apply_frames(&mut f, &apply_seg)?;
-    // P0-4: `Ok(false)` IS a failure — `?` alone only
+    // P0-4: `Ok(false)` IS a failure -- `?` alone only
     // surfaces the io error, not a failed check.
     if !of_sql::wal::integrity_ok(staged).map_err(|e| WalErr::Integrity(e.to_string()))? {
         return Err(WalErr::Integrity(format!(
@@ -474,7 +487,7 @@ pub fn replay_stem(
 ) -> Result<StemReplay, WalErr> {
     let mut out = StemReplay::default();
     // I1: segments are adoptable only on top of a baseline the LAST
-    // writer committed itself — and a Final image is already complete.
+    // writer committed itself -- and a Final image is already complete.
     if baseline.kind == crate::do_placement_store::SnapKind::Final || baseline.epoch != writer_epoch
     {
         return Ok(out);
@@ -541,17 +554,17 @@ pub fn replay_stem(
 /// Restore-time replay: apply `writer_epoch` segments on top of the
 /// restored baseline in `class_dir`.
 ///
-/// Chain rules (§6.11, I1–I3):
-/// - `Final` baselines adopt NO chain — the image is complete (the
+/// Chain rules (section 6.11, I1-I3):
+/// - `Final` baselines adopt NO chain -- the image is complete (the
 ///   writer had already exited); likewise a baseline committed by a
-///   different epoch (`snap.epoch != writer_epoch`) adopts nothing —
+///   different epoch (`snap.epoch != writer_epoch`) adopts nothing --
 ///   segments under another epoch's seq are unprovable;
 /// - genesis (`baseline = None`) requires the epoch's `{epoch}/0/`
 ///   chain to contain the full stream; a stem that listed segments
-///   but applied zero frames is a dead chain → `Err` (fail closed —
+///   but applied zero frames is a dead chain -> `Err` (fail closed --
 ///   an empty db is NOT an acceptable outcome for a db that had
 ///   committed data);
-/// - non-genesis stems need their per-db `anchor` object — `B`
+/// - non-genesis stems need their per-db `anchor` object -- `B`
 ///   (the image coverage boundary recorded at the backup's begin);
 ///   the chain must contain index `B` contiguously and replay
 ///   applies only frames `>= B` through the last commit;
@@ -570,15 +583,15 @@ pub fn replay_for_restore(
     let mut report = ReplayReport::default();
     if let Some(s) = baseline {
         // I1: segments are adoptable only on top of a baseline the
-        // LAST writer committed itself — and a Final image is already
-        // complete (writer dead → nothing could follow it).
+        // LAST writer committed itself -- and a Final image is already
+        // complete (writer dead -> nothing could follow it).
         if s.kind == crate::do_placement_store::SnapKind::Final || s.epoch != writer_epoch {
             report.epoch_mismatch = true;
             if s.epoch != writer_epoch {
                 tracing::warn!(
                     tenant = %tenant, class = %class_key,
                     snap_epoch = s.epoch, writer_epoch,
-                    "do wal replay skipped — baseline epoch != writer epoch (I1)"
+                    "do wal replay skipped -- baseline epoch != writer epoch (I1)"
                 );
             }
             return Ok(report);
@@ -599,12 +612,12 @@ pub fn replay_for_restore(
     }
     let wpfx = wal_prefix(class_key);
     // RV-R8 #7 + RV-R28 #3: stem discovery enumerates the per-stem
-    // "directories" — NOT a flat list of the whole class prefix. A
-    // class can hold >65k WAL keys (every stem × epoch × seq —
+    // "directories" -- NOT a flat list of the whole class prefix. A
+    // class can hold >65k WAL keys (every stem x epoch x seq --
     // including not-yet-GC'd old segments): a flat list truncates on
     // S3 and either silently drops instances or fails every restore
     // forever. `list_children` folds keys into `{wpfx}{stem}/`
-    // CommonPrefixes — bounded by the STEM count, not the segment
+    // CommonPrefixes -- bounded by the STEM count, not the segment
     // count. Err or truncation still fails closed.
     let stem_page = match of_objstore::block_on_store(store.list_children(&wpfx, "/")) {
         Ok(page) => page,
@@ -617,7 +630,7 @@ pub fn replay_for_restore(
         )));
     }
     for cp in &stem_page.common_prefixes {
-        // `{wpfx}{stem}/` — a nested remainder would mean a '/'
+        // `{wpfx}{stem}/` -- a nested remainder would mean a '/'
         // inside a stem name, which the key layout never produces:
         // ignore rather than replay an unprovable chain.
         let Some(rest) = cp.strip_prefix(&wpfx) else {
@@ -630,7 +643,7 @@ pub fn replay_for_restore(
         stems.insert(stem.to_string(), true);
     }
     for e in &stem_page.entries {
-        // Objects directly under `do/{class}/wal/` — none expected;
+        // Objects directly under `do/{class}/wal/` -- none expected;
         // keep the old stem-discovery semantics for any odd layout.
         if let Some((stem, ep, sq, lsn)) = parse_wal_key(&e.key) {
             if ep == writer_epoch && sq == snap_seq && lsn != u64::MAX {
@@ -642,15 +655,15 @@ pub fn replay_for_restore(
     for stem in stems.keys() {
         report.stems_seen += 1;
         // P0-C: genesis segments (`{epoch}/0/`) are NEVER adoptable
-        // — a fresh WAL's ckpt_seq==0 cannot prove completeness
+        // -- a fresh WAL's ckpt_seq==0 cannot prove completeness
         // (WAL delete+recreate restarts it), so `{}/0` chains are
         // inherently unverifiable. Warn + metric; never apply, never
-        // refuse launch — flag-off parity (empty dir → empty db).
+        // refuse launch -- flag-off parity (empty dir -> empty db).
         if genesis {
             report.genesis_segments_skipped += 1;
             tracing::warn!(
                 tenant = %tenant, class = %class_key, stem = %stem,
-                "do wal replay: genesis-era segments present but never adoptable — serving empty image"
+                "do wal replay: genesis-era segments present but never adoptable -- serving empty image"
             );
             continue;
         }
@@ -676,8 +689,8 @@ pub fn replay_for_restore(
         report.cap_exceeded += scan.capped;
         report.truncated |= scan.truncated;
         if scan.capped > 0 {
-            // Not repairable by retry alone — needs a bigger
-            // `doWalReplayMaxBytes` or §13 chain abandonment.
+            // Not repairable by retry alone -- needs a bigger
+            // `doWalReplayMaxBytes` or section 13 chain abandonment.
             report.stems_rejected += 1;
             let (lsn, tb) = scan.cap_at.unwrap_or((0, total_bytes));
             crate::metrics::registry().inc(
@@ -688,13 +701,13 @@ pub fn replay_for_restore(
             tracing::error!(
                 tenant = %tenant, class = %class_key, stem = %stem,
                 lsn, total_bytes = tb, cap = replay_max_bytes,
-                "do wal replay: replay_max_bytes exceeded — stem rejected (needs larger cap or chain abandonment; retry alone won't converge)"
+                "do wal replay: replay_max_bytes exceeded -- stem rejected (needs larger cap or chain abandonment; retry alone won't converge)"
             );
             continue;
         }
         if scan.corrupt > 0 {
             // Fail closed: the hole means the chain's tail is
-            // unprovable — adopting the intact prefix would silently
+            // unprovable -- adopting the intact prefix would silently
             // drop the missing range, and retry-after-repair is the
             // only honest path. The stem is rejected wholesale (its
             // collected prefix is NOT applied).
@@ -707,12 +720,12 @@ pub fn replay_for_restore(
             tracing::error!(
                 tenant = %tenant, class = %class_key, stem = %stem,
                 corrupt = scan.corrupt,
-                "do wal replay: interior corrupt segment(s) — stem rejected (fail closed)"
+                "do wal replay: interior corrupt segment(s) -- stem rejected (fail closed)"
             );
             continue;
         }
         // RV-R28 #3: a stem with zero segments at our (epoch,
-        // snap_seq) label has nothing adoptable — skip before the
+        // snap_seq) label has nothing adoptable -- skip before the
         // anchor read so dead/foreign stems never spam warns or GETs.
         if scan.listed == 0 {
             continue;
@@ -727,8 +740,8 @@ pub fn replay_for_restore(
             ChainCut::EmptyBelowFloor | ChainCut::NoCommit => continue,
             ChainCut::StartsAboveFloor { chain_start } => {
                 // The image covers up to `image_frame` and the chain
-                // starts ABOVE it — the `(image_frame, chain_start)`
-                // range exists in neither → serving the image alone is
+                // starts ABOVE it -- the `(image_frame, chain_start)`
+                // range exists in neither -> serving the image alone is
                 // the only honest restore (I3). Metric + warn expose it.
                 report.segs_skipped += 1;
                 crate::metrics::registry().inc(
@@ -739,7 +752,7 @@ pub fn replay_for_restore(
                 tracing::warn!(
                     tenant = %tenant, class = %class_key, stem = %stem,
                     image_frame, chain_start,
-                    "do wal replay: chain starts above image boundary — serving baseline"
+                    "do wal replay: chain starts above image boundary -- serving baseline"
                 );
                 continue;
             }
@@ -748,7 +761,7 @@ pub fn replay_for_restore(
                 tracing::warn!(
                     tenant = %tenant, class = %class_key, stem = %stem,
                     last_commit, image_end,
-                    "do wal replay: chain cut short of image end — serving baseline"
+                    "do wal replay: chain cut short of image end -- serving baseline"
                 );
                 continue;
             }
@@ -758,13 +771,13 @@ pub fn replay_for_restore(
         report.last_commit_frame = commit_frame;
         report.frames_applied += commit_len;
         // Stage: copy existing db (or start empty), apply, verify,
-        // swap — baseline stays intact on any failure.
+        // swap -- baseline stays intact on any failure.
         let dst = class_dir.join(format!("{stem}.sqlite"));
         // Fixed per-class stage name (#418): the suffix the sweep,
         // tombstone purge and transfer sibling contract map through
         // `WAL_REPLAY_STAGE_SUFFIX`. Stems replay sequentially, so
         // one stage dir per class needs no stem in the name. The
-        // guard removes the stage on every exit path below — the
+        // guard removes the stage on every exit path below -- the
         // fold-journal `continue` and the `?` returns included.
         let stage = class_dir
             .with_extension(crate::do_placement::WAL_REPLAY_STAGE_SUFFIX.trim_start_matches('.'));
@@ -774,15 +787,15 @@ pub fn replay_for_restore(
         let staged = stage.join(format!("{stem}.sqlite"));
         if dst.exists() {
             // The image may carry a `-wal` (backup-style restore).
-            // A raw copy would drop it → fold it into the main file
+            // A raw copy would drop it -> fold it into the main file
             // first; a busy/corrupt journal means the image state is
-            // unverifiable → skip apply, serve the image untouched.
+            // unverifiable -> skip apply, serve the image untouched.
             if Path::new(&format!("{}-wal", dst.display())).exists() {
                 match of_sql::wal::fold_journal(&dst) {
                     Ok(true) => {}
                     r => {
                         // MIG-17c: an unfoldable image journal means
-                        // the base image can't be proven — rejecting
+                        // the base image can't be proven -- rejecting
                         // is retryable (busy can clear), skipping is
                         // silent loss of every selected frame.
                         report.stems_rejected += 1;
@@ -790,12 +803,12 @@ pub fn replay_for_restore(
                             Ok(false) => tracing::error!(
                                 tenant = %tenant, class = %class_key, stem = %stem,
                                 reason = "busy",
-                                "do wal replay: destination image journal won't fold — stem rejected"
+                                "do wal replay: destination image journal won't fold -- stem rejected"
                             ),
                             Err(e) => tracing::error!(
                                 tenant = %tenant, class = %class_key, stem = %stem,
                                 err = %e,
-                                "do wal replay: destination image journal won't fold — stem rejected"
+                                "do wal replay: destination image journal won't fold -- stem rejected"
                             ),
                             Ok(true) => unreachable!(),
                         }
@@ -810,7 +823,7 @@ pub fn replay_for_restore(
             Ok(()) => {
                 // A stray `-wal`/`-shm` beside dst (image remnant or
                 // hot-journal junk) would hot-recover ITS frames over
-                // the swapped file → page-level revert. The swapped
+                // the swapped file -> page-level revert. The swapped
                 // main file is already complete; drop journal files
                 // before the swap (P0-B hardening).
                 let _ = std::fs::remove_file(format!("{}-wal", dst.display()));
@@ -819,13 +832,13 @@ pub fn replay_for_restore(
                 report.stems_applied += 1;
             }
             Err(e) => {
-                // MIG-17c: counted — the caller converts this into a
+                // MIG-17c: counted -- the caller converts this into a
                 // typed restore failure (marker stays, retry re-runs)
                 // instead of silently serving the older image.
                 report.stems_rejected += 1;
                 tracing::error!(
                     tenant = %tenant, class = %class_key, stem = %stem, err = %e,
-                    "do wal replay rejected db — stem counted rejected"
+                    "do wal replay rejected db -- stem counted rejected"
                 );
             }
         }

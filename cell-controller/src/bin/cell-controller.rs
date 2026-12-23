@@ -236,7 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
-    // Transfer artifact channel — deterministic construction from the same
+    // Transfer artifact channel -- deterministic construction from the same
     // control-plane URL/cell/token the op channel uses. D1 EXPORT/IMPORT and
     // DO_EXPORT share it; D1 transfer ops never ride the legacy plane_d1_ops
     // table. The client is cheap to construct even when no D1 data plane is
@@ -251,7 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             Ok(p) => Some(std::sync::Arc::new(p)),
             Err(e) => {
-                tracing::error!(%e, "transfer artifact plane init failed — artifact ops disabled");
+                tracing::error!(%e, "transfer artifact plane init failed -- artifact ops disabled");
                 None
             }
         }
@@ -379,31 +379,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    // DO export uses the same exclusion-aware pod map and the transfer
-    // artifact channel. Any pod can reconstruct because the input is the
-    // cell's shared object store, not the placement holder's live files.
-    let do_export_exec = if config.pods.is_empty() {
-        None
-    } else {
-        d1_transfer_plane.as_ref().and_then(|plane| {
-            let pods: Vec<(String, String)> = config
-                .pods
-                .iter()
-                .map(|p| (p.id.clone(), p.readyz.clone()))
-                .collect();
-            match cell_controller::do_export::DoExportExecutor::new(
-                &pods,
-                std::time::Duration::from_secs(20 * 60),
-                plane.clone(),
-            ) {
-                Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
-                Err(e) => {
-                    tracing::error!(%e, "do export executor init failed — kind disabled");
-                    None
-                }
-            }
-        })
-    };
+    // Any pod can reconstruct because the input is the cell's shared object
+    // store, not the placement holder's live files.
+    let do_export_exec = cell_controller::do_export::production_executor(
+        &config.pods,
+        std::time::Duration::from_secs(20 * 60),
+        d1_transfer_plane.clone(),
+        pod_exclusions.clone(),
+    );
 
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,

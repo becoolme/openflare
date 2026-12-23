@@ -19,6 +19,10 @@ pub const DO_EXPORT_KIND: &str = "DO_EXPORT";
 const MAX_HOST_ERROR_CHARS: usize = 300;
 const MAX_HOST_ERROR_BYTES: usize = 64 * 1024;
 const MAX_EXPORT_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Host reconstruction and artifact upload can take minutes. Keep two
+/// concurrent exports per cell so one object cannot monopolize the serial
+/// cell-ops loop, while still bounding host/object-store and transfer work.
+const DO_EXPORT_CONCURRENCY: usize = 2;
 
 pub fn is_do_export_kind(kind: &str) -> bool {
     kind == DO_EXPORT_KIND
@@ -46,11 +50,19 @@ fn valid_digest_hex(s: &str) -> bool {
 }
 
 fn valid_artifact_op_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    // The transfer-artifact endpoint is keyed by the plane's UUID op id.
+    // Keep this as a shape check, not a UUID version/variant check, because
+    // the wire contract only promises lowercase UUID text.
+    if id.len() != 36 {
+        return false;
+    }
+    id.bytes().enumerate().all(|(idx, b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+        }
+    })
 }
 
 fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
@@ -140,7 +152,7 @@ struct HostArtifact {
     replayed_through_lsn: Option<u64>,
 }
 
-/// Temp spool guard — the artifact copy is deleted when the guard drops,
+/// Temp spool guard -- the artifact copy is deleted when the guard drops,
 /// whatever path execution takes.
 struct TempSpool(std::path::PathBuf);
 impl TempSpool {
@@ -154,7 +166,13 @@ impl TempSpool {
             .take(64)
             .collect();
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Self(dir.join(format!("of-doexport-{safe_op}-{seq}.zip"))))
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(Self(
+            dir.join(format!("of-doexport-{safe_op}-{nanos}-{seq}.zip")),
+        ))
     }
     fn path(&self) -> &std::path::Path {
         &self.0
@@ -166,12 +184,53 @@ impl Drop for TempSpool {
     }
 }
 
+struct DoExportInflight {
+    seq: i64,
+    expires_at: i64,
+    handle: tokio::task::JoinHandle<DoExportExecution>,
+}
+
+struct PreparedDoExport {
+    pod_base: String,
+    request: serde_json::Value,
+    timeout: Duration,
+}
+
+/// The executor is cheap to clone: every field is shared client/configuration
+/// state, and `inflight` is a handle registry rather than task state.
+#[derive(Clone)]
 pub struct DoExportExecutor {
     pods: BTreeMap<String, String>,
     http: reqwest::Client,
     timeout: Duration,
     transfer_plane: std::sync::Arc<crate::d1ops::D1TransferPlane>,
     exclusions: Option<std::sync::Arc<crate::pod_exclusion::PodExclusions>>,
+    inflight: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DoExportInflight>>>,
+}
+
+/// Build the production relay from the file-channel pod specification.
+/// Invalid pod URLs or a missing transfer-artifact channel disable the
+/// capability; they never produce an executor that would strand ops.
+pub fn production_executor(
+    pods: &[crate::file_channel::FilePodSpec],
+    timeout: Duration,
+    transfer_plane: Option<std::sync::Arc<crate::d1ops::D1TransferPlane>>,
+    exclusions: std::sync::Arc<crate::pod_exclusion::PodExclusions>,
+) -> Option<DoExportExecutor> {
+    if pods.is_empty() {
+        return None;
+    }
+    let entries: Vec<(String, String)> = pods
+        .iter()
+        .map(|pod| (pod.id.clone(), pod.readyz.clone()))
+        .collect();
+    match DoExportExecutor::new(&entries, timeout, transfer_plane?) {
+        Ok(executor) => Some(executor.with_exclusions(exclusions)),
+        Err(error) => {
+            tracing::error!(%error, "do export executor init failed -- kind disabled");
+            None
+        }
+    }
 }
 
 impl DoExportExecutor {
@@ -209,6 +268,7 @@ impl DoExportExecutor {
             timeout,
             transfer_plane,
             exclusions: None,
+            inflight: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -357,46 +417,56 @@ impl DoExportExecutor {
         }
     }
 
-    /// Execute one op. `desired` and `desired_expires_at` must be the
-    /// controller's installed signed snapshot read under one lock.
-    pub async fn execute(
+    /// Validate one op against the controller's installed signed snapshot
+    /// read under one lock. Validation is synchronous; only the minutes-long
+    /// host fetch and plane upload move into a background task.
+    fn prepare(
         &self,
         op: &CellOp,
         desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
         desired_expires_at: Option<DateTime<Utc>>,
-    ) -> DoExportExecution {
+    ) -> Result<PreparedDoExport, DoExportExecution> {
         if op.kind != DO_EXPORT_KIND {
-            return DoExportExecution::Terminal(fail(op, "unknown op kind"));
+            return Err(DoExportExecution::Terminal(fail(op, "unknown op kind")));
         }
         if !valid_artifact_op_id(&op.id) {
-            return DoExportExecution::Terminal(fail(op, "invalid op id for artifact upload"));
+            return Err(DoExportExecution::Terminal(fail(
+                op,
+                "invalid op id for artifact upload",
+            )));
         }
         let Some(deadline) = op.expires_at else {
-            return DoExportExecution::Terminal(fail(op, "missing expiresAt"));
+            return Err(DoExportExecution::Terminal(fail(op, "missing expiresAt")));
         };
         let now_epoch = Utc::now().timestamp();
         if now_epoch >= deadline {
-            return DoExportExecution::Terminal(expired(op));
+            return Err(DoExportExecution::Terminal(expired(op)));
         }
         let payload = match serde_json::from_value::<DoExportPayload>(op.payload.clone()) {
             Ok(payload) => payload,
-            Err(_) => return DoExportExecution::Terminal(fail(op, "malformed payload")),
+            Err(_) => return Err(DoExportExecution::Terminal(fail(op, "malformed payload"))),
         };
         if let Err(e) = payload.validate() {
-            return DoExportExecution::Terminal(fail(op, e));
+            return Err(DoExportExecution::Terminal(fail(op, e)));
         }
         if payload.worker_id != op.worker_id {
-            return DoExportExecution::Terminal(fail(op, "workerId mismatch"));
+            return Err(DoExportExecution::Terminal(fail(op, "workerId mismatch")));
         }
         if op.resource_key != payload.class_key {
-            return DoExportExecution::Terminal(fail(op, "resourceKey mismatch"));
+            return Err(DoExportExecution::Terminal(fail(
+                op,
+                "resourceKey mismatch",
+            )));
         }
         let Some(desired) = desired else {
-            return DoExportExecution::Terminal(fail(op, "no desired installed"));
+            return Err(DoExportExecution::Terminal(fail(
+                op,
+                "no desired installed",
+            )));
         };
         let now = Utc::now();
         if desired_expires_at.is_none_or(|expires| now >= expires) {
-            return DoExportExecution::Terminal(fail(op, "desired.expired"));
+            return Err(DoExportExecution::Terminal(fail(op, "desired.expired")));
         }
         let Some((tenant_id, worker)) = desired
             .tenants
@@ -404,38 +474,51 @@ impl DoExportExecutor {
             .flat_map(|t| t.workers.iter().map(move |w| (t.tenant_id.as_str(), w)))
             .find(|(_, w)| w.worker_id == op.worker_id)
         else {
-            return DoExportExecution::Terminal(fail(op, "worker.undeployed"));
+            return Err(DoExportExecution::Terminal(fail(op, "worker.undeployed")));
         };
         let Some(class) = worker
             .durable_object_classes
             .iter()
             .find(|class| class.unique_key == payload.class_key)
         else {
-            return DoExportExecution::Terminal(fail(op, "class.undeclared"));
+            return Err(DoExportExecution::Terminal(fail(op, "class.undeclared")));
         };
         if !class.enable_sql {
-            return DoExportExecution::Terminal(fail(op, "export unsupported for KV-only class"));
+            return Err(DoExportExecution::Terminal(fail(
+                op,
+                "export unsupported for KV-only class",
+            )));
         }
         let Some(pod_id) = self.pod_for(tenant_id, &op.worker_id) else {
-            return DoExportExecution::Defer;
+            return Err(DoExportExecution::Defer);
         };
         let Some(base) = self.pods.get(&pod_id).cloned() else {
-            return DoExportExecution::Defer;
+            return Err(DoExportExecution::Defer);
         };
 
         let remaining = (deadline - now_epoch).max(1) as u64;
-        let timeout = self.timeout.min(Duration::from_secs(remaining));
+        Ok(PreparedDoExport {
+            pod_base: base,
+            request: serde_json::json!({
+                "tenantId": tenant_id,
+                "workerId": op.worker_id,
+                "uniqueKey": payload.class_key,
+                "stem": payload.stem,
+            }),
+            timeout: self.timeout.min(Duration::from_secs(remaining)),
+        })
+    }
+
+    /// Execute the prepared host reconstruction and upload. This is the only
+    /// minutes-long portion and therefore runs in the tracker task, never in
+    /// the serial cell-ops loop.
+    async fn run_export(&self, op: &CellOp, prepared: PreparedDoExport) -> DoExportExecution {
         let artifact = match self
             .post_export(
-                &base,
-                serde_json::json!({
-                    "tenantId": tenant_id,
-                    "workerId": op.worker_id,
-                    "uniqueKey": payload.class_key,
-                    "stem": payload.stem,
-                }),
+                &prepared.pod_base,
+                prepared.request,
                 &op.id,
-                timeout,
+                prepared.timeout,
             )
             .await
         {
@@ -472,7 +555,89 @@ impl DoExportExecutor {
         if let Some(lsn) = artifact.replayed_through_lsn {
             result["replayedThroughLsn"] = serde_json::json!(lsn);
         }
+        result["artifactRef"] = serde_json::json!({
+            "kind": crate::d1ops::D1_TRANSFER_ARTIFACT_KIND,
+            "opId": op.id.clone(),
+        });
         DoExportExecution::Terminal(done(op, result))
+    }
+
+    /// Dispatch or reap one op. The first call validates and spawns, then
+    /// returns `Defer`; later redeliveries remain deferred until the task is
+    /// finished, at which point its already-computed outcome is returned.
+    /// Thus a 20 minute export cannot freeze every unrelated cell op behind
+    /// it. A controller restart loses the in-memory task exactly like the
+    /// D1 long-op tracker: the read-only reconstruction is simply driven
+    /// again on redelivery.
+    pub async fn execute(
+        &self,
+        op: &CellOp,
+        desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
+        desired_expires_at: Option<DateTime<Utc>>,
+    ) -> DoExportExecution {
+        if op.kind != DO_EXPORT_KIND {
+            return DoExportExecution::Terminal(fail(op, "unknown op kind"));
+        }
+        let reap = {
+            let mut inflight = self.inflight.lock().unwrap();
+            let now_epoch = Utc::now().timestamp();
+            let expired: Vec<String> = inflight
+                .iter()
+                .filter(|(_, entry)| now_epoch >= entry.expires_at)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired {
+                if let Some(entry) = inflight.remove(&id) {
+                    // Dropping a JoinHandle would detach the task. Expired
+                    // exports are explicitly aborted so their registry entry
+                    // is bounded and no read-only work outlives its op.
+                    entry.handle.abort();
+                }
+            }
+            if inflight
+                .get(&op.id)
+                .is_some_and(|entry| entry.handle.is_finished())
+            {
+                inflight.remove(&op.id)
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = reap {
+            return match entry.handle.await {
+                Ok(outcome) => outcome,
+                Err(_) => DoExportExecution::Terminal(CellOpAck::without_bookmark(
+                    entry.seq,
+                    "FAILED",
+                    None,
+                    Some("do export task failed".into()),
+                )),
+            };
+        }
+        if self.inflight.lock().unwrap().contains_key(&op.id) {
+            return DoExportExecution::Defer;
+        }
+
+        let prepared = match self.prepare(op, desired, desired_expires_at) {
+            Ok(prepared) => prepared,
+            Err(execution) => return execution,
+        };
+        let mut inflight = self.inflight.lock().unwrap();
+        if inflight.len() >= DO_EXPORT_CONCURRENCY {
+            return DoExportExecution::Defer;
+        }
+        let exec = self.clone();
+        let task_op = op.clone();
+        let handle = tokio::spawn(async move { exec.run_export(&task_op, prepared).await });
+        inflight.insert(
+            op.id.clone(),
+            DoExportInflight {
+                seq: op.seq,
+                expires_at: op.expires_at.unwrap_or(i64::MAX),
+                handle,
+            },
+        );
+        DoExportExecution::Defer
     }
 }
 
@@ -635,7 +800,7 @@ mod tests {
 
     fn op(stem: &str) -> CellOp {
         CellOp {
-            id: "opdoexport1".to_string(),
+            id: "00000000-0000-4000-8000-000000000001".to_string(),
             seq: 7,
             kind: DO_EXPORT_KIND.to_string(),
             worker_id: "team:worker".to_string(),
@@ -663,11 +828,19 @@ mod tests {
         .unwrap()
     }
 
-    fn terminal(execution: DoExportExecution) -> CellOpAck {
-        match execution {
-            DoExportExecution::Terminal(ack) => ack,
-            DoExportExecution::Defer => panic!("expected terminal execution"),
+    async fn terminal(
+        exec: &DoExportExecutor,
+        op: &CellOp,
+        desired: snapshot_protocol::compute_desired::ComputeDesired,
+    ) -> CellOpAck {
+        let expires = Utc::now() + chrono::Duration::minutes(5);
+        for _ in 0..1_000 {
+            match exec.execute(op, Some(&desired), Some(expires)).await {
+                DoExportExecution::Terminal(ack) => return ack,
+                DoExportExecution::Defer => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
         }
+        panic!("export task did not reach a terminal outcome")
     }
 
     #[tokio::test]
@@ -676,14 +849,8 @@ mod tests {
         let base = spawn_services(mock.clone()).await;
         let exec = executor(&base);
         let stem = stem();
-        let ack = terminal(
-            exec.execute(
-                &op(&stem),
-                Some(&desired()),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let op = op(&stem);
+        let ack = terminal(&exec, &op, desired()).await;
         assert_eq!(ack.status, "DONE");
         let result = ack.result.unwrap();
         assert_eq!(result["bytes"], ARTIFACT.len() as u64);
@@ -693,6 +860,14 @@ mod tests {
         assert_eq!(result["snapshot"]["epoch"], 7);
         assert_eq!(result["snapshot"]["seq"], 42);
         assert_eq!(result["replayedThroughLsn"], 11);
+        assert_eq!(
+            result["artifactRef"]["opId"],
+            "00000000-0000-4000-8000-000000000001"
+        );
+        assert_eq!(
+            result["artifactRef"]["kind"],
+            crate::d1ops::D1_TRANSFER_ARTIFACT_KIND
+        );
 
         let host_calls = mock.host_calls.lock().unwrap();
         assert_eq!(host_calls.len(), 1);
@@ -703,10 +878,33 @@ mod tests {
         drop(host_calls);
         let uploads = mock.uploads.lock().unwrap();
         assert_eq!(uploads.len(), 1);
-        assert_eq!(uploads[0].0, "opdoexport1");
+        assert_eq!(uploads[0].0, "00000000-0000-4000-8000-000000000001");
         assert_eq!(uploads[0].1, sha256(ARTIFACT));
         assert_eq!(uploads[0].2, ARTIFACT.len() as u64);
         assert_eq!(&uploads[0].3[..], ARTIFACT);
+    }
+
+    #[tokio::test]
+    async fn export_dispatch_is_deferred_while_the_background_task_runs() {
+        let mock = MockServices::new();
+        let base = spawn_services(mock.clone()).await;
+        let exec = executor(&base);
+        let stem = stem();
+        let op = op(&stem);
+        let desired = desired();
+        let first = exec
+            .execute(
+                &op,
+                Some(&desired),
+                Some(Utc::now() + chrono::Duration::minutes(5)),
+            )
+            .await;
+        assert!(
+            matches!(first, DoExportExecution::Defer),
+            "dispatch must not wait for host reconstruction and upload"
+        );
+        let ack = terminal(&exec, &op, desired).await;
+        assert_eq!(ack.status, "DONE");
     }
 
     #[tokio::test]
@@ -716,14 +914,8 @@ mod tests {
         let base = spawn_services(mock.clone()).await;
         let exec = executor(&base);
         let stem = stem();
-        let ack = terminal(
-            exec.execute(
-                &op(&stem),
-                Some(&desired()),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let op = op(&stem);
+        let ack = terminal(&exec, &op, desired()).await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(
             ack.error.as_deref(),
@@ -740,14 +932,8 @@ mod tests {
         let stem = stem();
         let mut desired = desired();
         desired.tenants[0].workers[0].durable_object_classes[0].enable_sql = false;
-        let ack = terminal(
-            exec.execute(
-                &op(&stem),
-                Some(&desired),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let op = op(&stem);
+        let ack = terminal(&exec, &op, desired).await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(
             ack.error.as_deref(),
@@ -765,14 +951,8 @@ mod tests {
             &"f".repeat(64),
             "lobby",
         );
-        let ack = terminal(
-            exec.execute(
-                &op(&foreign),
-                Some(&desired()),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let op = op(&foreign);
+        let ack = terminal(&exec, &op, desired()).await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(ack.error.as_deref(), Some("stem is not valid for classKey"));
         assert!(mock.host_calls.lock().unwrap().is_empty());
@@ -786,14 +966,7 @@ mod tests {
         let stem = stem();
         let mut op = op(&stem);
         op.payload["unexpected"] = json!(true);
-        let ack = terminal(
-            exec.execute(
-                &op,
-                Some(&desired()),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let ack = terminal(&exec, &op, desired()).await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(ack.error.as_deref(), Some("malformed payload"));
         assert!(mock.host_calls.lock().unwrap().is_empty());
@@ -806,14 +979,8 @@ mod tests {
         let base = spawn_services(mock.clone()).await;
         let exec = executor(&base);
         let stem = stem();
-        let ack = terminal(
-            exec.execute(
-                &op(&stem),
-                Some(&desired()),
-                Some(Utc::now() + chrono::Duration::minutes(5)),
-            )
-            .await,
-        );
+        let op = op(&stem);
+        let ack = terminal(&exec, &op, desired()).await;
         assert_eq!(ack.status, "FAILED");
         assert_eq!(ack.error.as_deref(), Some("object not found"));
         assert!(mock.uploads.lock().unwrap().is_empty());

@@ -293,6 +293,7 @@ async fn run_d1_cell_ops_tick(
         None,
         None,
         None,
+        None,
         seen,
         executed,
         None,

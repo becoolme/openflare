@@ -2,6 +2,10 @@
 //! artifact response. The artifact itself is streamed as a ZIP body; these
 //! headers carry its digest and reconstruction provenance.
 
+/// Transfer-artifact store kind shared by database export/import operations.
+/// The name predates the generic DO export user of the same plane artifact store.
+pub const PLANE_TRANSFER_ARTIFACT_KIND: &str = "plane-d1-transfer-artifact";
+
 pub const EXPORT_SHA256_HEADER: &str = "x-openflare-do-export-sha256";
 pub const EXPORT_BYTES_HEADER: &str = "x-openflare-do-export-bytes";
 pub const EXPORT_INCOMPLETE_HEADER: &str = "x-openflare-do-export-incomplete";

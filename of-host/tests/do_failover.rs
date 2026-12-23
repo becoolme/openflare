@@ -665,6 +665,7 @@ fn migrator(
         stage_timeout: std::time::Duration::from_secs(5),
         reserve_ms: 60_000,
         poll: std::time::Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     }
 }
 

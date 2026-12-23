@@ -9,6 +9,7 @@ license = "MIT"
 of-config = { path = "../of-config" }
 of-metrics = { path = "../of-metrics" }
 of-securefs = { path = "../of-securefs" }
+of-sql = { path = "../of-sql" }
 snapshot-protocol = { path = "../snapshot-protocol" }
 cell-controller = { path = "../cell-controller" }
 of-provider = { path = "../of-provider" }
@@ -36,3 +37,4 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }

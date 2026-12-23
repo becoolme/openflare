@@ -4129,7 +4129,8 @@ mod tests {
 /// dedup (epoch, seq) — crash-redelivery replays the dedup-ledger outcome
 /// instead of double-applying — and acks the compact ImportOutcome.
 
-pub const D1_TRANSFER_ARTIFACT_KIND: &str = "plane-d1-transfer-artifact";
+pub const D1_TRANSFER_ARTIFACT_KIND: &str =
+    snapshot_protocol::do_export::PLANE_TRANSFER_ARTIFACT_KIND;
 pub const TRANSFER_SHA256_HEADER: &str = "x-openflare-d1-transfer-sha256";
 pub const TRANSFER_BYTES_HEADER: &str = "x-openflare-d1-transfer-bytes";
 /// Import scripts/export artifacts are bounded by the of-sql transfer cap

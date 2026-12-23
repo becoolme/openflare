@@ -36,6 +36,22 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
     std::fs::canonicalize(&dir).unwrap()
 }
 
+fn migrator(
+    store: &Arc<dyn ObjectStore>,
+    placement: &Arc<ManifestDoPlacement>,
+    tmp_root: PathBuf,
+) -> of_host::do_migration::Migrator {
+    of_host::do_migration::Migrator {
+        store: store.clone(),
+        placement: placement.clone(),
+        tmp_root,
+        stage_timeout: Duration::from_secs(5),
+        reserve_ms: 60_000,
+        poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
+    }
+}
+
 fn mk_sqlite(dir: &std::path::Path, val: i64) {
     std::fs::create_dir_all(dir).unwrap();
     let db = dir.join("o1.sqlite");
@@ -452,14 +468,7 @@ fn migration_state_machine_and_rollback() {
     let sc = scope(class_dir.clone());
     src.acquire(&sc).unwrap();
 
-    let mig = of_host::do_migration::Migrator {
-        store: store.clone(),
-        placement: src.clone(),
-        tmp_root: tmp.join("mig"),
-        stage_timeout: Duration::from_secs(5),
-        reserve_ms: 60_000,
-        poll: Duration::from_millis(5),
-    };
+    let mig = migrator(&store, &src, tmp.join("mig"));
     // target_epoch = fenced(1)+1; reservation names the target cell.
     let out = mig
         .migrate(&sc, || false, 2, "cell-dst", || {})
@@ -490,6 +499,7 @@ fn migration_state_machine_and_rollback() {
         stage_timeout: Duration::from_millis(50),
         reserve_ms: 60_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     };
     let err = mig2
         .migrate(&sc2, || true, 2, "cell-dst", || {})
@@ -576,14 +586,7 @@ fn migration_snapshot_commit_streams_staged_payloads() {
     ));
     let sc = scope(class_dir.clone());
     src.acquire(&sc).unwrap();
-    let mig = of_host::do_migration::Migrator {
-        store: store.clone(),
-        placement: src.clone(),
-        tmp_root: tmp.join("mig"),
-        stage_timeout: Duration::from_secs(5),
-        reserve_ms: 60_000,
-        poll: Duration::from_millis(5),
-    };
+    let mig = migrator(&store, &src, tmp.join("mig"));
     let fenced = mig.fence(&sc, "cell-dst").unwrap();
     let seq = 77;
     let snap = mig
@@ -630,14 +633,7 @@ fn failed_migration_snapshot_leaves_no_staged_copy() {
     ));
     let sc = scope(class_dir.clone());
     src.acquire(&sc).unwrap();
-    let mig = of_host::do_migration::Migrator {
-        store: store.clone(),
-        placement: src.clone(),
-        tmp_root: tmp.join("mig"),
-        stage_timeout: Duration::from_secs(5),
-        reserve_ms: 60_000,
-        poll: Duration::from_millis(5),
-    };
+    let mig = migrator(&store, &src, tmp.join("mig"));
     let fenced = mig.fence(&sc, "cell-dst").unwrap();
     let seq = 88;
     mem.inject_put_failures(vec![of_objstore::StoreError::unavailable(

@@ -8,12 +8,15 @@ pub async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
     let arity_ok = match action {
-        "list" | "ls" | "transfer" | "rename" | "delete" | "rm" => pos.len() == 1,
+        "list" | "ls" | "transfer" | "rename" | "delete" | "rm" | "export" => pos.len() == 1,
         "stats" | "instances" => pos.len() == 2,
         _ => false,
     };
     if !arity_ok {
-        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|stats <class>|instances <class> [--profile <name>]".into());
+        return Err("usage: of durable-objects list --worker <worker>|transfer --worker <worker> --from-script <worker> --from <class> --to <class>|rename --worker <worker> --from <class> --to <class>|delete --worker <worker> --class <class>|export --worker <worker> --class <class> (--name <objectName>|--id <objectId>) [--output <file>] [--force]|stats <class>|instances <class> [--profile <name>]".into());
+    }
+    if action == "export" {
+        return crate::cli::do_export::cmd_durable_objects_export(args).await;
     }
     let (client, cell, team) = plane_context(args).await?;
     // `stats`/`instances` are cell-scoped observability reads keyed by the
@@ -97,7 +100,7 @@ pub async fn cmd_durable_objects_plane(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
-fn valid_plane_do_class_name(name: &str) -> Result<(), String> {
+pub(crate) fn valid_plane_do_class_name(name: &str) -> Result<(), String> {
     let mut bytes = name.bytes();
     let ok = matches!(bytes.next(), Some(b) if b.is_ascii_uppercase())
         && name.len() <= 64

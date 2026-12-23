@@ -215,6 +215,7 @@ async fn pre_deploy_pin_is_kept_past_normal_snapshot_gc_and_restores_original_da
         stage_timeout: Duration::from_secs(10),
         reserve_ms: 60_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     };
     let out = restore_pre_deploy_snapshot(
         &mig,
@@ -476,6 +477,7 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
             stage_timeout: Duration::from_secs(5),
             reserve_ms: 60_000,
             poll: Duration::from_millis(5),
+            wal_replay_max_bytes: 1 << 30,
         }),
         registry,
         seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -618,6 +620,7 @@ async fn restore_precondition_refuses_reservation_for_another_operation() {
         stage_timeout: Duration::from_secs(5),
         reserve_ms: 60_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     };
     let err = restore_pre_deploy_snapshot(
         &mig,

@@ -55,12 +55,18 @@ pub enum ExportSupport {
     Supported,
 }
 
-/// Reconstructed export artifact. `file` and `wal_file` live under a private
-/// staging directory. The directory — and therefore the paths — is removed
-/// when this report is dropped; copy/archive the artifact before dropping it.
+/// Reconstructed export artifact. `file` (and the optional SQLite journal
+/// sidecar `wal_file`) lives under a private staging directory. The directory --
+/// and therefore the paths -- is removed when this report is dropped;
+/// copy/archive the artifact before dropping it.
 #[derive(Debug)]
 pub struct ExportReport {
+    /// Fully reconstructed database used as the host-side integrity proof and
+    /// shipped as `main.sqlite` in the zip artifact.
     pub file: PathBuf,
+    /// Optional SQLite WAL sidecar belonging to `file`. Cold reconstruction
+    /// currently folds every adoptable frame into `file` and leaves this `None`;
+    /// the field is the artifact contract's future live-source escape hatch.
     pub wal_file: Option<PathBuf>,
     pub incomplete: bool,
     pub stop: Option<StemStop>,
@@ -108,9 +114,8 @@ fn wal_stem_listed(
     class_key: &str,
     stem: &str,
 ) -> Result<bool, ExportError> {
-    // Existence only needs the first page. A non-empty truncated page is
-    // still proof; an empty truncated page proves nothing and must fail
-    // closed rather than become a false 404.
+    // Existence only needs the first page. An empty truncated page proves
+    // nothing and must fail closed rather than become a false 404.
     let prefix = format!("do/{class_key}/wal/{stem}/");
     let page = of_objstore::block_on_store(store.list(&prefix))?;
     if !page.entries.is_empty() {
@@ -236,7 +241,7 @@ pub fn export_object(
 
     let stage = stage_path(out_dir, stem);
     let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)?;
+    of_securefs::ensure_private_dir(&stage)?;
     let result = export_staged(
         store,
         scope,
@@ -286,14 +291,22 @@ fn export_staged(
     let wal_rel = format!("{stem}.sqlite-wal");
     let main_meta = meta.files.iter().find(|f| f.path == main_rel);
     let wal_meta = meta.files.iter().find(|f| f.path == wal_rel);
+    if main_meta.is_none() && wal_meta.is_some() {
+        return Err(ExportError::Corrupt(
+            "snapshot carries a sqlite sidecar without its main file".into(),
+        ));
+    }
     if main_meta.is_none() && !wal_listed {
         return Err(ExportError::ObjectNotFound);
     }
 
-    // 2. Download only this object's payload(s), never the class dir.
-    let mut file = None;
+    // 2. Download only this object's payload(s), never the class dir. The
+    // artifact's `main.sqlite` is ultimately the reconstructed image. WAL
+    // adoption below happens on a copy so the verified baseline remains
+    // available until reconstruction has passed every check.
+    let mut downloaded_main = None;
     if let Some(f) = main_meta {
-        file = Some(download_manifest_file(
+        downloaded_main = Some(download_manifest_file(
             store,
             &scope.class_key,
             snap,
@@ -302,9 +315,9 @@ fn export_staged(
             deadline,
         )?);
     }
-    let mut wal_file = None;
+    let mut snapshot_sidecar = None;
     if let Some(f) = wal_meta {
-        wal_file = Some(download_manifest_file(
+        snapshot_sidecar = Some(download_manifest_file(
             store,
             &scope.class_key,
             snap,
@@ -315,26 +328,53 @@ fn export_staged(
     }
     check_deadline(deadline)?;
 
-    // A snapshot normally is already self-contained (the online backup API
-    // reads through the live journal). If an older/foreign manifest does
-    // carry a sidecar, fold it before direct page replay; the exported main
-    // file then carries that state and the sidecar is not shipped.
-    let staged_db = stage.join(&main_rel);
-    if file.is_some() && fold_sidecar_if_present(&staged_db, &wal_file)? {
-        if let Some(w) = &wal_file {
-            let _ = std::fs::remove_file(w);
+    let baseline_db = stage.join("baseline.sqlite");
+    let reconstructed_db = stage.join("reconstructed.sqlite");
+    if let Some(downloaded) = downloaded_main {
+        // A snapshot normally is already self-contained (the online backup
+        // API reads through the live journal). If an older/foreign manifest
+        // does carry a sidecar, fold it before moving the image to its
+        // artifact-independent filename; the sidecar itself is never shipped.
+        if fold_sidecar_if_present(&downloaded, &snapshot_sidecar)? {
+            if let Some(w) = &snapshot_sidecar {
+                let _ = std::fs::remove_file(w);
+            }
+            snapshot_sidecar = None;
         }
-        wal_file = None;
+        if snapshot_sidecar.is_some() {
+            return Err(ExportError::Corrupt(
+                "snapshot sqlite sidecar was not folded".into(),
+            ));
+        }
+        if std::fs::metadata(&downloaded)?.len() == 0 || !has_sqlite_header(&downloaded)? {
+            return Err(ExportError::Corrupt(
+                "snapshot object is not a non-empty sqlite database".into(),
+            ));
+        }
+        if !of_sql::wal::integrity_ok(&downloaded)
+            .map_err(|e| ExportError::Corrupt(format!("snapshot integrity check: {e}")))?
+        {
+            return Err(ExportError::Corrupt(
+                "snapshot object failed sqlite integrity_check".into(),
+            ));
+        }
+        std::fs::rename(&downloaded, &baseline_db)?;
+    } else {
+        // An object first created after the snapshot has no image bytes. The
+        // zero-byte image is not a valid final database by itself; it is only
+        // exportable when the zero-boundary chain below supplies every page.
+        std::fs::write(&baseline_db, b"")?;
     }
+    std::fs::copy(&baseline_db, &reconstructed_db)?;
 
     // 3. Adopt the one stem's uploaded chain through the same chain scanner
     // and invariants as restore. Final/mismatched baselines intentionally
-    // adopt nothing.
+    // adopt nothing; the staged image is already their complete state.
     let replay = crate::do_wal::replay_stem(
         store,
         &scope.class_key,
         stem,
-        &staged_db,
+        &reconstructed_db,
         snap,
         writer_epoch,
         replay_max_bytes,
@@ -342,8 +382,8 @@ fn export_staged(
     )?;
     check_deadline(deadline)?;
 
-    if file.is_none() {
-        if !staged_db.exists() || !replay.applied {
+    if main_meta.is_none() {
+        if !replay.applied {
             return Err(ExportError::Unexportable(
                 "object is absent from the snapshot and its chain has no adoptable committed prefix"
                     .into(),
@@ -360,21 +400,28 @@ fn export_staged(
         }
     }
 
-    // 4. Never hand back an empty or non-sqlite file. `integrity_check` is
-    // mandatory even when no frames were adopted: snapshot bytes and object
-    // store transport both had to be correct to get here, but the artifact
-    // contract is a usable database, not merely a verified blob.
-    if !staged_db.exists() || std::fs::metadata(&staged_db)?.len() == 0 {
+    // 4. Make the reconstructed image journal-mode independent and then
+    // validate nothing less than that committed state. Host-side
+    // reconstruction is the authoritative integrity proof that this exact
+    // frame selection folds into a usable standalone database.
+    if !of_sql::wal::fold_journal_into_single_file(&reconstructed_db)
+        .map_err(|e| ExportError::Corrupt(format!("export journal fold: {e}")))?
+    {
+        return Err(ExportError::Corrupt(
+            "export reconstruction could not leave WAL mode".into(),
+        ));
+    }
+    if !reconstructed_db.exists() || std::fs::metadata(&reconstructed_db)?.len() == 0 {
         return Err(ExportError::Unexportable(
             "export reconstruction produced an empty database".into(),
         ));
     }
-    if !has_sqlite_header(&staged_db)? {
+    if !has_sqlite_header(&reconstructed_db)? {
         return Err(ExportError::Corrupt(
             "export reconstruction is not a sqlite database".into(),
         ));
     }
-    if !of_sql::wal::integrity_ok(&staged_db)
+    if !of_sql::wal::integrity_ok(&reconstructed_db)
         .map_err(|e| ExportError::Corrupt(format!("integrity check: {e}")))?
     {
         return Err(ExportError::Corrupt(
@@ -382,14 +429,15 @@ fn export_staged(
         ));
     }
 
-    let bytes = std::fs::metadata(&staged_db)?.len()
-        + match &wal_file {
-            Some(w) => std::fs::metadata(w)?.len(),
-            None => 0,
-        };
+    // The zip carries the fully reconstructed image, not the baseline plus a
+    // second copy of the chain. Once reconstruction has been integrity-checked
+    // the baseline is transport-redundant; remove it before the report either
+    // succeeds or the staging guard cleans the whole directory.
+    let _ = std::fs::remove_file(&baseline_db);
+    let bytes = std::fs::metadata(&reconstructed_db)?.len();
     Ok(ExportReport {
-        file: staged_db,
-        wal_file,
+        file: reconstructed_db,
+        wal_file: None,
         incomplete: replay.incomplete,
         stop: replay.stop,
         snapshot: snap.clone(),
@@ -493,7 +541,23 @@ fn build_export_artifact(
             entries.push(("INCOMPLETE.txt".to_string(), path.clone()));
             marker_path = Some(path);
         }
-        let out = crate::do_export_zip::write_zip(&entries, &zip_path)?;
+        let out = crate::do_export_zip::write_zip_checked(&entries, &zip_path, &mut || {
+            if Instant::now() >= deadline {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "do export deadline",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                ExportError::Timeout
+            } else {
+                ExportError::Io(e)
+            }
+        })?;
         if let Some(path) = marker_path {
             let _ = std::fs::remove_file(path);
         }
@@ -577,7 +641,7 @@ impl Drop for CleanupStream {
     }
 }
 
-/// `POST /v1/do/export` — reconstruct one object from cold DO storage and
+/// `POST /v1/do/export` -- reconstruct one object from cold DO storage and
 /// stream a one-shot ZIP artifact. This endpoint never opens or freezes the
 /// live class directory. The same loopback control-listener trust model as
 /// `/v1/do/migrate` applies.
@@ -755,6 +819,13 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect()
+    }
+
+    fn journal_mode(path: &Path) -> String {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap()
     }
 
     fn put_bytes(store: &Arc<dyn ObjectStore>, key: &str, body: &[u8]) {
@@ -945,6 +1016,7 @@ mod tests {
         let live = scope(&dir).class_dir;
         let report = export(&store, &dir, STEM).unwrap();
         assert_eq!(rows(&report.file), vec![(1, 10), (2, 20)]);
+        assert_eq!(journal_mode(&report.file), "delete");
         assert!(!report.incomplete);
         assert_eq!(report.replayed_through_lsn, None);
         assert!(report.bytes > 0);
@@ -976,8 +1048,21 @@ mod tests {
 
         let report = export(&store, &dir, STEM).unwrap();
         assert_eq!(rows(&report.file), vec![(1, 10), (2, 20)]);
+        assert_eq!(journal_mode(&report.file), "delete");
         assert!(!report.incomplete);
         assert_eq!(report.replayed_through_lsn, Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(report.stage_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
     }
 
     #[test]
@@ -1013,6 +1098,37 @@ mod tests {
         assert!(report.incomplete);
         assert_eq!(report.stop, Some(StemStop::ChainCorrupt));
         assert_eq!(report.replayed_through_lsn, Some(1));
+    }
+
+    #[test]
+    fn corrupt_interior_segment_exports_the_committed_prefix_as_incomplete() {
+        let dir = tmpdir("chain-corrupt");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let before = dir.join("before.sqlite");
+        write_db(&before, &[(1, 10)]);
+        let middle = dir.join("middle.sqlite");
+        std::fs::copy(&before, &middle).unwrap();
+        let conn = rusqlite::Connection::open(&middle).unwrap();
+        conn.execute("INSERT INTO t VALUES (2, 20)", []).unwrap();
+        drop(conn);
+        put_snapshot(
+            &store,
+            &[(&format!("{STEM}.sqlite"), &before)],
+            SnapKind::Periodic,
+            EPOCH,
+        );
+        put_anchor(&store, STEM, 0, 0);
+        let _ = put_segment_for_image(&store, STEM, 1, 0, &before, &middle);
+        // The first segment is undecodable and a later key at the same
+        // label proves this is interior damage, not a writer-died tail.
+        put_bytes(&store, &seg_key(STEM, EPOCH, SEQ, 1), b"corrupt");
+        put_bytes(&store, &seg_key(STEM, EPOCH, SEQ, 3), b"later");
+
+        let report = export(&store, &dir, STEM).unwrap();
+        assert_eq!(rows(&report.file), vec![(1, 10)]);
+        assert!(report.incomplete);
+        assert_eq!(report.stop, Some(StemStop::ChainCorrupt));
+        assert_eq!(report.replayed_through_lsn, None);
     }
 
     #[test]
@@ -1102,7 +1218,18 @@ mod tests {
         assert!(zip
             .windows(b"main.sqlite".len())
             .any(|w| w == b"main.sqlite"));
+        let entries = snapshot_protocol::do_export_zip::read_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "main.sqlite");
         assert!(no_export_stages(&dir));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&built.path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         std::fs::remove_file(&built.path).unwrap();
     }
 
@@ -1180,6 +1307,47 @@ mod tests {
             tokio::time::sleep(self.delay).await;
             self.inner.get_to_file(key, dest).await
         }
+    }
+
+    #[test]
+    fn artifact_ships_the_reconstructed_database() {
+        let dir = tmpdir("artifact-reconstructed-contract");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let before = dir.join("before.sqlite");
+        write_db(&before, &[(1, 10)]);
+        put_snapshot(
+            &store,
+            &[(&format!("{STEM}.sqlite"), &before)],
+            SnapKind::Periodic,
+            EPOCH,
+        );
+        let after = dir.join("after.sqlite");
+        write_db(&after, &[(1, 10), (2, 20)]);
+        put_anchor(&store, STEM, 0, 0);
+        put_segment_for_image(&store, STEM, 1, 0, &before, &after);
+
+        let built = build_export_artifact(
+            &store,
+            &scope(&dir),
+            STEM,
+            &dir.join("tmp"),
+            Instant::now() + std::time::Duration::from_secs(5),
+            1 << 30,
+        )
+        .unwrap();
+        let zip = std::fs::read(&built.path).unwrap();
+        let entries = snapshot_protocol::do_export_zip::read_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 1);
+        let main = entries
+            .iter()
+            .find(|entry| entry.name == "main.sqlite")
+            .expect("main.sqlite entry")
+            .data;
+        assert_ne!(main, std::fs::read(&before).unwrap().as_slice());
+        let extracted = dir.join("extracted.sqlite");
+        std::fs::write(&extracted, main).unwrap();
+        assert_eq!(rows(&extracted), vec![(1, 10), (2, 20)]);
+        std::fs::remove_file(&built.path).unwrap();
     }
 
     #[test]

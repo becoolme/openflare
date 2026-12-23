@@ -124,6 +124,7 @@ fn mig(
         stage_timeout: Duration::from_secs(5),
         reserve_ms: 60_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     }
 }
 
@@ -202,6 +203,7 @@ fn reservation_expiry_lets_source_recover() {
         stage_timeout: Duration::from_secs(5),
         reserve_ms: 1_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     };
     let fenced = m.fence(&sc, "cell-dst").unwrap();
     assert!(matches!(
@@ -273,6 +275,7 @@ fn failed_migrate_writer_timeout_rolls_back_fence() {
         stage_timeout: Duration::from_millis(50),
         reserve_ms: 60_000,
         poll: Duration::from_millis(5),
+        wal_replay_max_bytes: 1 << 30,
     };
     let froze = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let froze2 = froze.clone();
@@ -817,6 +820,7 @@ fn resolve_scope_is_lookup_only() {
             stage_timeout: Duration::from_secs(5),
             reserve_ms: 60_000,
             poll: Duration::from_millis(5),
+            wal_replay_max_bytes: 1 << 30,
         }),
         registry: registry.clone(),
         seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -908,6 +912,7 @@ async fn snapshot_route_accepts_team_prefixed_worker_id() {
             stage_timeout: Duration::from_secs(5),
             reserve_ms: 60_000,
             poll: Duration::from_millis(5),
+            wal_replay_max_bytes: 1 << 30,
         }),
         registry,
         seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -998,6 +1003,7 @@ async fn migrate_route_failure_rolls_back_fence() {
             stage_timeout: Duration::from_secs(5),
             reserve_ms: 60_000,
             poll: Duration::from_millis(5),
+            wal_replay_max_bytes: 1 << 30,
         }),
         registry,
         seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
