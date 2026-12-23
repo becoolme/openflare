@@ -11,7 +11,7 @@
     },
     {
       "id": "tenant-render",
-      "file": "of-config/src/capnp.rs",
+      "file": "of-config/src/capnp{.rs,/*.rs}",
       "package": "of-config",
       "contractBasis": "tenant workerd render, sentinel reachability and tenant-scope isolation"
     }
