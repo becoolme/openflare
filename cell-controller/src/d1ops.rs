@@ -3828,6 +3828,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &mut seen,
             &mut executed,
             None,
@@ -3857,6 +3858,7 @@ mod tests {
             &sink,
             None,
             Some(&d1_exec),
+            None,
             None,
             None,
             None,
@@ -4005,6 +4007,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &mut seen,
                 &mut executed,
                 None,
@@ -4032,6 +4035,7 @@ mod tests {
                 &sink,
                 None,
                 Some(&d1_exec),
+                None,
                 None,
                 None,
                 None,
@@ -4125,7 +4129,8 @@ mod tests {
 /// dedup (epoch, seq) — crash-redelivery replays the dedup-ledger outcome
 /// instead of double-applying — and acks the compact ImportOutcome.
 
-pub const D1_TRANSFER_ARTIFACT_KIND: &str = "plane-d1-transfer-artifact";
+pub const D1_TRANSFER_ARTIFACT_KIND: &str =
+    snapshot_protocol::do_export::PLANE_TRANSFER_ARTIFACT_KIND;
 pub const TRANSFER_SHA256_HEADER: &str = "x-openflare-d1-transfer-sha256";
 pub const TRANSFER_BYTES_HEADER: &str = "x-openflare-d1-transfer-bytes";
 /// Import scripts/export artifacts are bounded by the of-sql transfer cap
@@ -4201,7 +4206,7 @@ impl Drop for TempSpool {
 
 /// Stream a reqwest response body into `dest` while sha256-hashing and
 /// counting. Returns (sha256_hex, bytes). Fails closed past `cap`.
-async fn stream_response_to_file(
+pub(crate) async fn stream_response_to_file(
     resp: reqwest::Response,
     dest: &std::path::Path,
     cap: u64,
@@ -4286,7 +4291,7 @@ impl D1TransferPlane {
     /// them — streaming from the spool file, never in memory. The digest
     /// headers let the plane verify what it stores against what the ack
     /// will claim.
-    async fn upload_export(
+    pub(crate) async fn upload_export(
         &self,
         op_id: &str,
         path: &std::path::Path,

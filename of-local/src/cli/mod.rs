@@ -7,6 +7,7 @@ pub mod apps;
 pub mod args;
 pub mod build_context;
 pub mod container_builds;
+pub mod do_export;
 pub mod durable_objects;
 pub mod hyperdrive;
 pub mod k2;

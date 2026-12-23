@@ -101,6 +101,43 @@ the control plane with an explicitly smaller migration subset:
   row. This mirrors the storage-owning nature of migrations: deploy never
   garbage-collects unreferenced Durable Object state.
 
+## Cold object export
+
+SQLite-backed objects support a read-only cold export flow. The export does
+not launch a writer, freeze the live writer, open the live class directory, or
+change placement. The host reconstructs one object from the latest committed
+class snapshot plus the object's adoptable uploaded WAL chain, verifies the
+reconstructed database, and returns a ZIP artifact containing `main.sqlite`
+(the complete reconstructed image), `INCOMPLETE.txt` when the chain stopped
+before all uploaded committed data, and optionally `main.sqlite-wal` when a
+future source leaves a SQLite journal sidecar. A class snapshot is required:
+genesis-only WAL chains cannot prove completeness and are rejected rather
+than becoming empty databases.
+
+The cell relays that artifact through the existing digest-checked transfer
+object channel and reports `incomplete`, `stop`, snapshot provenance, and
+replay provenance in the operation result. The CLI verifies the artifact
+digest before use, folds an optional SQLite WAL sidecar into the main file,
+runs SQLite `integrity_check`, and atomically renames the result into the
+requested output path. Incomplete output is explicitly marked; it is a
+last-readable-committed-state artifact, not a claim of freshness.
+
+Export freshness is bounded by what has reached cold storage. With WAL
+replication disabled the artifact can be as old as the latest snapshot; with
+replication enabled it also includes uploaded segments, but even
+`incomplete: false` does not promise the newest acknowledged write because
+the live writer may hold newer committed pages that have not uploaded yet.
+`incomplete: true` means the contiguous uploaded chain stopped early (a gap,
+corrupt object, missing anchor or replay cap), so the file is the last
+readable committed prefix rather than a point-in-time promise.
+
+The exported database is a debugging copy. It includes SQLite-internal
+`_cf_*` / `_of_*` tables and excludes in-memory object state, open sockets,
+alarms not yet written to storage, and every other object in the class.
+Editing the file changes nothing in production; there is no import or
+restore path from this artifact. Only SQLite-backed classes are supported;
+KV-only classes are rejected before reconstruction starts.
+
 ## Redeploys and the switch hold
 
 A worker with no Durable Object classes is redeployed blue/green: the new

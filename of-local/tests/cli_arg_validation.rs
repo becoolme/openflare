@@ -163,7 +163,7 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
         (
             &["durable-objects", "stts", "MyClass"],
             "unknown durable-objects subcommand 'stts' \u{2014} did you mean 'stats'?",
-            "valid durable-objects subcommands: list, transfer, rename, delete, stats, instances",
+            "valid durable-objects subcommands: list, transfer, rename, delete, stats, instances, export",
         ),
         (
             &["workflows", "lst", "--worker", "worker"],

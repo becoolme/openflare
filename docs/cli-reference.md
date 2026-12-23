@@ -160,6 +160,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of do-snapshot` | `--class <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of doctor` | `--env <value>` `--json` `--root <value>` `--strict` | `--json` |
 | `of durable-objects delete` (destructive) | `--class <value>` `--profile <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of durable-objects export` | `--class <value>` `--dry-run` `--id <value>` `--json` `--name <value>` `--output <value>` `--profile <value>` `--timeout-ms <value>` (default: `600000`) `--worker <value>` | `--json` |
 | `of durable-objects instances` | `--json` `--profile <value>` | `--json` |
 | `of durable-objects list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
 | `of durable-objects rename` (destructive) | `--from <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
@@ -869,6 +870,39 @@ class-delete endpoint, fails with 404 when the class is absent, and fails with
 versions do not block deletion, but activating them afterwards fails closed.
 Signed deletion tombstones authorize the cell to destroy exactly that storage
 key. Both operations remain outside implicit deploy replay.
+
+SQLite-backed objects can be exported from committed cold storage without
+freezing or starting their writer:
+
+```sh
+of durable-objects export --worker <worker> --class Counter --name <objectName> --output object.sqlite
+of durable-objects export --worker <worker> --class Counter --id <64-hex-object-id> --output object.sqlite
+of durable-objects export --worker <worker> --class Counter --name <objectName> --dry-run
+```
+
+Exactly one of `--name` and `--id` is required. The plane resolves the class's
+server-minted storage key, queues a read-only cell operation, and returns a
+digest-checked artifact; the CLI verifies the digest, folds an optional SQLite
+journal sidecar into the reconstructed image, validates SQLite integrity, and
+only then renames the result into `--output`. Without `--output`, the command
+writes `<name-or-id>.sqlite` in the current directory and refuses to replace
+an existing file; an explicit `--output` path may be replaced atomically.
+`--dry-run` performs no export and prints the resolved cell, namespace key and
+object stem. An incomplete export still exits 0: scripts must inspect the
+`incomplete` field in `--json` output rather than inferring freshness from the
+status code. The command also prints a human-readable warning in that case.
+Export artifacts are capped at 1 GiB end to end (the same transfer-artifact
+ceiling as database exports); a larger object fails the operation instead of
+producing a truncated file.
+
+The export reflects what reached the object store: the last committed snapshot
+plus the WAL segments already uploaded. With WAL replication disabled only the
+snapshot interval applies, so the export can be minutes stale, and even a
+complete export does not promise the newest acknowledged writes. The file
+includes internal tables (`_cf_*` / `_of_*`) and excludes in-memory state. It
+is a read-only artifact: editing it changes nothing in the object, and there
+is no import or restore path. Only SQLite-backed classes are supported; a
+KV-only class fails the operation.
 
 Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The

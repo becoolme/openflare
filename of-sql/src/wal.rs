@@ -200,6 +200,18 @@ pub fn fold_journal(db: &Path) -> Result<bool, rusqlite::Error> {
     Ok(busy == 0)
 }
 
+/// Fold any WAL sidecar and then switch the image out of WAL mode, so the
+/// main file is a standalone SQLite database. Returns false when either step
+/// cannot complete; callers must treat the image as unproven and fail closed.
+pub fn fold_journal_into_single_file(db: &Path) -> Result<bool, rusqlite::Error> {
+    if !fold_journal(db)? {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    Ok(mode.eq_ignore_ascii_case("delete"))
+}
+
 /// `PRAGMA integrity_check` on a staged db file — replay gate.
 pub fn integrity_ok(db: &Path) -> Result<bool, rusqlite::Error> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

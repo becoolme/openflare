@@ -388,6 +388,7 @@ fn render_flag(flag: &FlagSpec) -> String {
 fn default_for(command: &str, flag: &str) -> Option<&'static str> {
     match (command, flag) {
         (_, "--wait-ms") => Some("10000"),
+        ("durable-objects export", "--timeout-ms") => Some("600000"),
         ("build" | "check" | "deploy", "--config-sandbox") => Some("node"),
         ("containers create", "--instance") => Some("basic"),
         ("d1 export", "--mode") => Some("full"),

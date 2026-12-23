@@ -108,6 +108,9 @@ pub struct Migrator {
     pub reserve_ms: u64,
     /// Poll cadence for writer-death.
     pub poll: Duration,
+    /// Byte bound shared by restore and cold single-object export when
+    /// decoding uploaded WAL chains.
+    pub wal_replay_max_bytes: u64,
 }
 
 impl Migrator {
@@ -689,6 +692,7 @@ pub mod admin {
                 "/v1/do/pre-deploy-restore",
                 post(crate::do_pre_deploy::admin_restore_pre_deploy),
             )
+            .route("/v1/do/export", post(crate::do_export::admin_export_object))
             .with_state(state)
     }
 

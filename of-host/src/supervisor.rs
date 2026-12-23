@@ -1840,6 +1840,7 @@ fn departing_final_upload(
             stage_timeout: Duration::from_secs(30),
             reserve_ms: 0,
             poll: Duration::from_millis(50),
+            wal_replay_max_bytes: 1 << 30,
         };
         migrator
             .snapshot_commit(

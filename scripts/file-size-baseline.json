@@ -35,10 +35,6 @@
       "lines": 1544
     },
     {
-      "file": "cell-controller/src/wfops.rs",
-      "lines": 1996
-    },
-    {
       "file": "cell-controller/tests/e2e.rs",
       "lines": 2187
     },
@@ -148,7 +144,7 @@
     },
     {
       "file": "of-host/tests/do_p3c2.rs",
-      "lines": 1573
+      "lines": 1569
     },
     {
       "file": "of-host/tests/do_transfer.rs",
