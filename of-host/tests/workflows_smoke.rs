@@ -415,48 +415,14 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
         }]
     }))
     .unwrap();
-    let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
-    let manifest = parse_facade_manifest(&manifest_raw).unwrap();
-    let params = RuntimeParams {
-        socket_dir: "sock".into(),
-        binding_backend_socket: "private/binding-backend.sock".into(),
-        egress: manifest.egress.clone(),
-        egress_policy: EgressPolicy {
-            allowed_ports: vec![80, 443],
-            allow: Vec::new(),
-            deny_names: Vec::new(),
-            request_timeout_ms: 30_000,
-            ..Default::default()
-        },
-        deny_outbound: manifest.deny_outbound.clone(),
-        facades: manifest.facades.clone(),
-        system_workers: manifest.system_workers.clone(),
-        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
-            .unwrap(),
-        system_compat_date: "2026-09-08".into(),
-        system_compat_flags: vec![],
-        vars: BTreeMap::new(),
-        secrets: BTreeMap::new(),
-        // Absolute path inside the test tempdir — workerd resolves
-        // `localDisk` relative to ITS cwd, not the config dir
-        // (d1_smoke.rs uses the same absolute pattern).
-        do_storage_dir: dir.join("do").display().to_string(),
-        wfop_pepper: "wf-smoke-pepper".into(),
-        // W6: Some → the `of-wfdel` external emits and the shim
-        // forwards deletes here; None → degraded explicit-501 shim.
-        wf_delete_addr: wfdel_port
+    // W6: Some → the `of-wfdel` external emits and the shim forwards
+    // deletes here; None → degraded explicit-501 shim.
+    let params = wf_params(
+        dir,
+        wfdel_port
             .map(|p| format!("127.0.0.1:{p}"))
             .unwrap_or_default(),
-        cache_addr: String::new(),
-        ae_addr: String::new(),
-        heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
-        container_agent_socket: String::new(),
-        container_egress_interceptor_image: String::new(),
-        container_session_id: String::new(),
-        container_runtime_dir: String::new(),
-        log_tail: of_config::LogTailParams::default(),
-    };
+    );
     let input = TenantRenderInput {
         tenant: &tenant,
         revision: 1,
@@ -497,6 +463,7 @@ fn render_write(dir: &Path, port: u16, wfops_port: u16, wfdel_port: Option<u16>)
     }
 
     // Materialize embeds (vendored + bundle + system).
+    let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     for embed in &out.embeds {
         let dst = dir.join(&embed.path);
@@ -1347,41 +1314,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
         ]
     }))
     .unwrap();
-    let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
-    let manifest = parse_facade_manifest(&manifest_raw).unwrap();
-    let params = RuntimeParams {
-        socket_dir: "sock".into(),
-        binding_backend_socket: "private/binding-backend.sock".into(),
-        egress: manifest.egress.clone(),
-        egress_policy: EgressPolicy {
-            allowed_ports: vec![80, 443],
-            allow: Vec::new(),
-            deny_names: Vec::new(),
-            request_timeout_ms: 30_000,
-            ..Default::default()
-        },
-        deny_outbound: manifest.deny_outbound.clone(),
-        facades: manifest.facades.clone(),
-        system_workers: manifest.system_workers.clone(),
-        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
-            .unwrap(),
-        system_compat_date: "2026-09-08".into(),
-        system_compat_flags: vec![],
-        vars: BTreeMap::new(),
-        secrets: BTreeMap::new(),
-        do_storage_dir: dir.join("do").display().to_string(),
-        wfop_pepper: "wf-smoke-pepper".into(),
-        wf_delete_addr: String::new(),
-        cache_addr: String::new(),
-        ae_addr: String::new(),
-        heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
-        container_agent_socket: String::new(),
-        container_egress_interceptor_image: String::new(),
-        container_session_id: String::new(),
-        container_runtime_dir: String::new(),
-        log_tail: of_config::LogTailParams::default(),
-    };
+    let params = wf_params(dir, String::new());
     let input = TenantRenderInput {
         tenant: &tenant,
         revision: 1,
@@ -1409,6 +1342,7 @@ fn render_write_cross(dir: &Path, x_port: u16, y_port: u16, wfops_port: u16) -> 
     );
     assert!(out.text.contains("do-storage-wsmokey"), "{}", out.text);
 
+    let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
     let manifest_doc: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
     for embed in &out.embeds {
         let dst = dir.join(&embed.path);
@@ -1499,4 +1433,48 @@ fn real_workerd_wf_cross_worker() {
         "engine storage under defining worker: {}",
         y_do.display()
     );
+}
+
+/// Runtime params for the workflow smokes: the facade manifest, the DO
+/// root under the test tempdir, and the `of-wfdel` address if any.
+fn wf_params(dir: &Path, wf_delete_addr: String) -> RuntimeParams {
+    let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
+    let manifest = parse_facade_manifest(&manifest_raw).unwrap();
+    RuntimeParams {
+        socket_dir: "sock".into(),
+        binding_backend_socket: "private/binding-backend.sock".into(),
+        egress: manifest.egress.clone(),
+        egress_policy: EgressPolicy {
+            allowed_ports: vec![80, 443],
+            allow: Vec::new(),
+            deny_names: Vec::new(),
+            request_timeout_ms: 30_000,
+            ..Default::default()
+        },
+        deny_outbound: manifest.deny_outbound.clone(),
+        facades: manifest.facades.clone(),
+        system_workers: manifest.system_workers.clone(),
+        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
+        system_compat_date: "2026-09-08".into(),
+        system_compat_flags: vec![],
+        vars: BTreeMap::new(),
+        secrets: BTreeMap::new(),
+        // Absolute path inside the test tempdir — workerd resolves
+        // `localDisk` relative to ITS cwd, not the config dir
+        // (d1_smoke.rs uses the same absolute pattern).
+        do_storage_dir: dir.join("do").display().to_string(),
+        wfop_pepper: "wf-smoke-pepper".into(),
+        wf_delete_addr,
+        cache_addr: String::new(),
+        ae_addr: String::new(),
+        heartbeat_socket: String::new(),
+        waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
+        container_runtime_dir: String::new(),
+        log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
+    }
 }

@@ -14,6 +14,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         params: input.params,
     };
     validate_tenant(input.tenant)?;
+    crate::do_unavailable::validate(input.tenant, &input.params.unavailable_do_classes)?;
 
     let bundles = match_bundles(input.tenant, input.bundles)?;
 
@@ -548,13 +549,30 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
     // non-internal importers (W1-r2 P0 — this is also exactly how
     // miniflare registers it: no internal flag). Privileged extension
     // modules may import `node-internal:*` without `nodejs_compat`.
+    // `extensions` is one capnp list field, so the workflow modules and
+    // the unavailable-DO stand-in module share it.
+    let mut extension_modules = String::new();
     if any_workflow {
-        out.push_str(&format!(
-            "  extensions = [ (modules = [\n    (name = {}, internal = true, esModule = {}),\n    (name = {}, esModule = {}),\n  ]) ],\n",
+        extension_modules.push_str(&format!(
+            "    (name = {}, internal = true, esModule = {}),\n    (name = {}, esModule = {}),\n",
             capnp_text(crate::workflows::WRAPPED_BINDING_MODULE),
-            capnp_text(std::str::from_utf8(crate::workflows::WRAPPED_BINDING_OF_JS).map_err(|_| ConfigError::Identifier("wfWrappedUtf8"))?),
+            capnp_text(
+                std::str::from_utf8(crate::workflows::WRAPPED_BINDING_OF_JS)
+                    .map_err(|_| ConfigError::Identifier("wfWrappedUtf8"))?
+            ),
             capnp_text(crate::workflows::ZOD_MODULE_NAME),
-            capnp_text(std::str::from_utf8(crate::workflows::ZOD_WORKER_JS).map_err(|_| ConfigError::Identifier("wfZodUtf8"))?),
+            capnp_text(
+                std::str::from_utf8(crate::workflows::ZOD_WORKER_JS)
+                    .map_err(|_| ConfigError::Identifier("wfZodUtf8"))?
+            ),
+        ));
+    }
+    if !input.params.unavailable_do_classes.is_empty() {
+        extension_modules.push_str(&crate::do_unavailable::extension_module());
+    }
+    if !extension_modules.is_empty() {
+        out.push_str(&format!(
+            "  extensions = [ (modules = [\n{extension_modules}  ]) ],\n"
         ));
     }
 

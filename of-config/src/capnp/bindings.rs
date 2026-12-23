@@ -227,7 +227,17 @@ pub(super) fn emit_binding(
                 .durable_object_classes
                 .iter()
                 .any(|c| c.class_name == d.class_name);
-            if (svc.is_none() || svc == Some(worker.worker_id.as_str())) && declares_here {
+            if crate::do_unavailable::is_unavailable(
+                input.tenant,
+                &input.params.unavailable_do_classes,
+                do_binding_declaring_worker(input, worker, svc, declares_here, &d.class_name),
+                &d.class_name,
+            ) {
+                out.push_str(&crate::do_unavailable::binding_entry(
+                    &d.name,
+                    &d.class_name,
+                ));
+            } else if (svc.is_none() || svc == Some(worker.worker_id.as_str())) && declares_here {
                 out.push_str(&format!(
                     "        (name = {}, durableObjectNamespace = (className = {})),\n",
                     capnp_text(&d.name),
@@ -788,4 +798,32 @@ pub(super) fn limits_line(cpu_ms: u32, memory_mb: u32, sub_requests: u32) -> Str
     } else {
         format!("      limits = ({}),\n", dims.join(", "))
     }
+}
+
+/// The worker id that declares the class a DO binding targets: this
+/// worker for a same-worker binding, the production worker for a
+/// traffic-split instance, else the named `serviceWorkerId`.
+fn do_binding_declaring_worker<'a>(
+    input: &'a TenantRenderInput<'_>,
+    worker: &'a WorkerDesired,
+    svc: Option<&'a str>,
+    declares_here: bool,
+    class_name: &str,
+) -> &'a str {
+    let same_worker = svc.is_none() || svc == Some(worker.worker_id.as_str());
+    if same_worker && declares_here {
+        return &worker.worker_id;
+    }
+    if same_worker {
+        return traffic_split_origin(input.tenant, &worker.worker_id)
+            .filter(|origin| {
+                origin
+                    .durable_object_classes
+                    .iter()
+                    .any(|c| c.class_name == class_name)
+            })
+            .map(|origin| origin.worker_id.as_str())
+            .unwrap_or_default();
+    }
+    svc.unwrap_or_default()
 }

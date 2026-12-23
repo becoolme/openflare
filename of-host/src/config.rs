@@ -3381,6 +3381,7 @@ impl RenderParamsFile {
             container_session_id: self.container_session_id,
             container_runtime_dir: String::new(), // assemble fills
             log_tail: of_config::LogTailParams::default(),
+            unavailable_do_classes: Default::default(),
             binding_backend_socket: self.binding_backend_socket,
             egress: self.egress.into(),
             egress_policy: self

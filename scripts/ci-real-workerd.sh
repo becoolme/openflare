@@ -27,7 +27,7 @@
 #                workflows_admission_smoke workflows_smoke
 #     of-local: preflight
 #                config_sandbox (cloudflare/wrangler config worker sandbox matrix)
-#     of-config: logs_emit tail_worker_workerd
+#     of-config: logs_emit tail_worker_workerd do_unavailable_workerd
 #                workerd_schema (WORKERD_CAPNP, optional arg $2)
 #
 #   Tier 2 — `#[ignore = "requires OF_WORKERD_BIN..."]`; run per-target
@@ -105,6 +105,11 @@ cargo test --locked -p of-local --test preflight \
 # workerd (TraceItem shapes, enrichment, redaction, correlation ids) and
 # its node behavior harness.
 cargo test --locked -p of-config --test logs_emit --test tail_worker_workerd \
+  -- --test-threads="$THREADS" --nocapture
+
+# Degraded launch: the unavailable-DO stand-in binding (ids work, stub
+# calls reject retryable, sibling classes untouched).
+cargo test --locked -p of-config --test do_unavailable_workerd \
   -- --test-threads="$THREADS" --nocapture
 
 # `cloudflare.config.*` worker sandbox: parity, nested factories, env

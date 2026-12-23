@@ -349,37 +349,7 @@ fn render_cfg(dir: &Path, port: u16, sql_port: u16, db_id: &str) -> (PathBuf, Ve
         }]
     }))
     .unwrap();
-    let manifest = parse_facade_manifest(
-        &std::fs::read_to_string(facade_root().join("manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let params = RuntimeParams {
-        socket_dir: "sock".into(),
-        binding_backend_socket: "private/binding-backend.sock".into(),
-        egress: manifest.egress.clone(),
-        egress_policy: EgressPolicy::default(),
-        deny_outbound: manifest.deny_outbound.clone(),
-        facades: manifest.facades.clone(),
-        system_workers: manifest.system_workers.clone(),
-        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
-            .unwrap(),
-        system_compat_date: "2026-09-08".into(),
-        system_compat_flags: vec![],
-        vars: Default::default(),
-        secrets: Default::default(),
-        do_storage_dir: String::new(),
-        wfop_pepper: "d1-smoke-pepper".into(),
-        wf_delete_addr: String::new(),
-        cache_addr: String::new(),
-        ae_addr: String::new(),
-        heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
-        container_agent_socket: String::new(),
-        container_egress_interceptor_image: String::new(),
-        container_session_id: String::new(),
-        container_runtime_dir: String::new(),
-        log_tail: of_config::LogTailParams::default(),
-    };
+    let params = smoke_params(String::new());
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
         revision: 1,
@@ -1274,37 +1244,7 @@ fn render_queue_cfg_full(
         "workers": [worker_json]
     }))
     .unwrap();
-    let manifest = parse_facade_manifest(
-        &std::fs::read_to_string(facade_root().join("manifest.json")).unwrap(),
-    )
-    .unwrap();
-    let params = RuntimeParams {
-        socket_dir: "sock".into(),
-        binding_backend_socket: "private/binding-backend.sock".into(),
-        egress: manifest.egress.clone(),
-        egress_policy: EgressPolicy::default(),
-        deny_outbound: manifest.deny_outbound.clone(),
-        facades: manifest.facades.clone(),
-        system_workers: manifest.system_workers.clone(),
-        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
-            .unwrap(),
-        system_compat_date: "2026-09-08".into(),
-        system_compat_flags: vec![],
-        vars: Default::default(),
-        secrets: Default::default(),
-        do_storage_dir: String::new(),
-        wfop_pepper: "d1-smoke-pepper".into(),
-        wf_delete_addr: String::new(),
-        cache_addr: String::new(),
-        ae_addr: String::new(),
-        heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
-        container_agent_socket: String::new(),
-        container_egress_interceptor_image: String::new(),
-        container_session_id: String::new(),
-        container_runtime_dir: String::new(),
-        log_tail: of_config::LogTailParams::default(),
-    };
+    let params = smoke_params(String::new());
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
         revision: 1,
@@ -2019,39 +1959,9 @@ fn render_do_cfg(dir: &Path, port: u16) -> (PathBuf, Vec<String>, PathBuf, Strin
         }]
     }))
     .unwrap();
-    let manifest = parse_facade_manifest(
-        &std::fs::read_to_string(facade_root().join("manifest.json")).unwrap(),
-    )
-    .unwrap();
     let sock_dir = dir.join("sock");
     std::fs::create_dir_all(&sock_dir).unwrap();
-    let params = RuntimeParams {
-        socket_dir: "sock".into(),
-        binding_backend_socket: "private/binding-backend.sock".into(),
-        egress: manifest.egress.clone(),
-        egress_policy: EgressPolicy::default(),
-        deny_outbound: manifest.deny_outbound.clone(),
-        facades: manifest.facades.clone(),
-        system_workers: manifest.system_workers.clone(),
-        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
-            .unwrap(),
-        system_compat_date: "2026-09-08".into(),
-        system_compat_flags: vec![],
-        vars: Default::default(),
-        secrets: Default::default(),
-        do_storage_dir: do_root.join("team-do").display().to_string(),
-        wfop_pepper: "d1-smoke-pepper".into(),
-        wf_delete_addr: String::new(),
-        cache_addr: String::new(),
-        ae_addr: String::new(),
-        heartbeat_socket: String::new(),
-        waituntil_socket: String::new(),
-        container_agent_socket: String::new(),
-        container_egress_interceptor_image: String::new(),
-        container_session_id: String::new(),
-        container_runtime_dir: String::new(),
-        log_tail: of_config::LogTailParams::default(),
-    };
+    let params = smoke_params(do_root.join("team-do").display().to_string());
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,
         revision: 1,
@@ -2476,4 +2386,41 @@ fn real_workerd_do_wal_restart_residual() {
         proven,
         "no wal exhibited old-generation residue within 10s:\n  {last_seen}"
     );
+}
+
+/// The facade-manifest runtime params every render in this file uses;
+/// only the DO storage root differs.
+fn smoke_params(do_storage_dir: String) -> RuntimeParams {
+    let manifest = parse_facade_manifest(
+        &std::fs::read_to_string(facade_root().join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    RuntimeParams {
+        socket_dir: "sock".into(),
+        binding_backend_socket: "private/binding-backend.sock".into(),
+        egress: manifest.egress.clone(),
+        egress_policy: EgressPolicy::default(),
+        deny_outbound: manifest.deny_outbound.clone(),
+        facades: manifest.facades.clone(),
+        system_workers: manifest.system_workers.clone(),
+        disk_services: of_config::resolve_disk_paths(&facade_root(), &manifest.disk_services)
+            .unwrap(),
+        system_compat_date: "2026-09-08".into(),
+        system_compat_flags: vec![],
+        vars: Default::default(),
+        secrets: Default::default(),
+        do_storage_dir,
+        wfop_pepper: "d1-smoke-pepper".into(),
+        wf_delete_addr: String::new(),
+        cache_addr: String::new(),
+        ae_addr: String::new(),
+        heartbeat_socket: String::new(),
+        waituntil_socket: String::new(),
+        container_agent_socket: String::new(),
+        container_egress_interceptor_image: String::new(),
+        container_session_id: String::new(),
+        container_runtime_dir: String::new(),
+        log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
+    }
 }

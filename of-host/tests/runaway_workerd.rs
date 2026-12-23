@@ -172,6 +172,7 @@ fn render_spec(fx: &Fixture, port: u16, hb_port: u16, gen: u64, runaway: Runaway
         container_session_id: String::new(),
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
     let out = render_tenant_config(&TenantRenderInput {
         tenant: &tenant,

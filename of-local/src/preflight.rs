@@ -176,6 +176,7 @@ pub(crate) fn deploy_preflight(
         container_session_id,
         container_runtime_dir: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
 
     // Bundles position-parallel to `tenant.workers` — same contract

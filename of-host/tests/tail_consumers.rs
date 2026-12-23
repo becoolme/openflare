@@ -195,6 +195,7 @@ fn render_write(dir: &Path) -> (PathBuf, u16, u16, Vec<u16>) {
         container_runtime_dir: String::new(),
         ae_addr: String::new(),
         log_tail: of_config::LogTailParams::default(),
+        unavailable_do_classes: Default::default(),
     };
     let out = of_config::render_tenant_config(&of_config::TenantRenderInput {
         tenant: &tenant,

@@ -477,6 +477,11 @@ pub struct RuntimeParams {
     /// `of-tail-<id>` tail worker; default => byte-identical legacy
     /// render.
     pub log_tail: crate::logs::LogTailParams,
+    /// Unique keys of user DO classes this generation launches
+    /// without (see [`crate::do_unavailable`]): left out of
+    /// `durableObjectNamespaces`, their bindings render as stand-ins
+    /// that reject every call. Empty for a full launch.
+    pub unavailable_do_classes: std::collections::BTreeSet<String>,
 }
 
 /// Inputs for [`render_tenant_config`].
