@@ -111,10 +111,6 @@
       "lines": 2107
     },
     {
-      "file": "of-host/src/supervisor.rs",
-      "lines": 9650
-    },
-    {
       "file": "of-host/src/traffic.rs",
       "lines": 1730
     },
