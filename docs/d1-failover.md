@@ -79,8 +79,13 @@ to the new writer.
      `POST /internal/dbs/{id}/takeover` plus a polling status route. A cell
      `TAKEOVER` D1 op starts that job on its local of-sql endpoint, waits for
      completion and returns `epoch/lsn`; the control plane can then publish
-     that epoch with `writerAddr`, as it does after promotion. Cell outcomes
-     are counted by `of_cell_d1_takeover_total{outcome=...}`.
+     that epoch with `writerAddr`, as it does after promotion. The op payload
+     is `{"expectedEpoch": N, "writerAddr": "http(s)://...", "reason": "..."}`;
+     `writerAddr` and `reason` are optional control-plane metadata, and only
+     `expectedEpoch` is forwarded to of-sql. If of-sql restarts mid-job, its
+     in-memory job id is gone; the cell fails the op promptly instead of
+     polling forever, and retrying the op uses the same manifest resume rule.
+     Cell outcomes are counted by `of_cell_d1_takeover_total{outcome=...}`.
    - RPO: because every acknowledged writer commit is uploaded before the
      writer acknowledges it, takeover from the object-store head preserves all
      acknowledged writes. Only writes that were in flight and never

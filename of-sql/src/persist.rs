@@ -1482,7 +1482,7 @@ impl Persister {
         {
             // Read page_size from the snapshot (offset 16, 2 bytes BE; 1 means 65536).
             use std::io::{Read, Seek, SeekFrom};
-            if plan.snapshot.is_some() {
+            if plan.snapshot.as_ref().is_some_and(|s| s.size > 0) {
                 let mut f = std::fs::File::open(&tmp)
                     .map_err(|e| PersistError::LocalIo(format!("snap open: {e}")))?;
                 let mut hdr = [0u8; 2];
@@ -1695,7 +1695,7 @@ impl Persister {
                 && m.snapshot
                     .as_ref()
                     .is_some_and(|s| s.lsn == expected_lsn && s.sha256 == generation_sha)
-                && m.chain.iter().any(|span| {
+                && m.chain.last().is_some_and(|span| {
                     span.epoch == prompted_epoch && span.first_lsn == expected_lsn.saturating_add(1)
                 });
             if same_promotion {
@@ -1725,8 +1725,8 @@ impl Persister {
             }
             let owner = (m.lsn == 0
                 && m.chain
-                    .iter()
-                    .any(|s| s.epoch == m.epoch && s.first_lsn == 1))
+                    .last()
+                    .is_some_and(|s| s.epoch == m.epoch && s.first_lsn == 1))
             .then_some(m.epoch)
             .or_else(|| epoch_for_lsn(&m.chain, m.lsn));
             if owner != Some(m.epoch) {

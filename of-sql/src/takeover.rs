@@ -92,7 +92,7 @@ pub fn preflight(
     // snapshot upload or CAS is attempted.
     let resume_candidate = manifest.epoch == expected_epoch.saturating_add(1)
         && manifest.promotion.is_some()
-        && manifest.chain.iter().any(|span| {
+        && manifest.chain.last().is_some_and(|span| {
             span.epoch == manifest.epoch && span.first_lsn == manifest.lsn.saturating_add(1)
         });
     if manifest.epoch != expected_epoch && !resume_candidate {

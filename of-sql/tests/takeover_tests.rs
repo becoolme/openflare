@@ -7,7 +7,7 @@ use of_sql::engine::{EngineError, EngineRegistry, PersisterPair, ResultsFormat, 
 use of_sql::follower::FollowerError;
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::D1;
-use of_sql::persist::{PersistConfig, Persister};
+use of_sql::persist::{EpochSpan, PersistConfig, PersistError, Persister};
 use of_sql::seg;
 use of_sql::takeover::{takeover_from_store, TakeoverError};
 use std::path::PathBuf;
@@ -270,6 +270,43 @@ fn takeover_empty_database_advances_the_epoch_at_lsn_zero() {
 }
 
 #[test]
+fn takeover_empty_lsn_zero_baseline_restores_on_a_fresh_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let old = old_reg.get(D1, DB).unwrap();
+
+    let promoter = persister(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-b"),
+        "takeover-b",
+    );
+    let out =
+        takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-empty-restore")).unwrap();
+    assert_eq!((out.writer.epoch, out.writer.lsn), (2, 0));
+    assert_eq!(out.writer.snapshot.size, 0);
+    let mut handle = out.writer.handle.clone();
+    promoter.release(DB, &mut handle, clock.now_ms()).unwrap();
+    drop(old);
+    drop(old_reg);
+
+    // A different replacement node has no adopted local image. It must be able
+    // to restore even when the published lsn-0 baseline is the empty image.
+    let fresh_reg = writer(store, clock, tmp.path().join("writer-c"), "writer-c");
+    let fresh = fresh_reg.get(D1, DB).unwrap();
+    write(&fresh, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&fresh, "INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(read_count(&fresh), 1);
+}
+
+#[test]
 fn takeover_preserves_an_adopted_lsn_zero_baseline() {
     let tmp = tempfile::tempdir().unwrap();
     let old_root = tmp.path().join("writer-a");
@@ -309,6 +346,74 @@ fn takeover_preserves_an_adopted_lsn_zero_baseline() {
     assert_eq!(read_count(&new), 1);
     write(&new, "INSERT INTO t VALUES (43)").unwrap();
     assert_eq!(read_count(&new), 2);
+}
+
+#[test]
+fn takeover_rerun_reads_an_empty_lsn_zero_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let _old = old_reg.get(D1, DB).unwrap();
+
+    let promoter = persister(store, clock, tmp.path().join("writer-b"), "takeover-b");
+    let first = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-first")).unwrap();
+    assert!(!first.writer.resumed);
+    assert_eq!(first.writer.snapshot.size, 0);
+
+    // The post-CAS manifest now points at the zero-byte baseline. A crash
+    // rerun must be able to materialize that baseline before the promotion
+    // resume check; zero is a valid empty image, not a truncated SQLite header.
+    let second = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-second")).unwrap();
+    assert!(second.writer.resumed);
+    assert_eq!((second.writer.epoch, second.writer.lsn), (2, 0));
+}
+
+#[test]
+fn takeover_rejects_a_corrupt_lsn_zero_chain_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let _e = reg.get(D1, DB).unwrap();
+    let mut manifest = reg
+        .persister_for(D1)
+        .unwrap()
+        .read_manifest_doc(DB)
+        .unwrap()
+        .unwrap();
+    // Corruption must fail closed even when an earlier valid span would match:
+    // chain ownership is the newest span, never any matching historical span.
+    manifest.chain.push(EpochSpan {
+        epoch: 99,
+        first_lsn: 1,
+    });
+    mem.corrupt(
+        &seg::manifest_key(D1, DB),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+
+    let promoter = persister(store, clock, tmp.path().join("writer-b"), "takeover-b");
+    let err = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-corrupt-chain"))
+        .expect_err("a future chain span must not certify epoch 1 as the lsn-0 owner");
+    assert!(
+        matches!(
+            err,
+            TakeoverError::Persist(PersistError::InvalidGeneration(_))
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -522,12 +627,14 @@ async fn takeover_http_requires_auth_and_returns_epoch_lsn() {
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
 
-    let sig = auth.sign("POST", &path, &body, None, None);
+    let sig = auth.sign("POST", &path, &body, Some(0), Some(0));
     let req = axum::http::Request::builder()
         .method("POST")
         .uri(&path)
         .header("content-type", "application/json")
         .header(of_sql::service::AUTH_HEADER, sig)
+        .header(of_sql::wire::EPOCH_HEADER, "0")
+        .header(of_sql::wire::SEQ_HEADER, "0")
         .body(axum::body::Body::from(body))
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
@@ -538,11 +645,13 @@ async fn takeover_http_requires_auth_and_returns_epoch_lsn() {
 
     let mut outcome = serde_json::Value::Null;
     for _ in 0..100 {
-        let sig = auth.sign("GET", &poll_path, b"", None, None);
+        let sig = auth.sign("GET", &poll_path, b"", Some(0), Some(0));
         let req = axum::http::Request::builder()
             .method("GET")
             .uri(&poll_path)
             .header(of_sql::service::AUTH_HEADER, sig)
+            .header(of_sql::wire::EPOCH_HEADER, "0")
+            .header(of_sql::wire::SEQ_HEADER, "0")
             .body(axum::body::Body::empty())
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
@@ -622,12 +731,14 @@ async fn takeover_http_stale_epoch_is_refused_without_evicting_the_writer() {
     let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root);
     let path = format!("/internal/dbs/{DB}/takeover");
     let body = br#"{"expectedEpoch":1}"#.to_vec();
-    let sig = auth.sign("POST", &path, &body, None, None);
+    let sig = auth.sign("POST", &path, &body, Some(0), Some(0));
     let req = axum::http::Request::builder()
         .method("POST")
         .uri(&path)
         .header("content-type", "application/json")
         .header(of_sql::service::AUTH_HEADER, sig)
+        .header(of_sql::wire::EPOCH_HEADER, "0")
+        .header(of_sql::wire::SEQ_HEADER, "0")
         .body(axum::body::Body::from(body))
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
@@ -637,11 +748,13 @@ async fn takeover_http_stale_epoch_is_refused_without_evicting_the_writer() {
 
     let mut failed = serde_json::Value::Null;
     for _ in 0..100 {
-        let sig = auth.sign("GET", &poll_path, b"", None, None);
+        let sig = auth.sign("GET", &poll_path, b"", Some(0), Some(0));
         let req = axum::http::Request::builder()
             .method("GET")
             .uri(&poll_path)
             .header(of_sql::service::AUTH_HEADER, sig)
+            .header(of_sql::wire::EPOCH_HEADER, "0")
+            .header(of_sql::wire::SEQ_HEADER, "0")
             .body(axum::body::Body::empty())
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();

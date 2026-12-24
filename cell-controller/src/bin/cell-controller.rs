@@ -677,7 +677,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cell_controller::execset::ExecutedSet::memory()
                 }
             };
-            // Issue #880: TIME_TRAVEL/EXPORT/IMPORT run in spawned
+            // Issue #880: TAKEOVER/TIME_TRAVEL/EXPORT/IMPORT run in spawned
             // tasks tracked here so they cannot freeze this loop.
             let mut d1_long_ops = cell_controller::d1ops::D1LongOpTracker::default();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));

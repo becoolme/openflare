@@ -44,6 +44,12 @@ pub fn takeover_payload(payload: &Value) -> Result<u64, String> {
             return Err("writerAddr must be an http(s) URL without a trailing slash".into());
         }
     }
+    if let Some(v) = obj.get("reason") {
+        let reason = v.as_str().ok_or("reason must be a string")?;
+        if reason.len() > 512 {
+            return Err("reason must be at most 512 bytes".into());
+        }
+    }
     Ok(epoch)
 }
 
@@ -149,7 +155,19 @@ pub async fn takeover_db(
             // Poll transport failures are not the takeover outcome.
             _ => continue,
         };
+        let status = resp.status();
         let value = read_json(resp).await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // Job state is deliberately in memory. After an of-sql restart the
+            // job will never reappear; fail the op promptly so the control
+            // plane can retry it. The retry is the safe resume path: it either
+            // starts from the unchanged pre-takeover head or completes the
+            // post-CAS adoption through the manifest promotion marker.
+            return Err(format!(
+                "takeover job lost writer-side ({}); retry the op to resume",
+                response_error(&value, "unknown takeoverId")
+            ));
+        }
         match value.get("status").and_then(|v| v.as_str()) {
             Some("done") => {
                 let outcome = value.get("outcome").cloned().unwrap_or(value);
@@ -198,7 +216,65 @@ mod tests {
             "writerAddr": "https://example.test/"
         }))
         .is_err());
+        assert!(takeover_payload(&serde_json::json!({
+            "expectedEpoch": 1,
+            "reason": {"not": "text"}
+        }))
+        .is_err());
+        assert!(takeover_payload(&serde_json::json!({
+            "expectedEpoch": 1,
+            "reason": "x".repeat(513)
+        }))
+        .is_err());
     }
+    #[tokio::test]
+    async fn unknown_poll_job_fails_fast_so_the_op_can_resume() {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::Json;
+
+        async fn start() -> impl IntoResponse {
+            (
+                axum::http::StatusCode::ACCEPTED,
+                Json(serde_json::json!({"status": "accepted", "takeoverId": "abc123"})),
+            )
+        }
+        async fn missing() -> impl IntoResponse {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": "OF_TAKEOVER_UNKNOWN_JOB",
+                    "message": "unknown takeoverId"
+                })),
+            )
+        }
+        let app = axum::Router::new()
+            .route("/internal/dbs/{id}/takeover", post(start))
+            .route("/internal/dbs/{id}/takeover/{takeover_id}", get(missing));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let err = super::takeover_db(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            &of_provider::d1::SqlAuthSigner::new(b"test-secret".to_vec()),
+            std::time::Duration::from_secs(1),
+            "abcdefghijklmnopqrstuvwxyz",
+            &serde_json::json!({"expectedEpoch": 7}),
+            Some(now + 2),
+        )
+        .await
+        .expect_err("a lost writer-side job must fail instead of polling forever");
+        assert!(err.contains("lost"), "{err}");
+    }
+
     #[tokio::test]
     async fn posts_only_expected_epoch_and_polls_epoch_lsn() {
         use axum::extract::{Path, State};
@@ -241,25 +317,41 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let http = reqwest::Client::new();
-        let signer = of_provider::d1::SqlAuthSigner::new(b"test-secret".to_vec());
-        let result = super::takeover_db(
-            &http,
-            &format!("http://{addr}"),
-            &signer,
-            std::time::Duration::from_secs(2),
-            "abcdefghijklmnopqrstuvwxyz",
-            &serde_json::json!({
-                "expectedEpoch": 7,
-                "writerAddr": "http://of-sql-writer-1:8082",
-                "reason": "node lost"
-            }),
-            // A far-future control-plane deadline must clamp to the polling
-            // cap instead of overflowing Instant arithmetic.
-            Some(i64::MAX),
-        )
-        .await
+        // Exercise the D1OpsExecutor dispatch as well as the helper: if the
+        // TAKEOVER match arm is disconnected, this test fails even though the
+        // writer-side endpoint contract above is correct.
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        of_securefs::atomic_write(&secret, b"d1ops-test-secret-0123456789abcdef-Q7", 0o600)
+            .unwrap();
+        let exec = crate::d1ops::D1OpsExecutor::new(&crate::d1ops::D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
         .unwrap();
+        let ack = exec
+            .execute(&crate::d1ops::D1Op {
+                id: "op-takeover".into(),
+                seq: 1,
+                kind: crate::d1ops::D1OpKind::Takeover,
+                database_id: "abcdefghijklmnopqrstuvwxyz".into(),
+                payload: serde_json::json!({
+                    "expectedEpoch": 7,
+                    "writerAddr": "http://of-sql-writer-1:8082",
+                    "reason": "node lost"
+                }),
+                tenant_id: None,
+                // A far-future control-plane deadline must clamp to the polling
+                // cap instead of overflowing Instant arithmetic.
+                expires_at: Some(i64::MAX),
+                chan: 0,
+            })
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.unwrap();
         assert_eq!(result["epoch"], 8);
         assert_eq!(result["lsn"], 42);
         assert_eq!(
