@@ -7,6 +7,8 @@
   the Docker front worker (`docker/front.js`) and the static `public/`
   tree. The TypeScript sources, Bazel build graph and test corpus are
   NOT vendored — the payload is a build artifact, pinned like workerd.
+- `licenses/` is copied verbatim from the same upstream commit so the
+  license texts referenced by `NOTICE` ship with the vendored payload.
 
 ## Where the payload lives
 
@@ -30,6 +32,7 @@ git clone https://github.com/cloudflare/kitesurf && cd kitesurf
 git checkout $(cat VERSION)
 pnpm install && pnpm run build        # bazel; needs ~30 min + rustup
 # payload := packages/engine/dist/*, docker/front.js, packages/engine/public/*
+# licenses := licenses/*
 ```
 
 ## Local deviations from the upstream Docker wiring

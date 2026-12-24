@@ -17,6 +17,8 @@ RUN set -eux; \
     useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
     install -d -o of -g of -m 0700 /data /tmp
 COPY --from=builder /out/cell-controller /usr/local/bin/cell-controller
+COPY --chown=0:0 THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 USER of
 WORKDIR /data
 # /data holds the revision fence, cron claims and the cron lease

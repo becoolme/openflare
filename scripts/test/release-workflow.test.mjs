@@ -135,8 +135,8 @@ test("release gates on a recent green conformance run before building", () => {
   const release = jobBlock("release");
 
   assert.match(workflow, /workflow_dispatch:[\s\S]*conformance_override_reason:/);
-  assert.match(build, /\n    needs: \[release-inputs, conformance-gate\]\n/);
-  assert.match(release, /\n    needs: \[release-inputs, build, conformance-gate\]\n/);
+  assert.match(build, /\n    needs: \[release-inputs, conformance-gate, notices\]\n/);
+  assert.match(release, /\n    needs: \[release-inputs, build, conformance-gate, notices\]\n/);
   assert.match(gate, /\n      contents: read\n/);
   assert.match(gate, /\n      actions: read\n/);
   assert.match(gate, /node scripts\/check-conformance-gate\.mjs/);
@@ -205,8 +205,8 @@ test("primary artifact inventory exactly matches the release matrix", () => {
       `missing of-runtime-${name}.tar.gz inventory entry`,
     );
   }
-  assert.match(workflow, /printf 'manifest\.json\\n' >> \/tmp\/release-artifacts/);
-  assert.match(workflow, /expected 9 primary release artifacts/);
+  assert.match(workflow, /printf 'manifest\.json\\nTHIRD_PARTY_NOTICES\\n' >> \/tmp\/release-artifacts/);
+  assert.match(workflow, /expected 10 primary release artifacts/);
 });
 
 test("supply-chain tools are pinned by strict version and sha256", () => {
@@ -260,9 +260,9 @@ test("release publishes sigstore bundles, SBOMs and provenance evidence", () => 
     workflow,
     /uses: actions\/attest-build-provenance@[0-9a-f]{40} # v\d+\.\d+\.\d+/,
   );
-  assert.match(workflow, /subject-path: \|\n            dist\/of-\*\n            dist\/manifest\.json\*\n            dist\/sboms\/\*/);
+  assert.match(workflow, /subject-path: \|\n            dist\/of-\*\n            dist\/THIRD_PARTY_NOTICES\*\n            dist\/manifest\.json\*\n            dist\/sboms\/\*/);
   assert.match(workflow, /gh release upload "\$tag"/);
-  assert.match(workflow, /dist\/of-\* dist\/manifest\.json\* dist\/sboms\/\*/);
+  assert.match(workflow, /dist\/of-\* dist\/THIRD_PARTY_NOTICES\* dist\/manifest\.json\* dist\/sboms\/\*/);
   assert.match(workflow, /python3 scripts\/release\/write-release-notes\.py/);
   assert.match(workflow, /gh release edit "\$tag"/);
 });
@@ -317,8 +317,8 @@ test("release coordinates are validated before the build matrix starts", () => {
   assert.ok(inputsJob !== -1 && buildJob !== -1 && inputsJob < buildJob);
   assert.match(workflow, /workflow_dispatch\/refs\/heads\/main/);
   assert.match(workflow, /push\/refs\/tags\/\$tag/);
-  assert.match(workflow, /needs: \[release-inputs, conformance-gate\]/);
-  assert.match(workflow, /needs: \[release-inputs, build, conformance-gate\]/);
+  assert.match(workflow, /needs: \[release-inputs, conformance-gate, notices\]/);
+  assert.match(workflow, /needs: \[release-inputs, build, conformance-gate, notices\]/);
   assert.match(workflow, /OF_RELEASE_TAG: \$\{\{ needs\.release-inputs\.outputs\.tag \}\}/);
 });
 
@@ -402,4 +402,24 @@ test("untrusted expressions reach run scripts only through env", () => {
     /if \[\[ "\$tag" == \*\$'\\n'\* \|\| ! "\$tag" =~ \^of-v\[A-Za-z0-9\]\[A-Za-z0-9\._-\]\*\$ \]\]; then/,
   );
   assert.doesNotMatch(workflow, /printf '%s' "\$tag" \| grep -Eq/);
+});
+
+test("release generates, ships and verifies aggregated third-party notices", () => {
+  const notices = jobBlock("notices");
+  assert.match(notices, /cargo-about@0\.9\.3/);
+  assert.match(notices, /python3 scripts\/release\/generate-third-party-notices\.py --output THIRD_PARTY_NOTICES/);
+  assert.match(notices, /git diff --exit-code -- THIRD_PARTY_NOTICES/);
+  assert.match(notices, /name: third-party-notices/);
+
+  const build = jobBlock("build");
+  assert.match(build, /name: third-party-notices/);
+  assert.match(build, /path: notices/);
+  assert.match(build, /cp notices\/THIRD_PARTY_NOTICES "\$stage\/THIRD_PARTY_NOTICES"/);
+  assert.match(build, /tar -C "\$stage" -czf "dist\/of-runtime-\$\{\{ matrix\.name \}\}\.tar\.gz" bin facade THIRD_PARTY_NOTICES/);
+
+  const release = jobBlock("release");
+  assert.match(release, /name: third-party-notices/);
+  assert.match(release, /sha256sum THIRD_PARTY_NOTICES > THIRD_PARTY_NOTICES\.sha256/);
+  assert.match(release, /thirdPartyNotices/);
+  assert.match(release, /dist\/THIRD_PARTY_NOTICES\* dist\/manifest\.json\*/);
 });

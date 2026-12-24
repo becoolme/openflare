@@ -4,8 +4,8 @@
 Usage: check-published-release.py <dist-dir> <release-json>
 
 The release JSON is the GitHub API response for the release. The local asset
-set mirrors the release upload globs: dist/of-*, dist/manifest.json* and the
-flattened files in dist/sboms/.
+set mirrors the release upload globs: dist/of-*, dist/THIRD_PARTY_NOTICES*,
+dist/manifest.json* and the flattened files in dist/sboms/.
 """
 
 import hashlib
@@ -22,7 +22,11 @@ if not dist.is_dir():
     sys.exit(f"missing dist directory: {dist}")
 
 local = {}
-for path in sorted(dist.glob("of-*")) + sorted(dist.glob("manifest.json*")):
+for path in (
+    sorted(dist.glob("of-*"))
+    + sorted(dist.glob("THIRD_PARTY_NOTICES*"))
+    + sorted(dist.glob("manifest.json*"))
+):
     if path.is_file():
         if path.name in local:
             sys.exit(f"duplicate flattened release asset name: {path.name}")

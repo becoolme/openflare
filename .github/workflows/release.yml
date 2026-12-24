@@ -132,8 +132,30 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+  # Assemble the aggregated third-party license text once per release. The
+  # checked-in THIRD_PARTY_NOTICES is verified against the freshly generated
+  # bytes so images (which COPY the checked-in file) and release assets agree.
+  notices:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-about@0.9.3
+      - name: Generate third-party notices
+        run: |
+          set -euo pipefail
+          python3 scripts/release/generate-third-party-notices.py --output THIRD_PARTY_NOTICES
+          git diff --exit-code -- THIRD_PARTY_NOTICES
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-notices
+          path: THIRD_PARTY_NOTICES
+
   build:
-    needs: [release-inputs, conformance-gate]
+    needs: [release-inputs, conformance-gate, notices]
     permissions:
       contents: read
     strategy:
@@ -169,6 +191,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+      - name: Download third-party notices
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+          path: notices
 
       # `of dev` needs of-host / of-provider / of-sql and the facade
       # modules next to workerd. They ship as one per-platform
@@ -190,7 +217,8 @@ jobs:
           # Same facade layout as the of-local image (/usr/share/of/facade).
           cp facade/manifest.json "$stage/facade/"
           cp -R facade/dist facade/kitesurf-public "$stage/facade/"
-          tar -C "$stage" -czf "dist/of-runtime-${{ matrix.name }}.tar.gz" bin facade
+          cp notices/THIRD_PARTY_NOTICES "$stage/THIRD_PARTY_NOTICES"
+          tar -C "$stage" -czf "dist/of-runtime-${{ matrix.name }}.tar.gz" bin facade THIRD_PARTY_NOTICES
           sha=$(shasum -a 256 "dist/of-runtime-${{ matrix.name }}.tar.gz" | cut -d' ' -f1)
           echo "OF_RUNTIME_SHA256=$sha" >> "$GITHUB_ENV"
           ls -la dist
@@ -532,7 +560,7 @@ jobs:
           path: dist/
 
   release:
-    needs: [release-inputs, build, conformance-gate]
+    needs: [release-inputs, build, conformance-gate, notices]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -558,6 +586,16 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-notices
+          path: dist
+
+      - name: Stage third-party notices
+        run: |
+          set -euo pipefail
+          test -s dist/THIRD_PARTY_NOTICES
+          (cd dist && sha256sum THIRD_PARTY_NOTICES > THIRD_PARTY_NOTICES.sha256)
 
       - name: Write manifest
         env:
@@ -579,13 +617,22 @@ jobs:
             process.exit(1);
           }
           const binaries = {};
+          let thirdPartyNotices = null;
           for (const name of fs.readdirSync("dist").filter((file) => file.endsWith(".sha256")).sort()) {
             const sha = fs.readFileSync(path.join("dist", name), "utf8").trim().split(/\s+/)[0];
             if (!/^[0-9a-f]{64}$/.test(sha)) {
               console.error(`invalid sha256 in ${name}`);
               process.exit(1);
             }
+            if (name === "THIRD_PARTY_NOTICES.sha256") {
+              thirdPartyNotices = sha;
+              continue;
+            }
             binaries[name.slice(0, -".sha256".length)] = sha;
+          }
+          if (!thirdPartyNotices) {
+            console.error("missing THIRD_PARTY_NOTICES.sha256");
+            process.exit(1);
           }
           const status = process.env.CONFORMANCE_STATUS || "";
           const conformance = { status };
@@ -618,6 +665,7 @@ jobs:
             tag,
             commit: process.env.GITHUB_SHA,
             binaries,
+            thirdPartyNotices,
             conformance,
           };
           fs.writeFileSync("dist/manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
@@ -655,10 +703,10 @@ jobs:
             exit 1
           fi
           cp /tmp/actual-primary /tmp/release-artifacts
-          printf 'manifest.json\n' >> /tmp/release-artifacts
+          printf 'manifest.json\nTHIRD_PARTY_NOTICES\n' >> /tmp/release-artifacts
           count=$(wc -l < /tmp/release-artifacts | tr -d ' ')
-          if [ "$count" != 9 ]; then
-            echo "::error::expected 9 primary release artifacts, found $count"
+          if [ "$count" != 10 ]; then
+            echo "::error::expected 10 primary release artifacts, found $count"
             exit 1
           fi
           while IFS= read -r artifact; do
@@ -735,6 +783,7 @@ jobs:
         with:
           subject-path: |
             dist/of-*
+            dist/THIRD_PARTY_NOTICES*
             dist/manifest.json*
             dist/sboms/*
 
@@ -843,7 +892,7 @@ jobs:
             exit 1
           fi
           gh release upload "$tag" \
-            dist/of-* dist/manifest.json* dist/sboms/* \
+            dist/of-* dist/THIRD_PARTY_NOTICES* dist/manifest.json* dist/sboms/* \
             --clobber
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
           echo "draft=$release_draft" >> "$GITHUB_OUTPUT"
