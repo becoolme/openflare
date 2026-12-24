@@ -2,7 +2,8 @@
 
 - Upstream: <https://github.com/cloudflare/kitesurf>
 - Pinned commit: `0affe70c9202b80396e3c5bf147018cb760af633` (see `VERSION`)
-- License: Apache-2.0 (`LICENSE` and `NOTICE` copied verbatim)
+- License: Apache-2.0 (`LICENSE` copied verbatim; `NOTICE` is upstream's
+  notice trimmed to the artifacts that are actually shipped)
 - Scope: the **built** engine worker payload (`packages/engine/dist`),
   the Docker front worker (`docker/front.js`) and the static `public/`
   tree. The TypeScript sources, Bazel build graph and test corpus are
