@@ -224,6 +224,7 @@ async fn freeze_request_aborts_pending_launch() {
         }],
         cold_workers: Default::default(),
         child_pid: Arc::new(AtomicU32::new(0)),
+        integrity_rechecks: Vec::new(),
     });
     actor.runtime.request_do_freeze("a".repeat(64));
     actor.service_do_freeze();

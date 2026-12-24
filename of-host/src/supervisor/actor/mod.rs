@@ -299,6 +299,11 @@ pub(super) struct Actor {
     /// the next launch's pipeline consumes them as `Carry::Probed`;
     /// a renewal failure voids the entry into `carried_lost`.
     pub(super) probed: Vec<(DoLeaseEntry, crate::do_switch_pipeline::ProbeProof)>,
+    /// #1355: unfinished local-database re-check lists that arrived
+    /// with a passing degraded probe, keyed by `(worker, class_key)`
+    /// and attached to the next launch that carries those probed
+    /// leases. Cleared with `probed`.
+    pub(super) probed_integrity: std::collections::BTreeMap<(String, String), Vec<String>>,
     /// MIG-17: bounded per-class placement pipeline tuning, from
     /// `SupervisorParams::do_pipeline`.
     pub(super) do_pipeline: crate::do_switch_pipeline::PipeCfg,

@@ -43,7 +43,12 @@ async fn install_records_cold_and_warm_workers() {
             crate::endpoint::WorkerEndpoint::Unix(dir.join(format!("{worker}.sock"))),
         );
     }
-    actor.install_gen(pending, "d", &BTreeSet::from([cold_worker.to_string()]));
+    actor.install_gen(
+        pending,
+        "d",
+        &BTreeSet::from([cold_worker.to_string()]),
+        &[],
+    );
     assert_eq!(
         rendered_counter("of_worker_cold_starts_total", cold_worker),
         1.0

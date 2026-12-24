@@ -328,6 +328,7 @@ fn probe_ok(fx: &Fx, key: &str, epoch: u64) -> crate::do_switch_pipeline::ProbeO
             class_key: key.into(),
             class_dir: tenant_dir.join("w").join(key),
         },
+        unfinished_integrity: Vec::new(),
         result: Ok(Some((
             crate::do_placement::PlacementLease {
                 epoch: PlacementEpoch(epoch),

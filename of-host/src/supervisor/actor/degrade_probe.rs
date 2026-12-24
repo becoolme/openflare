@@ -80,6 +80,7 @@ impl Actor {
     /// Release the leases a passing probe holds; the next launch then
     /// acquires those classes afresh.
     pub(super) fn release_probed(&mut self) {
+        self.probed_integrity.clear();
         if self.probed.is_empty() {
             return;
         }
@@ -188,6 +189,7 @@ impl Actor {
                     .into_iter()
                     .map(|scope| ProbeOutcome {
                         scope,
+                        unfinished_integrity: Vec::new(),
                         result: Err(crate::do_switch_pipeline::PipeFail::Restore(
                             "probe task panic".into(),
                         )),
@@ -239,6 +241,12 @@ impl Actor {
                         expires_at_ms: lease.expires_at_ms,
                     };
                     if recovered.contains(&entry.scope.class_key) {
+                        if !o.unfinished_integrity.is_empty() {
+                            self.probed_integrity.insert(
+                                (entry.scope.worker.clone(), entry.scope.class_key.clone()),
+                                o.unfinished_integrity,
+                            );
+                        }
                         keep.push((entry, proof));
                     } else {
                         release.push(entry);
