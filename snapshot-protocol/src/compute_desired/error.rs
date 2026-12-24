@@ -26,6 +26,10 @@ pub enum DesiredError {
     #[error("invalid worker name")]
     WorkerName,
 
+    /// `placementGeneration` is outside the JavaScript safe-integer range.
+    #[error("invalid worker placement generation")]
+    PlacementGeneration,
+
     /// A binding name is not a valid JS identifier.
     #[error("invalid binding name")]
     BindingName,
@@ -202,6 +206,7 @@ impl DesiredError {
             Self::Capacity(_) => "DESIRED_CAPACITY_EXCEEDED",
             Self::Identifier(_) => "DESIRED_INVALID_IDENTIFIER",
             Self::WorkerName => "DESIRED_INVALID_WORKER_NAME",
+            Self::PlacementGeneration => "DESIRED_INVALID_PLACEMENT_GENERATION",
             Self::BindingName => "DESIRED_INVALID_BINDING_NAME",
             Self::JsonBinding(_) => "DESIRED_JSON_BINDING",
             Self::Hostname(_) => "DESIRED_INVALID_HOSTNAME",

@@ -810,6 +810,7 @@ mod tests {
             quotas: WorkerQuotas::platform_default(),
             preview: None,
             traffic_split: Vec::new(),
+            placement_generation: 0,
         }
     }
 

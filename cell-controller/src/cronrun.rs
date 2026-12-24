@@ -26,7 +26,7 @@
 
 use crate::cron::{CronTrigger, CronTriggerWireError, HttpCronInvoker};
 use crate::execset::{truncate_utf16, CellOp, CellOpAck};
-use crate::lease::{LeaseOutcome, LeaseStore};
+use crate::lease::{LeaseOutcome, LeaseScope, LeaseStore};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -103,8 +103,13 @@ struct CronRunPayload {
 }
 
 enum Selector {
-    Schedule { expression: String },
-    Adhoc { expression: String },
+    Schedule {
+        schedule_id: String,
+        expression: String,
+    },
+    Adhoc {
+        expression: String,
+    },
 }
 
 fn valid_worker_id(id: &str) -> bool {
@@ -249,6 +254,7 @@ impl CronRunExecutor {
                     return Err(fail(op, "schedule.not-configured"));
                 };
                 Ok(Selector::Schedule {
+                    schedule_id,
                     expression: cron.expression.clone(),
                 })
             }
@@ -300,21 +306,34 @@ impl CronRunExecutor {
             Ok(s) => s,
             Err(ack) => return CronRunExecution::Terminal(ack),
         };
-        let expression = match &selector {
-            Selector::Schedule { expression, .. } | Selector::Adhoc { expression } => {
-                expression.clone()
-            }
+        let (expression, lease_schedule_id) = match &selector {
+            Selector::Schedule {
+                schedule_id,
+                expression,
+            } => (expression.clone(), schedule_id.clone()),
+            Selector::Adhoc { expression } => (expression.clone(), manual_schedule_slot(&op.id)),
+        };
+        let scope = LeaseScope {
+            tenant_id: tenant_id.to_string(),
+            worker_id: op.worker_id.clone(),
+            schedule_id: lease_schedule_id,
+            generation: worker.placement_generation,
         };
 
         // Lease gate: losing or failing to renew means THIS cell does
         // nothing. The op is not journaled or acked — the leader (now or
         // after handoff) owns execution. Validation above is side-effect
         // free, so doing it before renewal is safe.
-        let claim = match self.lease.claim(&self.holder, self.ttl, now).await {
+        let claim = match self
+            .lease
+            .claim_scoped(&scope, &self.holder, self.ttl, now)
+            .await
+        {
             Ok(LeaseOutcome::Held(claim)) => claim,
             _ => return CronRunExecution::Defer,
         };
-        if !self.lease.held(
+        if !self.lease.held_scoped(
+            &scope,
             &claim,
             now + chrono::Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
         ) {
@@ -362,7 +381,8 @@ impl CronRunExecutor {
         if desired_expires_at.map_or(true, |expires| dispatch_now >= expires) {
             return CronRunExecution::Terminal(fail(op, "desired.expired"));
         }
-        if !self.lease.held(
+        if !self.lease.held_scoped(
+            &scope,
             &claim,
             dispatch_now + chrono::Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
         ) {

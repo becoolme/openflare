@@ -11,6 +11,10 @@
 //! # (POD_NAME/HOSTNAME from the Downward API + pid + start time).
 //! # Never set one shared literal across replicas — with replicas > 1
 //! # and a [cron_lease], the legacy "cell-controller" value is rejected.
+//! # Optional distributed lease:
+//! # [cron_lease]
+//! # type = "objstore"   # or "kubernetes"; uses the shared [objstore] store
+//! # lease_seconds = 120
 //! fence_file = "/var/lib/openflare-cell/revision-fence.json"
 //! # allow_insecure_http = true   # local/test ONLY — production must use https
 //! [[trusted_keys]]
