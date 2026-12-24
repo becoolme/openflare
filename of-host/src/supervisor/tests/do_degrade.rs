@@ -737,3 +737,54 @@ async fn redegrade_streak_escalates_to_cap_and_resets_after_stable_window() {
     assert_eq!(fx.actor.degrade_probe.stable_since, None);
     assert_eq!(fx.actor.degrade_probe.next_at, None);
 }
+
+/// A full generation installed after a probe recovery arms the
+/// stability window in the actor's real install path and resets the
+/// earned backoff only when that window elapses.
+#[tokio::test]
+async fn full_install_after_probe_recovery_starts_stable_window() {
+    let (bad, good) = ("d5".repeat(32), "d6".repeat(32));
+    let (mut fx, _) = settled_degraded("probe-stable-install", &bad, &good).await;
+    let seq = fx.actor.degrade_probe.seq;
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_err(&fx, &bad)]);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_ok(&fx, &bad, 7)]);
+    assert!(fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+    assert_eq!(fx.actor.draining.len(), 1);
+    fx.actor.draining.clear();
+    fx.actor.start_pending_launch(false);
+    let launch_seq = fx.actor.pending.as_ref().expect("full launch").seq;
+    let gen_dir = tmpdir("probe-stable-gen");
+    fx.actor.on_ev(Ev::Launched {
+        seq: launch_seq,
+        result: Ok(fake_pending_gen(&gen_dir).await),
+    });
+
+    assert_eq!(fx.actor.state, TenantState::Ready);
+    assert!(fx.actor.degraded_do.is_empty());
+    let since = fx
+        .actor
+        .degrade_probe
+        .stable_since
+        .expect("full install starts the stability clock");
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(since + Duration::from_secs(300))
+    );
+    fx.actor
+        .service_degrade_probe(since + Duration::from_secs(299));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+    fx.actor
+        .service_degrade_probe(since + Duration::from_secs(300));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::ZERO);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
+    assert!(!fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.stable_since, None);
+    assert_eq!(fx.actor.degrade_probe_wake(), None);
+}
