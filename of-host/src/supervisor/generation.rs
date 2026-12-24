@@ -31,6 +31,11 @@ pub(super) struct PendingLaunch {
     /// after the pid is actually reaped — merely aborting the task
     /// only *schedules* the kill.
     pub(super) child_pid: Arc<AtomicU32>,
+    /// #1355: local databases this attempt kept on `quick_check` alone
+    /// because `integrity_check` ran out of budget. Started only once
+    /// the generation installs, so the background re-check never
+    /// competes with startup or a launch that might still fail.
+    pub(super) integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
 }
 
 /// #409: an aborted pending/prewarm attempt whose child may still be

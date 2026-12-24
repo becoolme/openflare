@@ -21,6 +21,7 @@
 //! host, and blindly restoring the same snapshot again could discard writes
 //! made after the first restore.
 
+use crate::control_auth::ControlAuth;
 use crate::execset::{truncate_utf16, CellOp, CellOpAck};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -331,10 +332,9 @@ impl DoPreDeployExecutor {
         req: serde_json::Value,
         timeout: Duration,
     ) -> Result<(u16, serde_json::Value), (String, bool)> {
-        let client = self.http.clone();
-        let url = format!("{base}{path}");
+        let builder = self.http.post(format!("{base}{path}")).control_auth(base);
         let fetch = async move {
-            let mut resp = client.post(url).json(&req).send().await.map_err(|e| {
+            let mut resp = builder.json(&req).send().await.map_err(|e| {
                 let unconsumed = e.is_connect();
                 (format!("transport: {e}"), unconsumed)
             })?;

@@ -326,6 +326,7 @@ pub fn spawn_supervisor(
         degrade_probe: Default::default(),
         degrade_probe_deferred_launch: false,
         probed: Vec::new(),
+        probed_integrity: Default::default(),
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),

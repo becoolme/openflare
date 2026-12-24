@@ -11,6 +11,7 @@
 
 use crate::alarm_index::{AlarmEntry, AlarmIndex};
 use crate::assign::PodAssignment;
+use crate::control_auth::ControlAuth;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -156,6 +157,7 @@ impl AlarmWakeTransport for HttpAlarmWake {
             self.timeout,
             self.client
                 .post(&url)
+                .control_auth(base)
                 .header("content-type", "application/json")
                 .json(&body)
                 .send(),

@@ -7,6 +7,10 @@ workDir = "__OF_ROOT__/pods/pod-0/work"                # 0700
 cacheDir = "__OF_ROOT__/pods/pod-0/cache"              # 0700
 listenAddr = "127.0.0.1:8080"
 controlListen = "127.0.0.1:9091"                        # readyz/healthz (loopback enforced)
+# Every control route except /healthz, /readyz, /metrics and the workerd-facing
+# externals requires `Authorization: Bearer <token>`. of-host creates the token
+# (0600) as `control-token` next to [desired].path on first start and reuses it;
+# the cell-controller reads it from the same pod delivery dir.
 # OF_TRAFFIC_ANALYTICS_TOKEN enables the authenticated read-and-delete
 # POST /internal/traffic/collect endpoint on this loopback listener.
 # P3c-1: DO storage root -- on K8s this must be a persistent volume (data survives pod recreation;

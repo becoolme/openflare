@@ -22,6 +22,9 @@ pub struct ProbeProof {
 #[derive(Debug)]
 pub struct ProbeOutcome {
     pub scope: PlacementScope,
+    /// #1355: local databases kept on `quick_check` alone because
+    /// `integrity_check` ran out of budget during the probe.
+    pub unfinished_integrity: Vec<String>,
     /// `Ok(Some(..))`: phase 1 passed under the returned lease, which
     /// the caller now owns. `Ok(None)`: passed with no lease (advisory
     /// placement). `Err`: failed; any lease it took is already
@@ -55,6 +58,7 @@ pub fn probe_with_cancel(
             .iter()
             .map(|input| ProbeOutcome {
                 scope: input.scope.clone(),
+                unfinished_integrity: Vec::new(),
                 result: Err(PipeFail::ScopeBusy),
             })
             .collect();
@@ -94,6 +98,7 @@ pub fn probe_with_cancel(
             };
             ProbeOutcome {
                 scope: input.scope.clone(),
+                unfinished_integrity: o.unfinished_integrity,
                 result,
             }
         })

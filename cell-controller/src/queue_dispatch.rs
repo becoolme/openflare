@@ -631,9 +631,7 @@ impl QueueInvoker for HttpQueueInvoker {
         let Some(base) = self.pods.get(pod_id) else {
             return Err(DeliveryError::of("unassigned"));
         };
-        let resp = self
-            .client
-            .post(format!("{base}/v1/queue/dispatch"))
+        let resp = crate::control_auth::post(&self.client, base, "/v1/queue/dispatch")
             .json(&serde_json::json!({
                 "tenantId": req.tenant_id,
                 "workerId": req.worker_id,

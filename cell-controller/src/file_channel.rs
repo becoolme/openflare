@@ -277,6 +277,10 @@ impl FileEnvelopePodChannel {
             let dir = PathBuf::from(&spec.dir);
             validate_pod_dir(&dir).map_err(|e| format!("pod {} dir: {e}", spec.id))?;
             validate_readyz(&spec.readyz).map_err(|e| format!("pod {} readyz: {e}", spec.id))?;
+            // The pod's of-host keeps its control-listener bearer token
+            // in this delivery dir; every control client looks it up by
+            // the readyz base.
+            crate::control_auth::register_pod_dir(&spec.readyz, &dir);
             if pods
                 .insert(
                     spec.id.clone(),

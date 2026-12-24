@@ -493,7 +493,7 @@ async fn install_swaps_routes_before_closing_old_slots() {
 
     let mut pending = fake_pending_gen(&dir).await;
     pending.endpoints = BTreeMap::from([("w1".to_string(), new_ep.clone())]);
-    actor.install_gen(pending, "d", &BTreeSet::new());
+    actor.install_gen(pending, "d", &BTreeSet::new(), &[]);
 
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "hook runs once at the switch handoff");

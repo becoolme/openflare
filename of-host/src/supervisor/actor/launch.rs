@@ -31,7 +31,7 @@ impl Actor {
                 // expired at TTL under a still-writing gen (dual-write
                 // window), and restarts fenced the full leaseMs.
                 gen.leases = p.leases;
-                self.install_gen(gen, &launched_for, &p.cold_workers);
+                self.install_gen(gen, &launched_for, &p.cold_workers, &p.integrity_rechecks);
                 // The episode is over: the next restart may prewarm.
                 self.prewarm_burned = false;
             }
@@ -98,6 +98,7 @@ impl Actor {
         gen: PendingGen,
         launched_for: &str,
         cold_workers: &BTreeSet<String>,
+        integrity_rechecks: &[(crate::do_placement::PlacementScope, Vec<String>)],
     ) {
         // Issue #401: the attempt resolved (installed below, or
         // killed as unwanted) — free its launch slot either way.
@@ -307,6 +308,12 @@ impl Actor {
             self.next_do_usage_poll = Instant::now();
         }
         self.finish_wake_ok();
+        // #1355: the launch is settled and serving — now re-run the
+        // full integrity_check in the background for any local
+        // database the bounded pre-launch scan kept on quick_check.
+        for (scope, databases) in integrity_rechecks {
+            crate::do_snapshot::spawn_integrity_recheck(scope, databases);
+        }
         tracing::info!(
             tenant = %self.tenant_id,
             gen = self.seq,

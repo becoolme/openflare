@@ -32,6 +32,24 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   `of_host_do_degrade_probe_total`. A new deploy of the tenant retries at once.
   The class data stays exportable through `/v1/do/export`, which reads the
   committed snapshot and WAL from object storage.
+- **DoRestoreIntegrityUnfinished**: the 5 s local restore check kept a
+  database on `PRAGMA quick_check` alone because `integrity_check` ran out of
+  budget, so an index that disagrees with its table could still be served.
+  Once the generation installs, a background task re-runs the full
+  `integrity_check` without the 5 s limit. Check
+  `of_host_do_restore_integrity_recheck_total` for its verdict and the host log
+  for `background integrity_check` (class, database, reason).
+- **DoRestoreIntegrityDamaged**: the background re-check proved a local DO
+  database damaged. The class is flagged in the log and the host serves
+  whatever the launch kept; stop writes and restore or export the class
+  through the normal snapshot tooling before it snapshots again.
+- **DoSnapshotIntegrityUnfinished**: a DO snapshot committed after the
+  periodic 60 s (or final 5 s) `integrity_check` budget ran out, on
+  `quick_check` alone. Its page structure is sound, but an index may be
+  inconsistent; a later restore runs the full check again (and the
+  background re-check above if that is also cut off). Check
+  `of_host_do_snapshot_check_unfinished_total` and the host log for
+  `do snapshot integrity check ran out of time`.
 
 ## Scale-to-zero / alarm wake latency
 

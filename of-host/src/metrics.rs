@@ -699,6 +699,10 @@ fn declare_all(r: &Registry) {
         "Local DO databases kept on PRAGMA quick_check alone because integrity_check did not finish within its 5 s budget before launch.",
     );
     r.declare_counter(
+        "of_host_do_restore_integrity_recheck_total",
+        "Background full integrity_check re-runs after launch for local DO databases kept on quick_check, by outcome (ok|damaged|unknown).",
+    );
+    r.declare_counter(
         "of_host_do_restore_scan_skipped_total",
         "Local DO class dirs kept after a clean same-host switch on quick checks only, without a full content scan.",
     );

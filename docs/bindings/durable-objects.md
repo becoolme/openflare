@@ -217,7 +217,12 @@ which always runs to the end and catches damage to the page structure, and
 then `PRAGMA integrity_check`, which also looks up every row in every index.
 All databases of a class share 5 seconds of `integrity_check`. When that runs
 out, the local data is kept on the quick check alone and
-`of_host_do_restore_integrity_unfinished_total` goes up. The time a class spends
+`of_host_do_restore_integrity_unfinished_total` goes up (alert
+`OpenflareDoRestoreIntegrityUnfinished`). Once the generation installs, a
+background task re-runs the full `integrity_check` without the 5 s limit and
+records its verdict in `of_host_do_restore_integrity_recheck_total{outcome}`;
+a damaged result logs the class and database and alerts as
+`OpenflareDoRestoreIntegrityDamaged`. The time a class spends
 in this check or in a restore does not count against the launch's total budget,
 so one large class cannot make the whole tenant fail to start. `of-host` skips that scan only when the
 previous generation was the last writer of the directory, stopped on request
@@ -351,7 +356,8 @@ with an unchanged worker version takes no pre-deploy snapshot.
 ### Restoring a pre-deploy snapshot
 
 The host exposes two authenticated operations on the loopback control listener
-(same trust model as `/v1/do/migrate`):
+(same trust model as `/v1/do/migrate`: the caller sends the host's control
+bearer token, read from `control-token` beside the desired envelope):
 
 `POST /v1/do/pre-deploy-snapshots` lists a class's active pinned pre-deploy
 snapshots:
@@ -471,9 +477,11 @@ check always runs to the end; it takes under a second for a 1 GB database. The
 full check is limited to 60 seconds per snapshot, or 5 seconds for the final
 snapshot of a class that is leaving the host, because the class is down then.
 If the full check runs out of time, the snapshot is committed after the quick
-check alone and `of_host_do_snapshot_check_unfinished_total` goes up. Such a
-snapshot can still hold an index that disagrees with its table, which a restore
-rejects. Periodic checks read a private copy and do not block the class.
+check alone, `of_host_do_snapshot_check_unfinished_total` goes up, and alert
+`OpenflareDoSnapshotIntegrityUnfinished` fires. Such a snapshot can still hold
+an index that disagrees with its table, which a restore rejects or re-checks in
+the background as above. Periodic checks read a private copy and do not block
+the class.
 
 The durable boundary for a class in the object store is the last
 **committed snapshot**, plus — when `[doWal]` replication is enabled — the
