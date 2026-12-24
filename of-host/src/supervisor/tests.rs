@@ -543,6 +543,7 @@ fn taint_worker(
             outbound_connections: 0,
         },
         traffic_split: Vec::new(),
+        placement_generation: 0,
     }
 }
 fn prewarm_ctx(dir: &Path, seq: u64, warm: Option<WarmGen>) -> PrewarmCtx {

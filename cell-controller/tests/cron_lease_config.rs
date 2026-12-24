@@ -41,6 +41,80 @@ fn unsupported_lease_type_rejected() {
 }
 
 #[test]
+fn kubernetes_lease_requires_namespace() {
+    let err = load("replicas = 2\n[cron_lease]\ntype = \"kubernetes\"")
+        .expect_err("kubernetes lease needs a namespace");
+    assert!(err.contains("namespace"), "{err}");
+}
+
+#[test]
+fn objstore_lease_parses_with_s3_objstore() {
+    let cfg = load(
+        "replicas = 2\n[cron_lease]\ntype = \"objstore\"\nlease_seconds = 60\n\
+         [objstore]\nbackend = \"s3\"\n\
+         [objstore.s3]\nendpoint = \"https://s3.internal:9000\"\nregion = \"of\"\n\
+         bucket = \"of-prod\"\naccess_key_file = \"/secrets/access\"\n\
+         secret_key_file = \"/secrets/secret\"\nconditional_writes = true",
+    )
+    .expect("objstore lease config loads");
+    let lease = cfg.cron_lease.expect("lease configured");
+    assert_eq!(lease.kind, "objstore");
+    assert_eq!(lease.lease_seconds, 60);
+}
+
+#[test]
+fn objstore_lease_rejects_missing_or_unsafe_store() {
+    let missing = load("replicas = 2\n[cron_lease]\ntype = \"objstore\"")
+        .expect_err("objstore lease needs [objstore]");
+    assert!(missing.contains("[objstore]"), "{missing}");
+
+    let no_conditional = load(
+        "replicas = 2\n[cron_lease]\ntype = \"objstore\"\n\
+         [objstore]\nbackend = \"s3\"\n\
+         [objstore.s3]\nendpoint = \"https://s3.internal:9000\"\nregion = \"of\"\n\
+         bucket = \"of-prod\"\naccess_key_file = \"/secrets/access\"\n\
+         secret_key_file = \"/secrets/secret\"\nconditional_writes = false",
+    )
+    .expect_err("weak conditional writes must fail closed");
+    assert!(
+        no_conditional.contains("conditional_writes"),
+        "{no_conditional}"
+    );
+}
+
+#[tokio::test]
+async fn objstore_lease_cron_deps_uses_per_schedule_store() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = load(&format!(
+        "replicas = 2\ncron_state_dir = {:?}\n[cron_lease]\ntype = \"objstore\"\nlease_seconds = 30\n\
+         [objstore]\nbackend = \"fs\"\n[objstore.fs]\nroot = {:?}\n\
+         [[pods]]\nid = \"pod-0\"\ndir = \"/pod\"\nreadyz = \"http://127.0.0.1:9091\"",
+        root.path().join("state"),
+        root.path().join("objstore")
+    ))
+    .expect("config loads");
+    cfg.storage_purge = None;
+    let (_log, _invoker, lease, ttl, capable) =
+        cell_controller::prod::cron_deps(&cfg).expect("cron deps build");
+    assert!(capable && lease.per_worker_schedule());
+    assert_eq!(ttl, chrono::Duration::seconds(30));
+    let scope = cell_controller::lease::LeaseScope {
+        tenant_id: "team-a".into(),
+        worker_id: "w1".into(),
+        schedule_id: "c1".into(),
+        generation: 1,
+    };
+    let outcome = lease
+        .claim_scoped(&scope, "replica-0", ttl, lease_time(0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        cell_controller::lease::LeaseOutcome::Held(_)
+    ));
+}
+
+#[test]
 fn multi_replica_shared_holder_default_rejected() {
     // Regression: the old constant default made every replica present
     // holderIdentity "cell-controller", so every replica could renew

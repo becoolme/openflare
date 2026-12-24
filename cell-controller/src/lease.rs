@@ -50,6 +50,23 @@ pub enum LeaseError {
     Conflict,
 }
 
+/// Per-worker Cron identity for scoped leases. The object-store lease
+/// keys on `(tenant_id, worker_id, schedule_id)` and fences handover on
+/// the worker's placement generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseScope {
+    /// Tenant (`team`) identifier.
+    pub tenant_id: String,
+    /// Worker identifier.
+    pub worker_id: String,
+    /// Cron schedule identifier.
+    pub schedule_id: String,
+    /// Cross-cell placement generation from the desired snapshot. A
+    /// higher generation may take an unexpired hold; a holder whose
+    /// renewal observes a higher generation in the record loses it.
+    pub generation: u64,
+}
+
 /// Kubernetes-lease-shaped acquire/renew boundary.
 #[async_trait::async_trait]
 pub trait LeaseStore: Send + Sync {
@@ -65,6 +82,30 @@ pub trait LeaseStore: Send + Sync {
     /// Is `claim` still the current unexpired hold at `now`? Used between
     /// queued trigger dispatches so a mid-cycle loss stops the queue.
     fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool;
+    /// True when this store elects one holder per worker Cron schedule
+    /// (only `ObjstoreLeaseStore` today). The default is the cell-wide
+    /// leader lease used by Kubernetes, file and memory stores.
+    fn per_worker_schedule(&self) -> bool {
+        false
+    }
+    /// Acquire or renew a scoped lease. Stores without per-schedule keys
+    /// delegate to their cell-wide [`LeaseStore::claim`].
+    async fn claim_scoped(
+        &self,
+        scope: &LeaseScope,
+        holder: &str,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        let _ = scope;
+        self.claim(holder, ttl, now).await
+    }
+    /// Scoped form of [`LeaseStore::held`] so keyed stores can check the
+    /// exact schedule hold. Defaults to the cell-wide probe.
+    fn held_scoped(&self, scope: &LeaseScope, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        let _ = scope;
+        self.held(claim, now)
+    }
 }
 
 /// `Box<dyn LeaseStore>` delegates — lets prod config select the
@@ -81,6 +122,21 @@ impl LeaseStore for Box<dyn LeaseStore> {
     }
     fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
         (**self).held(claim, now)
+    }
+    fn per_worker_schedule(&self) -> bool {
+        (**self).per_worker_schedule()
+    }
+    async fn claim_scoped(
+        &self,
+        scope: &LeaseScope,
+        holder: &str,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        (**self).claim_scoped(scope, holder, ttl, now).await
+    }
+    fn held_scoped(&self, scope: &LeaseScope, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        (**self).held_scoped(scope, claim, now)
     }
 }
 
@@ -99,6 +155,21 @@ impl LeaseStore for std::sync::Arc<dyn LeaseStore> {
     }
     fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
         (**self).held(claim, now)
+    }
+    fn per_worker_schedule(&self) -> bool {
+        (**self).per_worker_schedule()
+    }
+    async fn claim_scoped(
+        &self,
+        scope: &LeaseScope,
+        holder: &str,
+        ttl: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        (**self).claim_scoped(scope, holder, ttl, now).await
+    }
+    fn held_scoped(&self, scope: &LeaseScope, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        (**self).held_scoped(scope, claim, now)
     }
 }
 

@@ -472,6 +472,10 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -688,6 +692,15 @@ pub struct CacheKeyDesired {
 pub struct WorkerDesired {
     /// Platform worker identifier; unique across the whole snapshot.
     pub worker_id: String,
+
+    /// Cross-cell placement generation for this worker. The control plane
+    /// increments it whenever the worker moves between cells; a cell whose
+    /// desired snapshot carries a newer generation may take over an
+    /// unexpired shared Cron lease, and the old cell loses on its next
+    /// renewal. Omitted (0) keeps snapshots byte-identical and falls back
+    /// to expiry-based handover.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub placement_generation: u64,
 
     /// Worker name as declared at deploy time. Lowercase DNS label without
     /// consecutive dashes (the `--` sequence separates `<worker>--<team>` in
