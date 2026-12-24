@@ -333,6 +333,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cell_wide_claim_tracks_its_own_key() {
+        let shared = Arc::new(of_objstore::MemoryStore::new());
+        let replica_a = ObjstoreLeaseStore::new(shared.clone(), "cell-a");
+        let replica_b = ObjstoreLeaseStore::new(shared, "cell-a");
+        let now = DateTime::parse_from_rfc3339("2026-11-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ttl = Duration::seconds(30);
+        let claim = match replica_a.claim("replica-0", ttl, now).await.unwrap() {
+            LeaseOutcome::Held(claim) => claim,
+            LeaseOutcome::Lost => panic!("cell-wide claim must hold"),
+        };
+        assert_eq!(claim.holder, "cell-a/replica-0");
+        assert!(replica_a.held(&claim, now));
+        assert_eq!(
+            replica_b.claim("replica-1", ttl, now).await.unwrap(),
+            LeaseOutcome::Lost
+        );
+        assert!(!replica_a.held(&claim, now + Duration::seconds(31)));
+    }
+
+    #[tokio::test]
     async fn different_schedules_hold_independently() {
         let shared = Arc::new(of_objstore::MemoryStore::new());
         let cell_a = ObjstoreLeaseStore::new(shared.clone(), "cell-a");
