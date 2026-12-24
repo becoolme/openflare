@@ -59,7 +59,7 @@ COPY --from=builder /out/of-container-runner /usr/local/bin/of-container-runner
 COPY --from=builder /out/of-container-exec-helper /usr/local/bin/of-container-exec-helper
 COPY --from=builder /out/of-container-gateway /usr/local/bin/of-container-gateway
 COPY --from=builder /out/of-tcp-ingress /usr/local/bin/of-tcp-ingress
-COPY --chown=0:0 THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 RUN set -eux; \
     test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES; \
     setcap cap_net_bind_service+ep /usr/local/bin/of-container-gateway; \

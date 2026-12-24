@@ -407,6 +407,7 @@ test("untrusted expressions reach run scripts only through env", () => {
 test("release generates, ships and verifies aggregated third-party notices", () => {
   const notices = jobBlock("notices");
   assert.match(notices, /cargo-about@0\.9\.3/);
+  assert.match(notices, /dtolnay\/rust-toolchain@[0-9a-f]{40} # stable/);
   assert.match(notices, /python3 scripts\/release\/generate-third-party-notices\.py --output THIRD_PARTY_NOTICES/);
   assert.match(notices, /git diff --exit-code -- THIRD_PARTY_NOTICES/);
   assert.match(notices, /name: third-party-notices/);

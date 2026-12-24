@@ -139,7 +139,7 @@ test("repository ships the generated aggregated notice and Dockerfiles install i
     const dockerfile = readFileSync(join(ROOT, "deploy/docker", file), "utf8");
     assert.match(
       dockerfile,
-      /COPY --chown=0:0 THIRD_PARTY_NOTICES \/usr\/share\/doc\/openflare\/THIRD_PARTY_NOTICES/,
+      /COPY THIRD_PARTY_NOTICES \/usr\/share\/doc\/openflare\/THIRD_PARTY_NOTICES/,
       `${file} must copy THIRD_PARTY_NOTICES into the image`,
     );
     assert.ok(

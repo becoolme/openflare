@@ -62,8 +62,10 @@ Fonts
     licenses/OFL-1.1-Noto-SC.txt; upstream license source:
     https://github.com/google/fonts/blob/main/ofl/notosanssc/OFL.txt
   - Noto Sans CJK JP and TC
-    (facade/kitesurf-public/fonts/NotoSansCJKjp-Regular.* and
-    facade/kitesurf-public/fonts/NotoSansCJKtc-Regular.*)
+    (facade/kitesurf-public/fonts/NotoSansCJKjp-Regular.woff2,
+    facade/kitesurf-public/fonts/NotoSansCJKjp-Regular.shaping.otf,
+    facade/kitesurf-public/fonts/NotoSansCJKtc-Regular.woff2 and
+    facade/kitesurf-public/fonts/NotoSansCJKtc-Regular.shaping.otf)
     The OpenType name records identify Noto Sans JP and Noto Sans TC version
     2.004;GOOG;NotoSans<JP|TC>-Regular;ADOBE, copyright metadata
     (c) 2014-2021 Adobe (http://www.adobe.com/), and OFL 1.1. They are the
@@ -81,7 +83,11 @@ Fonts
     InterVariable.ttf and InterVariable-Italic.ttf)
     Copyright (c) 2016 The Inter Project Authors
     SIL Open Font License 1.1, see facade/kitesurf-public/fonts/Inter-OFL.txt
-  - Arimo and Tinos (facade/kitesurf-public/fonts/Arimo*.ttf and Tinos-*.ttf)
+  - Arimo and Tinos (facade/kitesurf-public/fonts/Arimo.ttf,
+    facade/kitesurf-public/fonts/Arimo-Italic.ttf,
+    facade/kitesurf-public/fonts/Tinos-Regular.ttf,
+    facade/kitesurf-public/fonts/Tinos-Bold.ttf and
+    facade/kitesurf-public/fonts/Tinos-Italic.ttf)
     Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo)
     and The Tinos Project Authors (https://github.com/googlefonts/tinos) in the
     upstream OFL texts. The Arimo OpenType name records say Copyright 2020.
@@ -94,8 +100,8 @@ Fonts
   - The shaping-only derivatives (*.shaping.otf) of the faces above.
 
 Public Suffix List
-  - The public-suffix-list data module (*-public-suffix-list.dat) in
-    facade/dist/kitesurf/engine/ is a byte-for-byte snapshot of
+  - The public-suffix-list data module in facade/dist/kitesurf/engine/ is a
+    byte-for-byte snapshot of
     https://publicsuffix.org/list/public_suffix_list.dat, version
     2026-11-09_13-00-17_UTC (commit
     ab73a956765706dc3f42dbac5c7e48df2297e1ac). It contains the ICANN and
@@ -104,8 +110,7 @@ Public Suffix List
     2.0; see licenses/MPL-2.0-PSL.txt.
 
 WPT-derived corner-shape contours
-  - Kitesurf's painting Wasm includes src/kurbo_css/corner_shape.rs, a Rust
-    adaptation of WPT's
+  - Kitesurf's painting Wasm includes a Rust adaptation of WPT's
     css/css-borders/corner-shape/resources/render-corner-shape.js.
     Copyright web-platform-tests contributors; 3-Clause BSD.
     Source: https://github.com/web-platform-tests/wpt/blob/6efb1b12b95725c026cb1f5a451138345cfca937/css/css-borders/corner-shape/resources/render-corner-shape.js
