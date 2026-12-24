@@ -34,7 +34,7 @@ use crate::retry::RetryPlan;
 /// failure codes for a tenant whose inputs could not be assembled;
 /// its secrets are omitted entirely so referencing generations hit
 /// the host's render-inputs-unavailable path instead of a half state).
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RenderInputsPayload {
     pub fingerprint: String,
     /// Host-only container registry credentials keyed by credentialRef.
@@ -49,7 +49,29 @@ pub struct RenderInputsPayload {
     pub tenants: std::collections::BTreeMap<String, TenantInputs>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+impl std::fmt::Debug for RenderInputsPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderInputsPayload")
+            .field("fingerprint", &self.fingerprint)
+            .field("container_registry", &self.container_registry)
+            .field("tenants", &self.tenants)
+            .finish()
+    }
+}
+
+/// A map whose values are always secrets; `Debug` prints the keys but
+/// redacts every value.
+struct RedactedSecretMap<'a>(&'a std::collections::BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedSecretMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|key| (key, "***")))
+            .finish()
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub struct TenantInputs {
     #[serde(default)]
     pub vars: std::collections::BTreeMap<String, String>,
@@ -70,12 +92,24 @@ pub struct TenantInputs {
     pub unavailable: Vec<String>,
 }
 
+impl std::fmt::Debug for TenantInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantInputs")
+            .field("vars", &self.vars)
+            .field("secrets", &RedactedSecretMap(&self.secrets))
+            .field("pg", &self.pg)
+            .field("mtls", &self.mtls)
+            .field("unavailable", &self.unavailable)
+            .finish()
+    }
+}
+
 /// Host-only registry credential plus the owning tenant and repository scope
 /// the host may authorize it for. The runtime credential file consumed by the
 /// container agent carries only schema/registry/username/password; the
 /// prefix/revision metadata stays in this distribution artifact for
 /// descriptor authorization and rotation evidence.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerRegistryCredential {
     pub schema: String,
@@ -92,9 +126,23 @@ pub struct ContainerRegistryCredential {
     pub credential_revision: u64,
 }
 
+impl std::fmt::Debug for ContainerRegistryCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerRegistryCredential")
+            .field("schema", &self.schema)
+            .field("tenant_id", &self.tenant_id)
+            .field("registry", &self.registry)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("repository_prefix", &self.repository_prefix)
+            .field("credential_revision", &self.credential_revision)
+            .finish()
+    }
+}
+
 /// P1: one PG credential payload — trusted-side only (token is the
 /// tenant's HTTP gateway JWT).
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct PgCredential {
     pub token: String,
     pub endpoint: String,
@@ -116,9 +164,23 @@ pub struct PgCredential {
     pub tcp_blocked: Option<String>,
 }
 
+impl std::fmt::Debug for PgCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgCredential")
+            .field("token", &"<redacted>")
+            .field("endpoint", &self.endpoint)
+            .field("tenant_slug", &self.tenant_slug)
+            .field("credential_version", &self.credential_version)
+            .field("read_only", &self.read_only)
+            .field("tcp", &self.tcp)
+            .field("tcp_blocked", &self.tcp_blocked)
+            .finish()
+    }
+}
+
 /// Upstream pg-wire target + real login — trusted-side only; mirrors
 /// `of_provider::pg::PgTcpCredential` field for field.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PgTcpCredential {
     pub host: String,
@@ -139,17 +201,41 @@ pub struct PgTcpCredential {
     pub sslrootcert: Option<String>,
 }
 
+impl std::fmt::Debug for PgTcpCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgTcpCredential")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("database", &self.database)
+            .field("sslmode", &self.sslmode)
+            .field("sslrootcert", &self.sslrootcert)
+            .finish()
+    }
+}
+
 /// One mTLS certificate payload — trusted-side only. `certificate_pem`
 /// is the leaf-first PEM chain the upstream expects; `private_key_pem`
 /// is the unencrypted PKCS#8/SEC1/PKCS#1 key. `revision` is the rotation
 /// fence the signed binding's `certificateRevision` must equal — a
 /// mismatch or absence fails the binding closed provider-side.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MtlsCredential {
     pub revision: u64,
     pub certificate_pem: String,
     pub private_key_pem: String,
+}
+
+impl std::fmt::Debug for MtlsCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtlsCredential")
+            .field("revision", &self.revision)
+            .field("certificate_pem", &self.certificate_pem)
+            .field("private_key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The exact libpq `sslmode` vocabulary the runtime honors.
@@ -477,6 +563,10 @@ pub const PG_CREDENTIALS_FILE: &str = "pg-credentials.json";
 /// only by of-provider; the private key never enters an isolate.
 pub const MTLS_CREDENTIALS_FILE: &str = "mtls-certificates.json";
 
+fn serialize_document<T: serde::Serialize>(name: &str, doc: &T) -> Result<String, String> {
+    serde_json::to_string(doc).map_err(|e| format!("{name}: serialize: {e}"))
+}
+
 /// Materialize a payload into `<dir>/render-inputs.json` together with
 /// the PG, container-registry and mTLS credential files. All four
 /// documents are staged as fsynced temp files first and renamed (credentials
@@ -487,6 +577,16 @@ pub const MTLS_CREDENTIALS_FILE: &str = "mtls-certificates.json";
 /// generations then hit host's render-inputs-unavailable, unaffected
 /// tenants keep working.
 pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("mkdir: {e}"))?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir: {e}"))?;
     let mut vars = serde_json::Map::new();
     let mut secrets = serde_json::Map::new();
@@ -613,6 +713,14 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         ));
     let registry_doc = serde_json::json!({ "credentials": registry_credentials });
 
+    // Serialize every document before creating any temp file: a
+    // serialization failure must abort the whole update, never commit
+    // an empty file over a good generation.
+    let render_json = serialize_document(RENDER_INPUTS_FILE, &doc)?;
+    let pg_json = serialize_document(PG_CREDENTIALS_FILE, &pg_doc)?;
+    let registry_json = serialize_document(CONTAINER_REGISTRY_CREDENTIALS_FILE, &registry_doc)?;
+    let mtls_json = serialize_document(MTLS_CREDENTIALS_FILE, &mtls_doc)?;
+
     // Stage all four documents as fsynced temp files FIRST: every
     // fallible write (disk full, permissions) fails here, before any
     // target is replaced, so the previous four-file set stays intact
@@ -620,33 +728,21 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
     // files first and render-inputs.json LAST — the host renders new
     // vars/secrets only after the credentials they reference are
     // already in place, never against a stale pg-credentials.json.
-    let staged_render = of_securefs::stage_write(
-        &dir.join(RENDER_INPUTS_FILE),
-        serde_json::to_string(&doc).unwrap_or_default().as_bytes(),
-        0o600,
-    )
-    .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))?;
-    let staged_pg = of_securefs::stage_write(
-        &dir.join(PG_CREDENTIALS_FILE),
-        serde_json::to_string(&pg_doc)
-            .unwrap_or_default()
-            .as_bytes(),
-        0o600,
-    )
-    .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
+    let staged_render =
+        of_securefs::stage_write(&dir.join(RENDER_INPUTS_FILE), render_json.as_bytes(), 0o600)
+            .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))?;
+    let staged_pg =
+        of_securefs::stage_write(&dir.join(PG_CREDENTIALS_FILE), pg_json.as_bytes(), 0o600)
+            .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
     let staged_registry = of_securefs::stage_write(
         &dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE),
-        serde_json::to_string(&registry_doc)
-            .unwrap_or_default()
-            .as_bytes(),
+        registry_json.as_bytes(),
         0o600,
     )
     .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))?;
     let staged_mtls = of_securefs::stage_write(
         &dir.join(MTLS_CREDENTIALS_FILE),
-        serde_json::to_string(&mtls_doc)
-            .unwrap_or_default()
-            .as_bytes(),
+        mtls_json.as_bytes(),
         0o600,
     )
     .map_err(|e| format!("{MTLS_CREDENTIALS_FILE}: {e}"))?;
@@ -708,6 +804,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "render-input directory must be created owner-only"
+            );
+            assert_eq!(
                 std::fs::metadata(dir.join(RENDER_INPUTS_FILE))
                     .unwrap()
                     .permissions()
@@ -717,6 +818,62 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_output_redacts_every_secret_field() {
+        let p: RenderInputsPayload = serde_json::from_str(
+            r#"{
+                "fingerprint":"fp",
+                "containerRegistry":{"cred":{"schema":"of-container-registry-credential/v1",
+                    "tenantId":"tenant:alpha","registry":"ghcr.io","username":"builder",
+                    "password":"registry-secret-value","repositoryPrefix":"x/",
+                    "credentialRevision":1}},
+                "tenants":{"t":{"vars":{"ofvar:w:k":"public"},"secrets":{
+                    "ofsec:w:s":"tenant-secret-value",
+                    "ofsec:w:s2":"second-tenant-secret"},
+                    "pg":{"ofpgcred:t-1":{"token":"pg-jwt-secret","endpoint":"http://gw",
+                        "tcp":{"host":"h","port":5432,"user":"u",
+                               "password":"pg-tcp-password","database":"d"}}},
+                    "mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":1,
+                        "certificatePem":"-----BEGIN CERTIFICATE-----\ncert\n-----END CERTIFICATE-----\n",
+                        "privateKeyPem":"-----BEGIN PRIVATE KEY-----\nprivate-key-secret\n-----END PRIVATE KEY-----\n"}}}
+                }
+            }"#,
+        )
+        .unwrap();
+        let debug = format!("{p:?}");
+        for secret in [
+            "registry-secret-value",
+            "tenant-secret-value",
+            "second-tenant-secret",
+            "pg-jwt-secret",
+            "pg-tcp-password",
+            "private-key-secret",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+        assert!(debug.contains("RenderInputsPayload"));
+        assert!(debug.contains("ContainerRegistryCredential"));
+        assert!(debug.contains("TenantInputs"));
+        assert!(debug.contains("PgCredential"));
+        assert!(debug.contains("PgTcpCredential"));
+        assert!(debug.contains("MtlsCredential"));
+        assert!(debug.contains("public"));
+        assert!(debug.contains("ofsec:w:s"));
+    }
+
+    #[test]
+    fn serialization_failure_is_returned_not_replaced_with_an_empty_document() {
+        struct Failing;
+        impl serde::Serialize for Failing {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("injected failure"))
+            }
+        }
+        let err = serialize_document(RENDER_INPUTS_FILE, &Failing).unwrap_err();
+        assert!(err.contains(RENDER_INPUTS_FILE), "{err}");
+        assert!(err.contains("injected failure"), "{err}");
     }
 
     #[test]
