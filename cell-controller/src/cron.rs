@@ -1081,7 +1081,6 @@ impl HttpCronInvoker {
         let Some(base) = self.pods.get(pod_id) else {
             return Err(CronTriggerWireError::Unassigned);
         };
-        let url = format!("{base}/v1/cron/trigger");
         let body = serde_json::json!({
             "tenantId": trigger.tenant_id,
             "workerId": trigger.worker_id,
@@ -1091,9 +1090,7 @@ impl HttpCronInvoker {
             "cron": trigger.expression,
             "leaseEpoch": trigger.lease_epoch,
         });
-        let resp = self
-            .client
-            .post(&url)
+        let resp = crate::control_auth::post(&self.client, base, "/v1/cron/trigger")
             .header("x-of-cron-idempotency-key", trigger.idempotency_key())
             .json(&body)
             .send()

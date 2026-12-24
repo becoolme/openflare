@@ -32,6 +32,7 @@ pub mod container_exec;
 pub mod container_logs;
 pub mod container_status;
 pub mod container_usage;
+pub mod control_auth;
 pub mod controller;
 pub mod cron;
 pub mod cronrun;

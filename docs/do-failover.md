@@ -285,6 +285,9 @@ lineage").
      `/v1/do/failover-fence` on the loopback control listener of a
      surviving `of-host` that shares the placement object store with the
      lost cell (`Migrator::failover_fence`, `of-host/src/do_migration.rs`).
+     Like every non-probe control route it requires the host's bearer
+     token (`control-token` beside the desired envelope); `of` reads it
+     from the root's of-host config.
    - Semantics are `fence_for_failover`: a dead-marker plus a reservation of
      `epoch+1` for the named holder, like `do-migrate`'s fence stage, but with
      no final snapshot, and the marker keeps the old lease's `expires_at_ms`.

@@ -970,6 +970,15 @@ async fn run_async(
                 ));
             }
         }
+        // Every route merged above (and any added later) requires the
+        // bearer token from `<dir of desired.path>/control-token`,
+        // except probes/metrics and the workerd-facing externals — see
+        // `of_host::control_auth`. The file is created on first start
+        // and reused afterwards; in-repo clients read the same file.
+        let control_token = of_host::control_auth::load_or_ephemeral(
+            &of_host::control_auth::token_path(&config.desired.path),
+        );
+        let router = of_host::control_auth::layer(router, &control_token);
         tokio::spawn(async move {
             let _ = axum::serve(control_listener, router).await;
         });

@@ -30,6 +30,7 @@
 //! at 64KiB / `error` at 2KiB with `truncated: true`; unknown fields
 //! never propagate to the control plane.
 
+use crate::control_auth::ControlAuth;
 use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -309,7 +310,11 @@ impl WfOpsExecutor {
     async fn call(&self, base: &str, req: &serde_json::Value) -> Result<serde_json::Value, String> {
         let resp = tokio::time::timeout(
             self.timeout,
-            self.http.post(format!("{base}/v1/wfops")).json(req).send(),
+            self.http
+                .post(format!("{base}/v1/wfops"))
+                .control_auth(base)
+                .json(req)
+                .send(),
         )
         .await
         .map_err(|_| "request timeout".to_string())?

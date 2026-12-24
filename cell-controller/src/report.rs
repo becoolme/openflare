@@ -17,6 +17,7 @@
 
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
 use crate::assign::PodAssignment;
+use crate::control_auth::ControlAuth;
 use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use serde::{Deserialize, Serialize};
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired};
@@ -2357,7 +2358,8 @@ impl ReportIo for HttpReportIo {
     }
 
     async fn alarms(&self, pod_id: &str, target: &InstanceTarget) -> Result<AlarmsView, String> {
-        let url = format!("{}/v1/introspect/alarms", self.pod(pod_id)?);
+        let base = self.pod(pod_id)?;
+        let url = format!("{base}/v1/introspect/alarms");
         let body = serde_json::json!({
             "tenantId": target.tenant_id,
             "workerId": target.worker_id,
@@ -2367,6 +2369,7 @@ impl ReportIo for HttpReportIo {
             self.timeout,
             self.http
                 .post(&url)
+                .control_auth(base)
                 .header("content-type", "application/json")
                 .json(&body)
                 .send(),
@@ -2383,11 +2386,13 @@ impl ReportIo for HttpReportIo {
     }
 
     async fn push_alarm_gate(&self, pod_id: &str, gate: &AlarmGate) -> Result<(), String> {
-        let url = format!("{}/v1/do-alarm/gate", self.pod(pod_id)?);
+        let base = self.pod(pod_id)?;
+        let url = format!("{base}/v1/do-alarm/gate");
         let resp = tokio::time::timeout(
             self.timeout,
             self.http
                 .post(&url)
+                .control_auth(base)
                 .header("content-type", "application/json")
                 .json(gate)
                 .send(),
@@ -4705,10 +4710,8 @@ impl HttpReportIo {
         target: &InstanceTarget,
         workflow: bool,
     ) -> Result<InstancesView, String> {
-        let url = format!(
-            "{}/v1/introspect/instances?workflow={workflow}",
-            self.pod(pod_id)?
-        );
+        let base = self.pod(pod_id)?;
+        let url = format!("{base}/v1/introspect/instances?workflow={workflow}");
         let body = serde_json::json!({
             "tenantId": target.tenant_id,
             "workerId": target.worker_id,
@@ -4718,6 +4721,7 @@ impl HttpReportIo {
             self.timeout,
             self.http
                 .post(&url)
+                .control_auth(base)
                 .header("content-type", "application/json")
                 .json(&body)
                 .send(),

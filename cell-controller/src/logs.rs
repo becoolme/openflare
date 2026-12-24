@@ -17,6 +17,7 @@
 //!   nothing here touches the tenant request path or the desired/ack
 //!   channels.
 
+use crate::control_auth::ControlAuth;
 use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -199,6 +200,7 @@ impl LogSource for HttpLogSource {
         let resp = self
             .http
             .post(format!("{base}/v1/logs/drain"))
+            .control_auth(base)
             .json(&serde_json::json!({
                 "bootId": boot_id,
                 "ackSeq": ack_seq,
