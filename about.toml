@@ -3,7 +3,7 @@
 #
 # The accepted list covers the licenses allowed by deny.toml plus the
 # permissive licenses resolved by the of-bundler workspace. Re-run the
-# generator after changing Cargo.lock; release CI verifies the checked-in
+# generator after changing Cargo.lock; PR and release CI verify the checked-in
 # THIRD_PARTY_NOTICES matches the generated output.
 accepted = [
   "Apache-2.0",

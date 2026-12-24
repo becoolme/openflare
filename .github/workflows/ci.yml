@@ -47,6 +47,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      notices: ${{ steps.filter.outputs.notices }}
     steps:
       - id: filter
         env:
@@ -58,6 +59,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "notices=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Both sides of a rename count, so renaming code to .md still runs CI.
@@ -68,15 +70,27 @@ jobs:
             exit 1
           fi
           code=false
+          notices=false
           while IFS= read -r f; do
             case "$f" in
               docs/* | conformance/* | deploy/* | examples/*) code=true ;;
               *.md) ;;
               *) code=true ;;
             esac
+            # Inputs read by scripts/release/generate-third-party-notices.py.
+            case "$f" in
+              Cargo.lock | */Cargo.lock | Cargo.toml | */Cargo.toml | \
+              about.toml | about.hbs | deny.toml | \
+              scripts/release/generate-third-party-notices.py | \
+              third_party/* | of-bundler/vendor/pkgs/* | facade/kitesurf-public/fonts/*)
+                notices=true
+                ;;
+            esac
           done <<< "$files"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "notices=$notices" >> "$GITHUB_OUTPUT"
           echo "code changes: $code"
+          echo "third-party notice inputs changed: $notices"
 
   no-cjk:
     name: No CJK in tracked files
@@ -846,14 +860,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # Always runs (no `changes` gate): it only reads the lockfiles, and a
-  # required check must report on every PR and merge group.
+  # Always runs (no `changes` gate on the job itself): it only reads the
+  # lockfiles, and a required check must report on every PR and merge group.
+  # The notices check is skipped unless a PR changes one of its inputs.
   dependency-scan:
+    needs: changes
     name: Rust dependency scan
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: needs.changes.outputs.notices == 'true'
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.3
@@ -861,6 +879,19 @@ jobs:
         run: cargo deny --locked check advisories bans licenses sources
       - name: Check Rust dependencies (of-bundler)
         run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check -A advisory-not-detected advisories bans licenses sources
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        if: needs.changes.outputs.notices == 'true'
+        with:
+          tool: cargo-about@0.9.3
+      - name: Check THIRD_PARTY_NOTICES is up to date
+        if: needs.changes.outputs.notices == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/release/generate-third-party-notices.py --output THIRD_PARTY_NOTICES
+          if ! git diff --exit-code -- THIRD_PARTY_NOTICES; then
+            echo "::error::THIRD_PARTY_NOTICES is out of date; regenerate it with: python3 scripts/release/generate-third-party-notices.py --output THIRD_PARTY_NOTICES"
+            exit 1
+          fi
 
   runtime-alerts:
     needs: changes
