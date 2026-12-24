@@ -417,3 +417,33 @@ async fn healthy_starting_tenant_still_holds_until_route_is_live() {
 
     assert!(ig.stop().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleared_launch_failure_holds_again() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    rt.set_last_error(Some("do-placement-unavailable".into()));
+    registry.insert("t1".to_string(), rt.clone());
+    let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let started = Instant::now();
+    assert_error(ig.addr, "one.test", 503, "host_starting").await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // Once the failure clears the next request is held again instead
+    // of failing fast on a stale error.
+    rt.set_last_error(None);
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+    state.publish_converged_routes(&desired, &desired, None, |_| true);
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("tenant_unavailable"));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
