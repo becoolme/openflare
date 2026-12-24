@@ -614,10 +614,11 @@ impl Actor {
                     }
                 }
                 for (i, dbs) in probed_rechecks {
-                    if outcomes.get(i).is_some_and(|o| o.result.is_ok()) {
-                        if let Some(o) = outcomes.get(i) {
-                            integrity_rechecks.push((o.scope.clone(), dbs));
-                        }
+                    if let Some(o) = outcomes
+                        .get(i)
+                        .filter(|o| o.result.is_ok() && o.unfinished_integrity.is_empty())
+                    {
+                        integrity_rechecks.push((o.scope.clone(), dbs));
                     }
                 }
                 // All leases held — next fenced episode logs fresh.
