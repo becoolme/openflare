@@ -221,6 +221,13 @@ impl Actor {
                     return;
                 }
             }
+            // Issue #1356: DO placement/restore can take arbitrarily
+            // long (a large local scan or snapshot pull). Do not hold
+            // the host-wide launch permit through it: other tenants'
+            // launches would queue behind this restore. The permit is
+            // re-acquired before the process spawn below; if the cap
+            // is busy the attempt parks as `prepared_launch`.
+            self.release_launch_permit();
             // P3c-2: placement lease `acquire` for every class the
             // new generation will open, BEFORE launch. Authoritative
             // impls (object-store CAS) fail CLOSED — no lease, no
@@ -668,6 +675,46 @@ impl Actor {
                 self.pending_do_leases = leases;
                 degraded_spec = degraded.map(|(spec, _)| spec);
             }
+        }
+        self.finish_launch_after_placement(desired, degraded_spec);
+    }
+
+    /// Issue #1356: abandon a parked post-restore attempt. Its DO
+    /// leases and carried/probed holds go back the same way as any
+    /// other aborted launch; a no-op when nothing is parked or held.
+    pub(super) fn clear_prepared_launch(&mut self) {
+        let had_prepared = self.prepared_launch.take().is_some();
+        let had_pending = !self.pending_do_leases.is_empty();
+        if had_pending {
+            Self::release_leases(
+                &*self.deps.placement,
+                &self.tenant_id,
+                &self.pending_do_leases,
+            );
+            self.pending_do_leases.clear();
+        }
+        if had_prepared || had_pending {
+            self.drain_carried();
+            self.release_probed();
+        }
+    }
+
+    /// Issue #1356: second half of `launch_after_predeploy`, after
+    /// the DO placement/restore work. Re-acquires the host-wide
+    /// launch permit before any process spawn (a warm swap included);
+    /// when the cap is busy the attempt parks in `prepared_launch`
+    /// and is re-driven when a permit frees.
+    pub(super) fn finish_launch_after_placement(
+        &mut self,
+        desired: Box<TenantLaunchSpec>,
+        degraded_spec: Option<Box<TenantLaunchSpec>>,
+    ) {
+        if !self.admit_launch() {
+            self.prepared_launch = Some(PreparedLaunch {
+                desired,
+                degraded_spec,
+            });
+            return;
         }
         // MIG-13: a warm generation swaps its live config instead of
         // spawning a fresh process — and no retry reassembly either:

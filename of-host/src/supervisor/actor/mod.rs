@@ -76,13 +76,18 @@ pub(super) struct Actor {
     /// on one host). `None` = uncapped.
     pub(super) launch_coordinator: Option<Arc<crate::hibernate::LaunchCoordinator>>,
     /// Permit for the in-flight launch attempt, held from admission
-    /// (`start_pending_launch`) until the attempt resolves (install,
-    /// launch failure, or abort) — released in exactly those three
-    /// places (`install_gen`, `on_launch_failed`, `abort_pending`).
+    /// (`start_pending_launch`) through preflight and spawn until the
+    /// attempt resolves (install, launch failure, or abort). Released
+    /// around DO placement/restore (#1356) and re-acquired before the
+    /// spawn (`finish_launch_after_placement`).
     pub(super) launch_permit: Option<crate::hibernate::LaunchPermit>,
     /// The attempt is queued behind the host launch cap; `on_tick`
     /// (poll cadence in `next_wake`) and `launch_notify` re-drive it.
     pub(super) launch_waiting: bool,
+    /// Issue #1356: a launch that finished DO placement/restore after
+    /// releasing its launch permit, waiting for a fresh permit before
+    /// spawning. `None` otherwise.
+    pub(super) prepared_launch: Option<PreparedLaunch>,
     /// Per-actor notify registered with the launch coordinator queue.
     pub(super) launch_notify: Arc<Notify>,
     pub(super) seq: u64,

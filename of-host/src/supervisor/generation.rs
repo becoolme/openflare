@@ -65,6 +65,18 @@ pub(super) struct DyingPending {
 /// travel to the verdict handler so the launch proceeds on exactly
 /// the checked bytes. `cancel` group-kills + reaps the child when the
 /// actor abandons the check (stop/supersede/drain).
+/// Issue #1356: a launch attempt that finished its DO placement and
+/// restore work after releasing the host-wide launch permit, and is
+/// waiting for a fresh permit before spawning the process. Keeping
+/// the post-placement spec here means the restore is never repeated
+/// while queued, and the held DO leases stay in `pending_do_leases`.
+pub(super) struct PreparedLaunch {
+    /// The attempt spec (post-exclusion / pre-degradation).
+    pub(super) desired: Box<TenantLaunchSpec>,
+    /// Rebuilt generation when DO classes were left out of this launch.
+    pub(super) degraded_spec: Option<Box<TenantLaunchSpec>>,
+}
+
 pub(super) struct PreflightCtx {
     pub(super) seq: u64,
     pub(super) attempt: Box<TenantLaunchSpec>,

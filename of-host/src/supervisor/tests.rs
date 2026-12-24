@@ -252,6 +252,7 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         launch_coordinator: params.launch_coordinator.clone(),
         launch_permit: None,
         launch_waiting: false,
+        prepared_launch: None,
         launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),

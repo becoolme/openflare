@@ -349,6 +349,12 @@ impl Actor {
         desired_reuses
             || self.active.as_ref().is_some_and(|g| g.work_dir == dir)
             || self.pending.as_ref().is_some_and(|p| p.work_dir == dir)
+            || self.prepared_launch.as_ref().is_some_and(|p| {
+                p.desired.work_dir == dir
+                    || p.degraded_spec
+                        .as_ref()
+                        .is_some_and(|s| s.work_dir == dir)
+            })
             || self.prewarm.as_ref().is_some_and(|p| p.work_dir == dir)
             // #409: an aborted-but-unreaped child's dir stays put
             // until the reap service retires it.
@@ -359,8 +365,10 @@ impl Actor {
     pub(in crate::supervisor) fn on_launch_failed(&mut self, failure: SpawnFailure) {
         // Issue #401: the attempt resolved — free its launch slot
         // before any retry/cooldown wait so backing-off tenants do
-        // not hog the host launch cap.
+        // not hog the host launch cap. Issue #1356: a parked
+        // post-restore attempt holds leased DO state; release it too.
         self.release_launch_permit();
+        self.clear_prepared_launch();
         let now = Instant::now();
         self.runtime
             .stats
@@ -789,12 +797,26 @@ impl Actor {
         {
             return;
         }
+        // Issue #1356: the attempt already finished DO placement and
+        // restore, released its permit, and is waiting for one to
+        // spawn. Re-admit it now; never repeat the restore.
+        if self.prepared_launch.is_some() {
+            if !self.admit_launch() {
+                return;
+            }
+            if let Some(prepared) = self.prepared_launch.take() {
+                self.finish_launch_after_placement(prepared.desired, prepared.degraded_spec);
+            }
+            return;
+        }
         let Some(desired_spec) = self.desired_spec.clone() else {
             return;
         };
         // Issue #401: every launch cause (initial boot, crash
         // restart, switch, half-open retry) passes the host-wide
-        // launch cap here — before preflight, DO placement and spawn.
+        // launch cap here — before preflight and spawn. Issue #1356:
+        // the permit is released around DO placement/restore in
+        // `launch_after_predeploy` and re-acquired before the spawn.
         // Queued attempts re-drive from `on_tick`/`launch_notify`.
         // Wake launches already hold a wake-coordinator permit and
         // are exempt inside `admit_launch`.
