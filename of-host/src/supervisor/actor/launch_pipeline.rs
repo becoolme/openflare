@@ -703,7 +703,7 @@ impl Actor {
                 degraded_spec = degraded.map(|(spec, _)| spec);
             }
         }
-        self.finish_launch_after_placement(desired, degraded_spec);
+        self.finish_launch_after_placement(desired, degraded_spec, integrity_rechecks);
     }
 
     /// Issue #1356: abandon a parked post-restore attempt. Its DO
@@ -735,11 +735,13 @@ impl Actor {
         &mut self,
         desired: Box<TenantLaunchSpec>,
         degraded_spec: Option<Box<TenantLaunchSpec>>,
+        mut integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
     ) {
         if !self.admit_launch() {
             self.prepared_launch = Some(PreparedLaunch {
                 desired,
                 degraded_spec,
+                integrity_rechecks,
             });
             return;
         }

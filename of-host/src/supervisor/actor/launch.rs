@@ -812,7 +812,11 @@ impl Actor {
                 return;
             }
             if let Some(prepared) = self.prepared_launch.take() {
-                self.finish_launch_after_placement(prepared.desired, prepared.degraded_spec);
+                self.finish_launch_after_placement(
+                    prepared.desired,
+                    prepared.degraded_spec,
+                    prepared.integrity_rechecks,
+                );
             }
             return;
         }

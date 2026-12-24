@@ -73,6 +73,9 @@ pub(super) struct PreparedLaunch {
     pub(super) desired: Box<TenantLaunchSpec>,
     /// Rebuilt generation when DO classes were left out of this launch.
     pub(super) degraded_spec: Option<Box<TenantLaunchSpec>>,
+    /// #1355: quick_check-only databases to re-check in the background
+    /// once this attempt installs.
+    pub(super) integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
 }
 
 /// MIG-9: an off-actor `workerd test` preflight in flight. `attempt`
