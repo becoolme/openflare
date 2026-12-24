@@ -548,6 +548,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // delivered ⇒ report not-capable (fail closed).
         do_pre_deploy_restore: do_predeploy_exec.is_some(),
         do_export: do_export_exec.is_some(),
+        // Shared external storage domain: an S3 `[objstore]` plus an external
+        // Kvrocks; local silo/KV cells report omitted (can never share).
+        storage_domain: cell_controller::storage_domain::from_config(&config),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
