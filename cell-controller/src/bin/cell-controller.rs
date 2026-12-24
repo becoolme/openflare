@@ -29,8 +29,8 @@ use cell_controller::cron::CronRunner;
 use cell_controller::health;
 use chrono::Utc;
 
-/// Default config location. Deployments that predate the rename keep working:
-/// the legacy `/etc/vibeploy/...` file is used only when the new one is absent.
+/// Default config location. Deployments installed before the product rename
+/// keep working: the legacy path is used only when the new one is absent.
 fn default_config_path() -> String {
     const CURRENT: &str = "/etc/openflare/cell-controller.toml";
     const LEGACY: &str = "/etc/vibeploy/cell-controller.toml";

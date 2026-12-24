@@ -3,10 +3,10 @@
 use super::*;
 use crate::do_switch_pipeline::budget::wall_now_ms;
 
-/// opencounter outage (2026-12-23): a cold local scan of a large
-/// class outlived the 30 s total budget and the claim gate refused
-/// the whole tenant. Restore-unit wall time is not charged to the
-/// budget; everything else still is.
+/// A production tenant with a large DO class can have a cold local
+/// scan outlive the total budget. Restore-unit wall time is not charged
+/// to the budget, so the claim gate does not refuse the tenant for that
+/// time; everything else still is.
 #[test]
 fn total_budget_excludes_restore_unit_wall_time() {
     let p = SpyPlacement::new(Duration::ZERO);
