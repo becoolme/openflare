@@ -11,11 +11,8 @@
 //! # (POD_NAME/HOSTNAME from the Downward API + pid + start time).
 //! # Never set one shared literal across replicas — with replicas > 1
 //! # and a [cron_lease], the legacy "cell-controller" value is rejected.
-//! # Optional distributed lease:
-//! # [cron_lease]
-//! # type = "kubernetes"   # or "objstore" to use the shared [objstore] store
-//! # namespace = "of-system"
-//! # lease_seconds = 120
+//! # Optional distributed lease (type "objstore" uses the shared [objstore] store):
+//! # cron_lease = { type = "kubernetes", namespace = "of-system", lease_seconds = 120 }
 //! fence_file = "/var/lib/openflare-cell/revision-fence.json"
 //! # allow_insecure_http = true   # local/test ONLY — production must use https
 //! [[trusted_keys]]
@@ -553,6 +550,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // delivered ⇒ report not-capable (fail closed).
         do_pre_deploy_restore: do_predeploy_exec.is_some(),
         do_export: do_export_exec.is_some(),
+        // Shared external storage domain: an S3 `[objstore]` plus an external
+        // Kvrocks; local silo/KV cells report omitted (can never share).
+        storage_domain: cell_controller::storage_domain::from_config(&config),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
