@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 pub enum TakeoverError {
     #[error("invalid database id")]
     InvalidDatabaseId,
+    #[error("expected epoch cannot be advanced")]
+    EpochExhausted,
     #[error("manifest does not exist")]
     NoManifest,
     #[error("database tombstoned (deleted)")]
@@ -76,6 +78,9 @@ pub fn preflight(
 ) -> Result<(), TakeoverError> {
     crate::paths::validate_database_id(database_id)
         .map_err(|_| TakeoverError::InvalidDatabaseId)?;
+    if expected_epoch == u64::MAX {
+        return Err(TakeoverError::EpochExhausted);
+    }
     let manifest = persister
         .read_manifest_doc(database_id)?
         .ok_or(TakeoverError::NoManifest)?;
@@ -83,10 +88,15 @@ pub fn preflight(
         return Err(TakeoverError::Tombstoned);
     }
     // A rerun of this same operation can observe epoch+1 with the promotion
-    // marker still present. Anything else is a stale (or impossible future)
-    // expectation and must stop before a snapshot upload or CAS is attempted.
-    let resume_candidate =
-        manifest.epoch == expected_epoch.saturating_add(1) && manifest.promotion.is_some();
+    // marker still present and the head still at the pre-promotion lsn (the
+    // new epoch span begins one lsn later). Once that writer has committed,
+    // the same expectation is simply stale. Anything else must stop before a
+    // snapshot upload or CAS is attempted.
+    let resume_candidate = manifest.epoch == expected_epoch.saturating_add(1)
+        && manifest.promotion.is_some()
+        && manifest.chain.iter().any(|span| {
+            span.epoch == manifest.epoch && span.first_lsn == manifest.lsn.saturating_add(1)
+        });
     if manifest.epoch != expected_epoch && !resume_candidate {
         return Err(TakeoverError::UnexpectedEpoch {
             expected: expected_epoch,
@@ -104,9 +114,10 @@ pub fn preflight(
 /// local writer root.
 ///
 /// `work_parent` holds one private scratch directory per writer root and
-/// database. It is reset under the writer lock at the start of each attempt
-/// and removed on every return path, so crash leftovers are reclaimed instead
-/// of stacking up.
+/// database. The database directory is reset under the writer lock at the
+/// start of each attempt and removed on every return path, so crash leftovers
+/// are reclaimed instead of stacking up. Its empty writer-root scope may
+/// remain; removing that shared parent would race another database's takeover.
 ///
 /// Resumability matches `of-sql promote`: if the process dies after the CAS
 /// but before local adoption, rerunning with the same `expected_epoch` rebuilds
@@ -212,11 +223,6 @@ impl Drop for WorkDir {
         if let Err(e) = std::fs::remove_dir_all(&self.path) {
             tracing::warn!(path = %self.path.display(), error = %e,
                 "takeover work directory cleanup failed");
-        }
-        // Best-effort: remove the empty writer-root scope too. `remove_dir`
-        // (not recursive) never touches another concurrent takeover's files.
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::remove_dir(parent);
         }
     }
 }

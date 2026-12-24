@@ -120,6 +120,25 @@ root = "{persist_root}"
     )
     .unwrap();
 
+    let stale = std::process::Command::new(env!("CARGO_BIN_EXE_of-sql"))
+        .args([
+            "takeover",
+            "--config",
+            config.to_str().unwrap(),
+            "--database",
+            DB,
+            "--expect-epoch",
+            "0",
+            "--json",
+        ])
+        .output()
+        .expect("run stale of-sql takeover");
+    assert!(
+        !stale.status.success(),
+        "stale --expect-epoch unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&stale.stdout)
+    );
+
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_of-sql"))
         .args([
             "takeover",

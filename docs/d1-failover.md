@@ -1,6 +1,6 @@
 # D1 failover: staged design
 
-Status: stages 1–4 implemented (manual promotion, provider routing, opt-in
+Status: stages 1-4 implemented (manual promotion, provider routing, opt-in
 automatic failover, object-store writer takeover).
 
 ## Goal
@@ -25,7 +25,7 @@ to the new writer.
 
 ## Stages
 
-1. **Manual promotion — implemented**
+1. **Manual promotion - implemented**
    - `of-sql promote --config follower.toml` verifies the local generation,
      CASes the manifest epoch, publishes it as the new epoch's baseline
      snapshot, and adopts it as the local writer image.
@@ -35,7 +35,7 @@ to the new writer.
      generation sha256, so a rerun only completes the local adoption.
    - Fencing test: old writer's next commit fails; new writer accepts.
    - Tests: `of-sql/tests/follower_tests.rs` (`promote_*`).
-2. **Provider routing — implemented**
+2. **Provider routing - implemented**
    - The signed D1 binding carries `epoch` and an optional `writerAddr`.
      The provider uses `writerAddr` for the writer attempt and falls back to
      `[ofSql].addr` when absent; replicas keep the existing bounded fallback.
@@ -44,7 +44,7 @@ to the new writer.
    - The manifest CAS remains the writer authority: an old writer process is
      fenced on its next commit, and the signed epoch is a routing/dedup hint
      (a restarted writer may advance the epoch before desired is republished).
-3. **Automatic failover — implemented (opt-in)**
+3. **Automatic failover - implemented (opt-in)**
    - `[d1sql].auto_failover` entries give the cell a writer health probe, the
      follower promote endpoint and the new writer address.
    - After `failure_threshold` consecutive failed probes the cell calls the
@@ -53,7 +53,7 @@ to the new writer.
      which republishes the signed desired document.
    - `cooldown_secs` bounds retries; a failed promotion never reports and never
      blocks on a hung endpoint.
-4. **Object-store writer takeover — implemented**
+4. **Object-store writer takeover - implemented**
    - `of-sql takeover --config writer.toml --database <id> --expect-epoch N`
      needs no follower. It downloads the newest manifest snapshot and segment
      tail from `[persistence]`, verifies object hashes, chain continuity and

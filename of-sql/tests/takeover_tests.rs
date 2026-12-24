@@ -144,10 +144,15 @@ fn takeover_without_follower_preserves_commits_and_fences_the_old_writer() {
     assert!(!out.writer.resumed);
     assert_eq!(out.segments_replayed, 2);
     assert!(out.writer.db_file.exists());
-    assert!(
-        !work.exists() || std::fs::read_dir(&work).unwrap().next().is_none(),
-        "temporary generation work directories are removed"
-    );
+    if work.exists() {
+        for scope in std::fs::read_dir(&work).unwrap().flatten() {
+            assert!(scope.file_type().unwrap().is_dir());
+            assert!(
+                std::fs::read_dir(scope.path()).unwrap().next().is_none(),
+                "temporary generation work directories are removed"
+            );
+        }
+    }
     let mut handle = out.writer.handle.clone();
     promoter.release(DB, &mut handle, clock.now_ms()).unwrap();
 
@@ -223,6 +228,18 @@ fn takeover_bootstraps_from_the_newest_snapshot_and_replays_its_tail() {
         .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 2);
+}
+
+#[test]
+fn takeover_rejects_an_unadvanceable_expected_epoch_before_touching_the_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let promoter = persister(store, clock, tmp.path().join("writer-b"), "takeover-b");
+    let err = of_sql::takeover::preflight(&promoter, DB, u64::MAX).unwrap_err();
+    assert!(matches!(err, TakeoverError::EpochExhausted), "{err:?}");
+    assert!(mem.keys().is_empty());
 }
 
 #[test]
@@ -478,4 +495,94 @@ async fn takeover_http_requires_auth_and_returns_epoch_lsn() {
     assert_eq!(read_count(&new), 1);
     write(&new, "INSERT INTO t VALUES (2)").unwrap();
     assert_eq!(read_count(&new), 2);
+}
+
+#[tokio::test]
+async fn takeover_http_stale_epoch_is_refused_without_evicting_the_writer() {
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let old = old_reg.get(D1, DB).unwrap();
+    write(&old, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&old, "INSERT INTO t VALUES (1)").unwrap();
+    drop(old);
+    drop(old_reg);
+
+    let new_root = tmp.path().join("writer-b");
+    let pair = persister_pair(store, clock, new_root.clone(), "writer-b");
+    let first = takeover_from_store(
+        &pair.d1,
+        DB,
+        1,
+        &of_sql::takeover::default_work_parent(&new_root),
+    )
+    .unwrap();
+    assert_eq!(first.writer.epoch, 2);
+    let registry = Arc::new(EngineRegistry::new(new_root.clone()).with_persisters(pair));
+    let serving = registry.get(D1, DB).unwrap();
+    assert_eq!(serving.lease_epoch(), 2);
+    // A committed write moves the head beyond the pre-promotion lsn, so
+    // expected epoch 1 is unambiguously stale rather than a takeover rerun.
+    write(&serving, "INSERT INTO t VALUES (2)").unwrap();
+    let original = Arc::downgrade(&serving);
+    drop(serving);
+
+    let mut app_state = of_sql::wire::AppState::new(new_root.clone(), [8u8; 32]);
+    app_state.registry = registry.clone();
+    let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
+    let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root);
+    let path = format!("/internal/dbs/{DB}/takeover");
+    let body = br#"{"expectedEpoch":1}"#.to_vec();
+    let sig = auth.sign("POST", &path, &body, None, None);
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .header(of_sql::service::AUTH_HEADER, sig)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::ACCEPTED);
+    let accepted = response_json(res).await;
+    let poll_path = format!("{path}/{}", accepted["takeoverId"].as_str().unwrap());
+
+    let mut failed = serde_json::Value::Null;
+    for _ in 0..100 {
+        let sig = auth.sign("GET", &poll_path, b"", None, None);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(&poll_path)
+            .header(of_sql::service::AUTH_HEADER, sig)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = response_json(res).await;
+        if status["status"] == "failed" {
+            failed = status;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("expected epoch 1")),
+        "stale takeover did not fail: {failed}"
+    );
+
+    // Preflight happens before the registry gate/eviction, so the already
+    // serving writer is neither lease-released nor force-fenced by the bad op.
+    let original = original.upgrade().expect("writer was evicted");
+    let again = registry.get(D1, DB).unwrap();
+    assert!(Arc::ptr_eq(&original, &again));
+    write(&again, "INSERT INTO t VALUES (3)").unwrap();
+    assert_eq!(read_count(&again), 3);
 }

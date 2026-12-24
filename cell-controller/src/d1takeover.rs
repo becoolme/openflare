@@ -151,7 +151,15 @@ pub async fn takeover_db(
         };
         let value = read_json(resp).await.unwrap_or_default();
         match value.get("status").and_then(|v| v.as_str()) {
-            Some("done") => return Ok(value.get("outcome").cloned().unwrap_or(value)),
+            Some("done") => {
+                let outcome = value.get("outcome").cloned().unwrap_or(value);
+                if outcome.get("epoch").and_then(|v| v.as_u64()).is_none()
+                    || outcome.get("lsn").and_then(|v| v.as_u64()).is_none()
+                {
+                    return Err("takeover outcome missing epoch/lsn".into());
+                }
+                return Ok(outcome);
+            }
             Some("failed") => {
                 return Err(value
                     .get("error")
@@ -181,6 +189,7 @@ mod tests {
         );
         assert!(takeover_payload(&serde_json::json!({})).is_err());
         assert!(takeover_payload(&serde_json::json!({"expectedEpoch": 0})).is_err());
+        assert!(takeover_payload(&serde_json::json!({"expectedEpoch": u64::MAX})).is_err());
         assert!(
             takeover_payload(&serde_json::json!({"expectedEpoch": 1, "generation": "x"})).is_err()
         );
