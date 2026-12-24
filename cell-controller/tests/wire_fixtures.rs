@@ -750,6 +750,7 @@ fn desired_ack_fixture() {
             version_traffic_splits: true,
             do_pre_deploy_restore: true,
             do_export: true,
+            storage_domain: None,
         }),
     };
     let mut edge = report.capabilities.clone().unwrap();
@@ -1121,6 +1122,50 @@ fn do_export_capability_is_optional_and_has_the_control_plane_wire_name() {
             assert!(wire.get("do_export").is_none());
         }
     }
+}
+
+#[test]
+fn storage_domain_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let off = serde_json::to_value(AckCapabilities::default()).unwrap();
+    assert!(
+        off.get("storageDomain").is_none(),
+        "local storage must omit storageDomain"
+    );
+    let domain = "ab".repeat(32);
+    let on = serde_json::to_value(AckCapabilities {
+        storage_domain: Some(domain.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(on["storageDomain"], serde_json::json!(domain));
+    assert!(on.get("storage_domain").is_none());
+
+    let back: AckCapabilities =
+        serde_json::from_value(serde_json::json!({"cron": true, "assets": true})).unwrap();
+    assert_eq!(back.storage_domain, None);
+    let parsed: AckCapabilities = serde_json::from_value(serde_json::json!({
+        "cron": true,
+        "assets": true,
+        "storageDomain": domain
+    }))
+    .unwrap();
+    assert_eq!(parsed.storage_domain.as_deref(), Some(domain.as_str()));
+}
+
+#[test]
+fn production_cell_controller_reports_storage_domain_capability() {
+    let source = include_str!("../src/bin/cell-controller.rs");
+    let start = source
+        .find("let capabilities = cell_controller::ack::AckCapabilities {")
+        .expect("production AckCapabilities literal missing");
+    let end = source[start..]
+        .find("\n    };")
+        .expect("production AckCapabilities literal end missing");
+    let literal = &source[start..start + end];
+    assert!(
+        literal.contains("storage_domain: cell_controller::storage_domain::from_config(&config),"),
+        "the production capability set must report the configured storage domain"
+    );
 }
 
 #[test]

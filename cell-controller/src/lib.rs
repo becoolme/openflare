@@ -64,6 +64,7 @@ mod report_queue;
 pub mod retry;
 pub mod source;
 pub mod standalone;
+pub mod storage_domain;
 pub mod storagepurge;
 pub mod token;
 pub mod traffic;
