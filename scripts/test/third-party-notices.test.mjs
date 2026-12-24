@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -183,6 +183,140 @@ test("vendored license metadata is complete and matches the notices", () => {
   assert.match(update, /for f in LICENSE LICENSE\.md LICENSE-MIT LICENSE-APACHE/);
   assert.match(update, /unenv-preset-LICENSE/);
   assert.match(update, /if \[\[ ! -f "\$out\/@cloudflare\/unenv-preset\/LICENSE"/);
+});
+
+function jobBlock(source, name) {
+  const start = source.search(new RegExp(`^  ${name}:[ \\t]*$`, "m"));
+  assert.notEqual(start, -1, `missing ${name} job`);
+  const rest = source.slice(start + 1);
+  const next = rest.search(/^  [A-Za-z0-9_-]+:[ \t]*$/m);
+  return next === -1 ? source.slice(start) : source.slice(start, start + 1 + next);
+}
+
+function jobRunScript(job) {
+  const marker = "\n        run: |\n";
+  const start = job.indexOf(marker);
+  assert.notEqual(start, -1, "job has no run block");
+  const lines = [];
+  for (const line of job.slice(start + marker.length).split("\n")) {
+    if (!line.startsWith("          ")) break;
+    lines.push(line.slice(10));
+  }
+  return lines.join("\n");
+}
+
+function runChangesFilter(t, { event = "pull_request", files = null }) {
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  const script = jobRunScript(jobBlock(ci, "changes"));
+  const dir = tempDir(t);
+  const output = join(dir, "github-output");
+  const changed = join(dir, "changed-files");
+  writeFileSync(output, "");
+  writeFileSync(changed, files === null ? "" : `${files.join("\n")}\n`);
+  const gh = join(dir, "gh");
+  writeFileSync(
+    gh,
+    `#!/bin/sh
+if [ "\${FAKE_GH_FAIL:-}" = "1" ]; then
+  echo "unexpected gh invocation" >&2
+  exit 99
+fi
+cat "$FAKE_CHANGED_FILES"
+`,
+  );
+  chmodSync(gh, 0o755);
+  execFileSync("bash", ["-c", script], {
+    env: {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH}`,
+      GITHUB_OUTPUT: output,
+      FAKE_CHANGED_FILES: changed,
+      FAKE_GH_FAIL: event === "pull_request" ? "0" : "1",
+      GH_TOKEN: "test",
+      EVENT: event,
+      REPO: "example/repo",
+      PR: "1380",
+    },
+  });
+  return Object.fromEntries(
+    readFileSync(output, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const index = line.indexOf("=");
+        return [line.slice(0, index), line.slice(index + 1)];
+      }),
+  );
+}
+
+test("PR CI runs the THIRD_PARTY_NOTICES check only for dependency inputs", (t) => {
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  assert.match(ci, /^      notices: \$\{\{ steps\.filter\.outputs\.notices \}\}$/m);
+
+  for (const file of [
+    "Cargo.lock",
+    "Cargo.toml",
+    "of-bundler/Cargo.lock",
+    "of-bundler/Cargo.toml",
+    "about.toml",
+    "about.hbs",
+    "deny.toml",
+    "scripts/release/generate-third-party-notices.py",
+    "third_party/kitesurf/NOTICE",
+    "of-bundler/vendor/pkgs/unenv/LICENSE",
+    "facade/kitesurf-public/fonts/OFL.txt",
+  ]) {
+    const result = runChangesFilter(t, { files: [file] });
+    assert.equal(result.notices, "true", `${file} must trigger the notices check`);
+  }
+
+  for (const files of [
+    ["src/lib.rs"],
+    ["README.md"],
+    ["docs/guide.md"],
+    ["deploy/docker/Dockerfile.of-local"],
+  ]) {
+    const result = runChangesFilter(t, { files });
+    assert.equal(result.notices, "false", `${files.join(", ")} must skip the notices check`);
+  }
+
+  // Both sides of a rename count: renaming a dependency input away still
+  // changes the generator output.
+  const renamed = runChangesFilter(t, {
+    files: ["docs/Cargo.lock.md", "Cargo.lock"],
+  });
+  assert.equal(renamed.notices, "true");
+
+  for (const event of ["push", "merge_group", "workflow_dispatch"]) {
+    const result = runChangesFilter(t, { event });
+    assert.deepEqual(result, { code: "true", notices: "true" });
+  }
+});
+
+test("PR CI verifies THIRD_PARTY_NOTICES in the required dependency scan job", () => {
+  const ci = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8");
+  const scan = jobBlock(ci, "dependency-scan");
+  assert.match(scan, /^    needs: changes$/m);
+  assert.match(scan, /^    name: Rust dependency scan$/m, "the required check name must stay unchanged");
+  assert.match(scan, /if: needs\.changes\.outputs\.notices == 'true'/);
+  assert.match(scan, /tool: cargo-about@0\.9\.3/);
+  assert.match(
+    scan,
+    /python3 scripts\/release\/generate-third-party-notices\.py --output THIRD_PARTY_NOTICES/,
+  );
+  assert.match(scan, /git diff --exit-code -- THIRD_PARTY_NOTICES/);
+  assert.match(
+    scan,
+    /THIRD_PARTY_NOTICES is out of date; regenerate it with: python3 scripts\/release\/generate-third-party-notices\.py --output THIRD_PARTY_NOTICES/,
+  );
+  const check = scan.slice(scan.indexOf("Check THIRD_PARTY_NOTICES is up to date"));
+  assert.match(check, /if: needs\.changes\.outputs\.notices == 'true'/);
+
+  const release = readFileSync(join(ROOT, ".github/workflows/release.yml"), "utf8");
+  const notices = jobBlock(release, "notices");
+  assert.match(notices, /python3 scripts\/release\/generate-third-party-notices\.py --output THIRD_PARTY_NOTICES/);
+  assert.match(notices, /git diff --exit-code -- THIRD_PARTY_NOTICES/);
 });
 
 test("release pipeline regenerates, packages and publishes THIRD_PARTY_NOTICES", () => {
