@@ -251,6 +251,7 @@ impl DoPlacement for RestorePermitProbe {
         _s: &crate::do_placement::PlacementScope,
         _e: PlacementEpoch,
     ) -> Result<(), PlacementError> {
+        self.seen_active.lock().unwrap().push(self.coord.active());
         Ok(())
     }
 }
@@ -305,8 +306,8 @@ async fn do_restore_releases_launch_permit_and_parks_until_readmitted() {
     actor.start_pending_launch(false);
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![0],
-        "launch permit must be released before DO placement/restore"
+        vec![0, 1],
+        "only the other tenant's slot is held at DO claim; the restoring permit stays released"
     );
     assert!(actor.pending.is_none(), "no spawn while the cap is busy");
     assert!(
@@ -340,7 +341,7 @@ async fn do_restore_releases_launch_permit_and_parks_until_readmitted() {
     );
     assert_eq!(
         seen.lock().unwrap().len(),
-        1,
+        2,
         "DO placement/restore must not be repeated on re-admission"
     );
     actor.abort_pending();
