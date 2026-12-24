@@ -46,6 +46,23 @@ pub(crate) struct DegradeProbe {
     pub(in crate::supervisor) stable_since: Option<Instant>,
 }
 
+/// Leases the probe holds in `outcomes` (the Ok results the caller
+/// would otherwise have adopted). Failed probes already release their
+/// own leases inside the pipeline.
+pub(super) fn outcome_leases(outcomes: Vec<ProbeOutcome>) -> Vec<DoLeaseEntry> {
+    outcomes
+        .into_iter()
+        .filter_map(|o| match o.result {
+            Ok(Some((lease, _))) => Some(DoLeaseEntry {
+                scope: o.scope,
+                epoch: lease.epoch,
+                expires_at_ms: lease.expires_at_ms,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 impl DegradeProbe {
     fn failed(&mut self, now: Instant) {
         self.backoff = (self.backoff * 2).clamp(PROBE_BASE, PROBE_CAP);
@@ -158,6 +175,7 @@ impl Actor {
         self.degrade_probe.next_at = None;
         self.degrade_probe.reset_backoff_state();
         self.publish_degrade_streak();
+        self.degrade_fallback = None;
         self.release_probed();
     }
 
@@ -265,6 +283,9 @@ impl Actor {
         let snap = self.deps.do_snap.clone();
         let cfg = self.do_pipeline;
         let ev_tx = self.ev_tx.clone();
+        let release_tenant = tenant.clone();
+        let release_placement = placement.clone();
+        let release_concurrency = cfg.concurrency;
         // Never aborted: a result that lands after a reset is dropped
         // by seq and its leases released, instead of lapsing by TTL.
         tokio::spawn(async move {
@@ -300,7 +321,27 @@ impl Actor {
                     })
                     .collect()
             });
-            let _ = ev_tx.send(Ev::DegradeProbeDone { seq, outcomes }).await;
+            let sent = ev_tx.send(Ev::DegradeProbeDone { seq, outcomes }).await;
+            if let Err(tokio::sync::mpsc::error::SendError(Ev::DegradeProbeDone {
+                outcomes, ..
+            })) = sent
+            {
+                // The actor stopped before the result landed: release
+                // the leases the probe took instead of letting a
+                // successor wait out their TTL.
+                let leases = outcome_leases(outcomes);
+                if !leases.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::do_switch_pipeline::release_all(
+                            &*release_placement,
+                            &release_tenant,
+                            &leases,
+                            release_concurrency,
+                        );
+                    })
+                    .await;
+                }
+            }
         });
     }
 
@@ -403,6 +444,7 @@ impl Actor {
             }
             return;
         }
+        let fallback_classes = self.degraded_do.clone();
         for k in &recovered {
             self.degraded_do.remove(k);
         }
@@ -416,6 +458,10 @@ impl Actor {
         // leaves the class out again escalates from here, and only a
         // full generation stable for the window resets it.
         self.degrade_probe.note_recovered();
+        self.degrade_fallback = Some(degrade::DegradeFallback {
+            classes: fallback_classes,
+            remaining: degrade::DEGRADE_FALLBACK_ATTEMPTS,
+        });
         self.start_pending_launch(false);
     }
 

@@ -3,7 +3,7 @@
 use super::*;
 
 mod apply;
-mod degrade;
+pub(in crate::supervisor) mod degrade;
 mod degrade_probe;
 mod do_dirs;
 mod do_lease;
@@ -299,6 +299,9 @@ pub(super) struct Actor {
     /// A launch was deferred because a probe still held the scope
     /// locks; re-drive it when the probe's result lands.
     pub(super) degrade_probe_deferred_launch: bool,
+    /// Last good degraded class set while a probe-recovered full
+    /// generation launches; a spawn/ready failure falls back to it.
+    pub(super) degrade_fallback: Option<degrade::DegradeFallback>,
     /// Leases a passing probe holds for classes about to rejoin.
     /// Renewed like `carried_leases` (no writer runs on them) until
     /// the next launch's pipeline consumes them as `Carry::Probed`;
@@ -434,6 +437,10 @@ impl Drop for Actor {
         // remove the registry entry, so no successor can be clobbered.
         self.runtime.set_serving(false);
         self.runtime.switch_gate.end();
+        // Stop probe tasks from enqueueing into the event channel; the
+        // messages already buffered are drained into the lease release
+        // below, and a send after close fails and releases its own.
+        self.ev_rx.close();
         // Scale-to-zero: waiters on a wake flight must not hang on a
         // vanished actor (never a fake success), and a queued wake slot
         // is withdrawn. The permit (if any) frees with the field.
@@ -524,6 +531,14 @@ impl Drop for Actor {
         // to TTL when the holder can fence it now.
         leases.extend(self.carried_leases.iter().cloned());
         leases.extend(self.probed.iter().map(|(l, _)| l.clone()));
+        // A probe result that landed just before the actor stopped may
+        // still sit in the event queue: its leases are not in any actor
+        // list yet, so take them here instead of dropping them.
+        while let Ok(ev) = self.ev_rx.try_recv() {
+            if let Ev::DegradeProbeDone { outcomes, .. } = ev {
+                leases.extend(degrade_probe::outcome_leases(outcomes));
+            }
+        }
         Self::release_leases_bounded(
             &*self.deps.placement,
             &self.tenant_id,

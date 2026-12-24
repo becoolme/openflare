@@ -95,7 +95,7 @@ impl Workerd {
     }
 }
 
-fn http_once(port: u16, path: &str) -> std::io::Result<(u16, String)> {
+fn http_once(port: u16, path: &str) -> std::io::Result<(u16, Vec<(String, String)>, String)> {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let req = format!("GET {path} HTTP/1.1\r\nhost: probe.local\r\nconnection: close\r\n\r\n");
@@ -109,28 +109,27 @@ fn http_once(port: u16, path: &str) -> std::io::Result<(u16, String)> {
         }
     }
     let text = String::from_utf8_lossy(&buf).to_string();
-    let status = text
-        .split_whitespace()
-        .nth(1)
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-    Ok((status, body))
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Ok((status, headers, body.to_string()))
 }
 
-/// The first complete response, retried while workerd is still binding.
-fn get(port: u16, path: &str, w: &Workerd) -> Value {
+/// The first non-empty response, retried while workerd is still binding.
+fn response(port: u16, path: &str, w: &Workerd) -> (u16, Vec<(String, String)>, String) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok((status, body)) = http_once(port, path) {
+        if let Ok((status, headers, body)) = http_once(port, path) {
             if status != 0 {
-                assert_eq!(status, 200, "{path}: {body}\n{}", w.output());
-                // workerd may chunk the body; the JSON is the first
-                // `{`..last `}` span either way.
-                let start = body.find('{').unwrap_or(0);
-                let end = body.rfind('}').map(|i| i + 1).unwrap_or(body.len());
-                return serde_json::from_str(&body[start..end])
-                    .unwrap_or_else(|e| panic!("{path}: {e}: {body}"));
+                return (status, headers, body);
             }
         }
         assert!(
@@ -140,6 +139,52 @@ fn get(port: u16, path: &str, w: &Workerd) -> Value {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The first complete response, retried while workerd is still binding.
+fn get(port: u16, path: &str, w: &Workerd) -> Value {
+    let (status, _, body) = response(port, path, w);
+    assert_eq!(status, 200, "{path}: {body}\n{}", w.output());
+    // workerd may chunk the body; the JSON is the first `{`..last
+    // `}` span either way.
+    let start = body.find('{').unwrap_or(0);
+    let end = body.rfind('}').map(|i| i + 1).unwrap_or(body.len());
+    serde_json::from_str(&body[start..end]).unwrap_or_else(|e| panic!("{path}: {e}: {body}"))
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn assert_unavailable_503(port: u16, path: &str, w: &Workerd) {
+    let (status, headers, body) = response(port, path, w);
+    assert_eq!(status, 503, "{path}: {body}\n{}", w.output());
+    assert_eq!(
+        header(&headers, "retry-after"),
+        Some("1"),
+        "{path}: {headers:?}"
+    );
+    assert!(
+        header(&headers, "content-type")
+            .unwrap_or("")
+            .contains("application/json"),
+        "{path}: {headers:?}"
+    );
+    let start = body.find('{').unwrap_or(0);
+    let end = body.rfind('}').map(|i| i + 1).unwrap_or(body.len());
+    let json: Value =
+        serde_json::from_str(&body[start..end]).unwrap_or_else(|e| panic!("{path}: {e}: {body}"));
+    assert_eq!(json["error"]["code"], "do_class_unavailable", "{json}");
+    assert!(
+        json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Durable Object class Gone"),
+        "{json}"
+    );
 }
 
 const PRODUCER: &str = r#"
@@ -171,11 +216,17 @@ export default {
     }
     if (path === "/ids") {
       const named = env.GONE.idFromName("probe");
+      const namedAgain = env.GONE.idFromName("probe");
+      const namedOther = env.GONE.idFromName("other");
       const unique = env.GONE.newUniqueId();
       const parsed = env.GONE.idFromString(unique.toString());
       return Response.json({
+        named: named.toString(),
         namedLen: named.toString().length,
+        namedDeterministic: named.equals(namedAgain),
+        namedDiffers: !named.equals(namedOther),
         name: named.name,
+        unique: unique.toString(),
         uniqueLen: unique.toString().length,
         roundTrip: parsed.equals(unique),
         jurisdiction: typeof env.GONE.jurisdiction("eu").idFromName,
@@ -190,13 +241,20 @@ export default {
         awaitedIsStub: awaited === stub,
       });
     }
+    if (path === "/uncaught") {
+      await env.GONE.getByName("probe").increment(1);
+      return new Response("unreachable");
+    }
     return new Response("nf", { status: 404 });
   },
 };
 "#;
 
-fn config(port: u16) -> String {
-    let stand_in = of_config::do_unavailable::binding_entry("GONE", "Gone");
+fn config_for(port: u16, producer: &str) -> String {
+    let entry = of_config::waituntil::entry_js_do_body("producer.mjs", &[], &[], "", false);
+    let prelude = of_config::waituntil::prelude_js();
+    let stand_in =
+        of_config::do_unavailable::binding_entry("GONE", "Gone", "of-do-unavailable-live");
     let module = of_config::do_unavailable::extension_module();
     format!(
         r#"using Workerd = import "/workerd/workerd.capnp";
@@ -206,6 +264,8 @@ const config :Workerd.Config = (
     (name = "producer", worker = (
       compatibilityDate = "2026-09-08",
       modules = [
+        (name = "of-wu-entry.mjs", esModule = "{entry}"),
+        (name = "of-wu-prelude.mjs", esModule = "{prelude}"),
         (name = "producer.mjs", esModule = "{producer}"),
       ],
       durableObjectNamespaces = [(className = "Live", uniqueKey = "of-do-unavailable-live")],
@@ -222,9 +282,39 @@ const config :Workerd.Config = (
 {module}  ]) ],
 );
 "#,
-        producer = capnp_text(PRODUCER),
+        entry = capnp_text(&entry),
+        prelude = capnp_text(&prelude),
+        producer = capnp_text(producer),
     )
 }
+
+fn config(port: u16) -> String {
+    config_for(port, PRODUCER)
+}
+
+const CLASS_PRODUCER: &str = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+
+export default class extends WorkerEntrypoint {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this._env = env;
+  }
+  async fetch() {
+    await this._env.GONE.getByName("probe").increment(1);
+    return new Response("unreachable");
+  }
+}
+"#;
+
+const SERVICE_PRODUCER: &str = r#"
+addEventListener("fetch", (event) => {
+  const err = new Error("Durable Object class Gone is temporarily unavailable; retry later");
+  err.retryable = true;
+  err.code = "do_class_unavailable";
+  event.respondWith(Promise.reject(err));
+});
+"#;
 
 #[test]
 fn stand_in_namespace_rejects_calls_and_leaves_live_classes_alone() {
@@ -236,11 +326,31 @@ fn stand_in_namespace_rejects_calls_and_leaves_live_classes_alone() {
     assert_eq!(live["n"], "1", "{live}");
 
     let ids = get(port, "/ids", &w);
+    assert_eq!(
+        ids["named"],
+        serde_json::Value::String(
+            snapshot_protocol::durable_object_id::durable_object_id_from_name(
+                "of-do-unavailable-live",
+                "probe"
+            )
+        ),
+        "stand-in idFromName matches the real namespace derivation: {ids}"
+    );
     assert_eq!(ids["namedLen"], 64, "{ids}");
+    assert_eq!(ids["namedDeterministic"], true, "{ids}");
+    assert_eq!(ids["namedDiffers"], true, "{ids}");
     assert_eq!(ids["name"], "probe", "{ids}");
     assert_eq!(ids["uniqueLen"], 64, "{ids}");
     assert_eq!(ids["roundTrip"], true, "{ids}");
     assert_eq!(ids["jurisdiction"], "function", "{ids}");
+    assert!(
+        snapshot_protocol::durable_object_id::validate_durable_object_id(
+            "of-do-unavailable-live",
+            ids["unique"].as_str().unwrap()
+        )
+        .is_ok(),
+        "newUniqueId is valid for the namespace: {ids}"
+    );
 
     let calls = get(port, "/calls", &w);
     assert_eq!(calls["awaitedIsStub"], true, "{calls}");
@@ -261,4 +371,33 @@ fn stand_in_namespace_rejects_calls_and_leaves_live_classes_alone() {
     // The live class kept its state across requests.
     let again = get(port, "/live", &w);
     assert_eq!(again["n"], "2", "{again}");
+}
+
+#[test]
+fn uncaught_object_handler_error_maps_to_503() {
+    let Some(bin) = workerd() else { return };
+    let port = free_port();
+    let w = Workerd::start(&bin, &config(port));
+
+    assert_unavailable_503(port, "/uncaught", &w);
+    let live = get(port, "/live", &w);
+    assert_eq!(live["n"], "1", "{live}");
+}
+
+#[test]
+fn uncaught_worker_entrypoint_error_maps_to_503() {
+    let Some(bin) = workerd() else { return };
+    let port = free_port();
+    let w = Workerd::start(&bin, &config_for(port, CLASS_PRODUCER));
+
+    assert_unavailable_503(port, "/any", &w);
+}
+
+#[test]
+fn uncaught_service_worker_listener_error_maps_to_503() {
+    let Some(bin) = workerd() else { return };
+    let port = free_port();
+    let w = Workerd::start(&bin, &config_for(port, SERVICE_PRODUCER));
+
+    assert_unavailable_503(port, "/any", &w);
 }

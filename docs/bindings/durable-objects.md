@@ -311,6 +311,44 @@ Sizing guidance:
 - Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
   fast failure over latency.
 
+## Degraded class launches
+
+When a user Durable Object class fails placement, handoff, restore or its
+local integrity check at launch, `of-host` can leave just that class out and
+launch the rest of the tenant (Workflow Engine classes always fail closed).
+The left-out class is omitted from its worker's `durableObjectNamespaces`, so
+workerd never opens its storage directory, and every binding that targets it
+becomes a stand-in namespace over the internal `openflare:do-unavailable`
+module.
+
+The stand-in keeps the namespace id API usable and derives ids exactly like
+the real namespace: `idFromName(name)` is deterministic, `newUniqueId()`
+returns a valid id for the same namespace key, and `idFromString()` and
+`equals()` round-trip. An id persisted while the class is degraded therefore
+still names the same object after recovery. Every call on a stub rejects with
+a retryable error carrying `code = "do_class_unavailable"` and
+`retryable = true`.
+
+If that error escapes a worker's `fetch` handler without being caught, the
+runtime returns `503` with `Retry-After: 1`, `content-type: application/json`,
+and body `{"error":{"code":"do_class_unavailable","message":"..."}}`. This
+mapping covers object default exports, `WorkerEntrypoint` classes and
+service-worker `fetch` listeners; tenant code that catches the error can still
+choose its own response. Errors raised outside a worker fetch handler (alarms,
+`scheduled` or `queue` handlers, RPC methods, or `waitUntil` work) are not
+converted into an HTTP response.
+
+While the degraded generation serves, a background probe retries the left-out
+classes with exponential backoff (1 minute up to 30 minutes), and a passing
+probe switches back to the full generation. If that full generation fails to
+spawn or become ready, `of-host` restores the last good degraded class set:
+if the old degraded generation never drained it keeps serving, otherwise the
+degraded spec is retried for up to three immediate attempts before the normal
+crash backoff takes over. A
+passing probe that fails to switch back escalates the next probe backoff; the
+backoff resets only after a full generation serves without left-out classes
+for 5 minutes. See `docs/runtime-alerts.md` for the `DoClassDegraded` alert.
+
 ## Pre-deploy snapshots and rollback
 
 Before a deploy that changes the version of a worker with Durable Object

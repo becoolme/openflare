@@ -322,6 +322,10 @@ pub(super) fn emit_tenant_worker(
     let wu_wrap = !input.params.waituntil_socket.is_empty()
         || input.tenant.workers.iter().any(cache_enabled)
         || !worker.durable_object_classes.is_empty()
+        || worker
+            .bindings
+            .iter()
+            .any(|b| matches!(b, BindingDesired::DurableObject(_)))
         || reqbody.is_some();
     if wu_wrap {
         for m in &modules {

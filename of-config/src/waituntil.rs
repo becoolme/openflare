@@ -821,7 +821,12 @@ pub fn entry_js_do_body(
     // call the metering helpers with fixed arguments.
     out.push_str(&DO_METERING_JS.replace("\"__OF_DO_USAGE_TOKEN_HASH__\"", &hash_js));
     let capture_helpers = if reqbody {
-        "async function __captureFetch(a) {\n  try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {}\n}\nfunction __wrapFetchHandler(fn, t) {\n  return async function (...a) {\n    if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);\n    await __captureFetch(a);\n    return fn.apply(t, a);\n  };\n}\n"
+        "async function __captureFetch(a) {\n  try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {}\n}\n"
+    } else {
+        ""
+    };
+    let capture_fetch_call = if reqbody {
+        "    await __captureFetch(a);\n"
     } else {
         ""
     };
@@ -831,24 +836,46 @@ pub fn entry_js_do_body(
         ""
     };
     let capture_class_fetch = if reqbody {
-        "      async fetch(...a) { try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {} return super.fetch(...a); }\n"
+        "        try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {}\n"
     } else {
         ""
     };
-    let fetch_wrapper = if reqbody {
-        "(k === \"fetch\" ? __wrapFetchHandler(v, t) : __wrapHandler(v, t))"
-    } else {
-        "__wrapHandler(v, t)"
-    };
+    let class_fetch_override = format!(
+        "      async fetch(...a) {{\n{capture_class_fetch}        try {{ return await super.fetch(...a); }}\n        catch (e) {{\n          if (__doUnavailable(e)) return __doUnavailableResponse(e);\n          throw e;\n        }}\n      }}\n"
+    );
     out.push_str(
         &r#"let __wrapped = true;
+function __doUnavailable(e) {
+  return !!(e && typeof e === "object" && e.code === "do_class_unavailable");
+}
+function __doUnavailableResponse(e) {
+  const message = e && typeof e.message === "string" && e.message
+    ? e.message
+    : "Durable Object class is temporarily unavailable; retry later";
+  return new Response(JSON.stringify({ error: { code: "do_class_unavailable", message } }), {
+    status: 503,
+    headers: { "content-type": "application/json", "retry-after": "1" },
+  });
+}
 function __wrapHandler(fn, t) {
   return function (...a) {
     if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);
     return fn.apply(t, a);
   };
 }
+function __wrapFetchHandler(fn, t) {
+  return async function (...a) {
+    if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);
+__CAPTURE_FETCH_CALL__    try {
+      return await fn.apply(t, a);
+    } catch (e) {
+      if (__doUnavailable(e)) return __doUnavailableResponse(e);
+      throw e;
+    }
+  };
+}
 __CAPTURE_HELPERS__"#
+            .replace("__CAPTURE_FETCH_CALL__", capture_fetch_call)
             .replace("__CAPTURE_HELPERS__", capture_helpers),
     );
     out.push_str(
@@ -872,8 +899,13 @@ __CAPTURE_FB__      const hs = __listenersOf(evName);
       };
       let rp;
       fake.respondWith = (r) => { rp = r; };
-      for (const h of hs) h(fake);
-      return rp;
+      try {
+        for (const h of hs) h(fake);
+        return await Promise.resolve(rp);
+      } catch (e) {
+        if (evName === "fetch" && __doUnavailable(e)) return __doUnavailableResponse(e);
+        throw e;
+      }
     };
   }
   return fb;
@@ -883,15 +915,22 @@ function __wrapDefault(d) {
   // class-style default export (WorkerEntrypoint): ctx arrives via
   // the constructor — subclass wraps it.
   if (typeof d === "function") {
+    if (typeof d.prototype.fetch === "function") {
+      return class extends d {
+        constructor(ctx, env, ...rest) { super(__wrapCtx(ctx, env), env, ...rest); }
+__CLASS_FETCH_OVERRIDE__      };
+    }
     return class extends d {
       constructor(ctx, env, ...rest) { super(__wrapCtx(ctx, env), env, ...rest); }
-__CAPTURE_CLASS_FETCH__    };
+    };
   }
   if (typeof d === "object") {
     return new Proxy(d, {
       get(t, k) {
         const v = t[k];
-        return typeof v === "function" ? __FETCH_WRAPPER__ : v;
+        return typeof v === "function"
+          ? (k === "fetch" ? __wrapFetchHandler(v, t) : __wrapHandler(v, t))
+          : v;
       },
     });
   }
@@ -901,8 +940,7 @@ __CAPTURE_CLASS_FETCH__    };
 export default __wrapDefault(__user.default);
 "#
         .replace("__CAPTURE_FB__", capture_fb)
-        .replace("__CAPTURE_CLASS_FETCH__", capture_class_fetch)
-        .replace("__FETCH_WRAPPER__", fetch_wrapper),
+        .replace("__CLASS_FETCH_OVERRIDE__", &class_fetch_override),
     );
     out.push_str(&format!("export * from {};\n", js_str(&spec)));
     // The DO-usage path is authorized by __doUsageAuthorized,
@@ -1252,6 +1290,24 @@ mod tests {
         assert!(js.contains("a[0].request ? a[0].request : a[0]"), "{js}");
         // Scheduled/queue handlers keep the synchronous wrapper.
         assert!(js.contains("__wrapHandler(v, t)"), "{js}");
+    }
+
+    #[test]
+    fn entry_js_maps_unavailable_do_errors_to_503() {
+        for reqbody in [false, true] {
+            let js = entry_js_do_body("index.js", &[], &[], "", reqbody);
+            assert!(js.contains("e.code === \"do_class_unavailable\""), "{js}");
+            assert!(js.contains("status: 503"), "{js}");
+            assert!(js.contains("\"retry-after\": \"1\""), "{js}");
+            assert!(js.contains("__doUnavailableResponse(e)"), "{js}");
+            assert!(js.contains("super.fetch(...a)"), "{js}");
+            assert!(!js.contains("__CAPTURE_FETCH_CALL__"), "{js}");
+            assert!(!js.contains("__CLASS_FETCH_OVERRIDE__"), "{js}");
+            assert!(!js.contains("__CAPTURE_HELPERS__"), "{js}");
+        }
+        let cap = entry_js_do_body("index.js", &[], &[], "", true);
+        assert!(cap.contains("await __captureFetch(a);"), "{cap}");
+        assert!(cap.contains("await __ofCaptureRequestBody(a[0])"), "{cap}");
     }
 
     #[test]
