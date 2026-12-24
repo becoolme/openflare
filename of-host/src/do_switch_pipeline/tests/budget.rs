@@ -191,3 +191,25 @@ fn transient_renew_failure_blocks_only_inside_the_kill_margin() {
     assert!(matches!(p1[0].result, Err(PipeFail::Acquire(_))));
     assert!(abort.load(AOrd::SeqCst));
 }
+
+/// An externally cancelled run fails the next gate with `Aborted` and
+/// still runs the budget checks independently.
+#[test]
+fn external_cancel_fails_the_gate() {
+    let p = SpyPlacement::new(Duration::ZERO);
+    let dir = pipe_dir("tb-cancel");
+    let deps = mk_deps(&p, &dir, cfg(1));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort = Abort::new_cancellable(Some(cancel.clone()));
+    assert!(gate(&deps, &abort, "acquire").is_ok());
+    cancel.store(true, AOrd::SeqCst);
+    assert!(matches!(
+        gate(&deps, &abort, "acquire"),
+        Err(PipeFail::Aborted("acquire"))
+    ));
+    // Contained views (degrade-mode classes) see the same cancellation.
+    assert!(matches!(
+        gate(&deps, &abort.contained(), "restore_read"),
+        Err(PipeFail::Aborted("restore_read"))
+    ));
+}

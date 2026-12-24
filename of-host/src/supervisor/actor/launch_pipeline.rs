@@ -105,6 +105,24 @@ impl Actor {
                 .is_some_and(|g| g.spec.do_storage.is_some())
                 || self.draining.iter().any(|g| g.had_do_storage);
             if new_has_do || old_has_do {
+                // #1351: a background degrade probe holds the
+                // per-scope pipeline locks for its whole restore.
+                // Draining the old generation first and then running
+                // the switch would fail the whole launch with
+                // `ScopeBusy` until the probe finished — the tenant
+                // (already degraded) would stay down for minutes.
+                // Ask the probe to stop, keep the old generation
+                // serving, and re-drive this launch when the probe's
+                // result lands and its locks are released.
+                if self.degrade_probe.in_flight.is_some() {
+                    self.cancel_degrade_probe();
+                    self.degrade_probe_deferred_launch = true;
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        "do switch deferred: background degrade probe still holds scope locks"
+                    );
+                    return;
+                }
                 // Serialized: a live generation must be fully dead
                 // before the new one opens the shared class dirs —
                 // even when only ONE side carries DO (a non-DO old gen

@@ -115,3 +115,22 @@ fn probe_refuses_a_busy_scope() {
         .all(|o| matches!(o.result, Err(PipeFail::ScopeBusy))));
     assert_eq!(p.acquires.load(AOrd::SeqCst), 0);
 }
+
+/// A cancelled probe stops before acquiring any lease and releases
+/// every scope lock when it returns.
+#[test]
+fn cancelled_probe_takes_no_lease() {
+    let p = SpyPlacement::new(Duration::ZERO);
+    let dir = pipe_dir("probe-cancel");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let out = probe_with_cancel(
+        &mk_deps(&p, &dir, cfg(2)),
+        &inputs(2, Carry::None),
+        Some(cancel),
+    );
+    assert!(out.iter().all(|o| o.result.is_err()));
+    assert_eq!(p.acquires.load(AOrd::SeqCst), 0);
+    // The scopes are free again for a real launch.
+    let out = probe(&mk_deps(&p, &dir, cfg(2)), &inputs(2, Carry::None));
+    assert!(out.iter().all(|o| o.result.is_ok()));
+}

@@ -59,7 +59,7 @@ use of_objstore::ObjectStore;
 mod budget;
 use budget::{budget_gate, refresh_due_leases, Abort};
 mod probe;
-pub use probe::{probe, ProbeOutcome, ProbeProof};
+pub use probe::{probe, probe_with_cancel, ProbeOutcome, ProbeProof};
 
 /// Hard ceiling on the fan-out regardless of configured value — the
 /// pool is OS threads doing blocking store calls; unbounded fan-out

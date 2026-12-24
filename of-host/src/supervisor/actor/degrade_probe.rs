@@ -27,6 +27,9 @@ pub(crate) struct DegradeProbe {
     pub(in crate::supervisor) next_at: Option<Instant>,
     /// Current backoff; zero until the first failure.
     pub(in crate::supervisor) backoff: Duration,
+    /// Cancellation flag of the running probe task, flipped when a
+    /// new desired or a needed launch supersedes the probe.
+    pub(in crate::supervisor) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl DegradeProbe {
@@ -54,10 +57,20 @@ impl Actor {
             }
     }
 
+    /// Ask the running probe to stop at its next gate check. Its
+    /// result still lands through `DegradeProbeDone`; the task returns
+    /// only after dropping its per-scope locks.
+    pub(in crate::supervisor) fn cancel_degrade_probe(&mut self) {
+        if let Some(cancel) = &self.degrade_probe.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// A new desired re-derives the degraded set from scratch: drop
     /// the backoff, invalidate any running probe, and hand back the
     /// leases a passing probe still holds.
     pub(in crate::supervisor) fn reset_degrade_probe(&mut self) {
+        self.cancel_degrade_probe();
         self.degrade_probe.seq += 1;
         self.degrade_probe.next_at = None;
         self.degrade_probe.backoff = Duration::ZERO;
@@ -132,7 +145,9 @@ impl Actor {
             return;
         }
         let seq = self.degrade_probe.seq;
+        let cancel = Arc::new(AtomicBool::new(false));
         self.degrade_probe.in_flight = Some(seq);
+        self.degrade_probe.cancel = Some(cancel.clone());
         self.degrade_probe.next_at = None;
         tracing::info!(
             tenant = %self.tenant_id,
@@ -164,7 +179,7 @@ impl Actor {
                     cfg,
                     t0: Instant::now(),
                 };
-                crate::do_switch_pipeline::probe(&deps, &inputs)
+                crate::do_switch_pipeline::probe_with_cancel(&deps, &inputs, Some(cancel))
             })
             .await;
             let outcomes = joined.unwrap_or_else(|e| {
@@ -191,9 +206,16 @@ impl Actor {
         seq: u64,
         outcomes: Vec<ProbeOutcome>,
     ) {
-        if self.degrade_probe.in_flight == Some(seq) {
+        let landed = self.degrade_probe.in_flight == Some(seq);
+        if landed {
             self.degrade_probe.in_flight = None;
+            self.degrade_probe.cancel = None;
         }
+        let deferred = if landed {
+            std::mem::take(&mut self.degrade_probe_deferred_launch)
+        } else {
+            false
+        };
         let current = seq == self.degrade_probe.seq;
         let live = current && self.degrade_probe_settled();
         let mut passed: BTreeMap<String, bool> = BTreeMap::new();
@@ -223,14 +245,18 @@ impl Actor {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    tenant = %self.tenant_id,
-                    worker = %o.scope.worker,
-                    class = %o.scope.class_key,
-                    stage = ?e.stage(),
-                    err = %e.detail(),
-                    "do degrade probe failed; class stays left out"
-                ),
+                Err(e) => {
+                    if current {
+                        tracing::warn!(
+                            tenant = %self.tenant_id,
+                            worker = %o.scope.worker,
+                            class = %o.scope.class_key,
+                            stage = ?e.stage(),
+                            err = %e.detail(),
+                            "do degrade probe failed; class stays left out"
+                        );
+                    }
+                }
             }
         }
         crate::do_switch_pipeline::release_all(
@@ -260,6 +286,9 @@ impl Actor {
                 // A launch or drain got in the way; probe again soon.
                 self.degrade_probe.next_at = Some(now + PROBE_BASE);
             }
+            if deferred {
+                self.redrive_deferred_launch();
+            }
             return;
         }
         for k in &recovered {
@@ -274,6 +303,31 @@ impl Actor {
         self.degrade_probe.backoff = Duration::ZERO;
         self.degrade_probe.next_at = None;
         self.start_pending_launch(false);
+    }
+
+    /// Re-drive a launch that deferred because a probe still held the
+    /// per-scope locks. Skips when the desired is already serving or a
+    /// launch attempt is already in flight.
+    fn redrive_deferred_launch(&mut self) {
+        let Some(desired) = &self.desired_spec else {
+            return;
+        };
+        let serving = self
+            .active
+            .as_ref()
+            .is_some_and(|g| g.spec.config_digest == desired.config_digest);
+        if serving || self.pending.is_some() || self.preflight.is_some() {
+            return;
+        }
+        if matches!(
+            self.state,
+            TenantState::Ready
+                | TenantState::SwitchFailed
+                | TenantState::Starting
+                | TenantState::Crashed
+        ) {
+            self.start_pending_launch(false);
+        }
     }
 
     /// Renew the probed leases (no writer runs on them). A failed renew
