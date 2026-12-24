@@ -133,6 +133,7 @@ impl Actor {
             && self.pre_deploy.is_none()
             && self.draining.is_empty()
             && self.dying_pending.is_empty()
+            && self.prepared_launch.is_none()
             && match (&self.active, &self.desired_spec) {
                 (Some(g), Some(d)) => g.spec.config_digest == d.config_digest,
                 _ => false,
