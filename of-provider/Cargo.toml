@@ -1,0 +1,56 @@
+[package]
+name = "of-provider"
+version = "0.1.0"
+edition = "2021"
+description = "Typed Workers binding provider implementing the private binding-backend protocol subset (KV, R2) for the OpenFlare runtime"
+license = "MIT"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+http-body = "1"
+http-body-util = "0.1"
+base64 = "0.23"
+bytes = "1"
+chrono = "0.4"
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false }
+hex = "0.4"
+hmac = "0.13"
+libc = "0.2"
+md5 = "0.8"
+quick-xml = { version = "0.41", features = ["serialize"] }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rustls = "0.23"
+rustls-pki-types = "1"
+tokio-rustls = "0.26"
+webpki-roots = "1"
+x509-parser = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+snapshot-protocol = { path = "../snapshot-protocol" }
+thiserror = "2"
+toml = "0.8"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "v7"] }
+of-config = { path = "../of-config" }
+of-metrics = { path = "../of-metrics" }
+of-objstore = { path = "../of-objstore" }
+of-securefs = { path = "../of-securefs" }
+sqlite-vec = "0.1.9"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[dev-dependencies]
+of-sql = { path = "../of-sql" }
+tokio = { version = "1", features = ["full", "test-util"] }
+tempfile = "3.27.0"
+# Test-only certificate minting for the sslmode/TLS matrix — aws-lc-rs
+# backend so the test tree reuses the exact crypto provider the
+# production TLS path pins (no second crypto stack in the build).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

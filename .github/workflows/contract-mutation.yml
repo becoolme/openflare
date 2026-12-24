@@ -1,0 +1,39 @@
+name: Runtime mutation controls
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime-controls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-mutants
+      # The controls and the cargo-mutants sample run cargo with --offline, so
+      # the registry must be populated even when rust-cache has no entry.
+      - name: Fetch locked Rust dependencies before offline mutation checks
+        run: cargo fetch --locked
+      - name: Historical patch sensitivity controls
+        run: node scripts/contract/mutation-controls.mjs
+        env:
+          OPENFLARE_MUTATION_TARGET_DIR: /tmp/openflare-runtime-mutation-target
+      - name: Discover mutation denominator and execute configured sample
+        run: node scripts/contract/cargo-mutants-denominator.mjs --sample
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-mutation-reports
+          path: contract/reports/
+          if-no-files-found: error

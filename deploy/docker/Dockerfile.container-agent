@@ -1,0 +1,72 @@
+# syntax=docker/dockerfile:1
+# of-container-agent — production image for the tenant-agent supervisor and
+# the standalone container runner (`of-container-runner`).
+# The supervisor and the runner are the only containers allowed to mount the
+# dockerd socket. of-host/workerd see only the derived per-tenant sockets.
+#
+# The runner reconciles DOCKER-USER / nftables rules for the per-environment
+# bridges. It runs as the unprivileged `of` user; only the iptables (nft
+# backend) and nft binaries carry the CAP_NET_ADMIN file capability, which is
+# effective only when the runtime grants NET_ADMIN (`cap_add`).
+#
+# The same image ships the project gateway (`of-container-gateway`, DNS +
+# container -> Worker HTTP on every project bridge's `.1`). It runs as its own
+# container with `of-container-gateway` as the command, without docker.sock
+# and with only NET_BIND_SERVICE: its binary carries that file capability so
+# the unprivileged `of` user can bind :53 and :80.
+#
+# It also ships the standalone public TCP ingress (`of-tcp-ingress`,
+# containers-public-tcp-design). It runs as its own opt-in container on the
+# host network with no capabilities: the operator's port pool is >= 1024.
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+WORKDIR /build
+COPY . .
+RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64) musl_target=x86_64-unknown-linux-musl ;; \
+      aarch64) musl_target=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported exec-helper build architecture" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${musl_target}"; \
+    cargo build --release --locked -p of-container-exec-helper --target "${musl_target}"; \
+    if readelf -l "target/${musl_target}/release/of-container-exec-helper" | grep -q INTERP; then \
+      echo "exec helper is dynamically linked" >&2; exit 1; \
+    fi; \
+    install -D -m 0755 "target/${musl_target}/release/of-container-exec-helper" /out/of-container-exec-helper; \
+    cargo build --release --locked -p of-container-agent \
+      --bin of-container-agent-supervisor --bin of-container-runner; \
+    cargo build --release --locked -p of-container-gateway \
+      --bin of-container-gateway --bin of-tcp-ingress; \
+    install -D -m 0755 target/release/of-container-agent-supervisor /out/of-container-agent-supervisor; \
+    install -D -m 0755 target/release/of-container-runner /out/of-container-runner; \
+    install -D -m 0755 target/release/of-container-gateway /out/of-container-gateway; \
+    install -D -m 0755 target/release/of-tcp-ingress /out/of-tcp-ingress
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+ARG OF_UID=10001
+ARG OF_GID=10001
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates iptables nftables libcap2-bin; \
+    update-alternatives --set iptables /usr/sbin/iptables-nft; \
+    setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi; \
+    setcap cap_net_admin+ep /usr/sbin/nft; \
+    groupadd --system --gid "${OF_GID}" of; \
+    useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
+    install -d -o of -g of -m 0700 /data /tmp
+COPY --from=builder /out/of-container-agent-supervisor /usr/local/bin/of-container-agent-supervisor
+COPY --from=builder /out/of-container-runner /usr/local/bin/of-container-runner
+COPY --from=builder /out/of-container-exec-helper /usr/local/bin/of-container-exec-helper
+COPY --from=builder /out/of-container-gateway /usr/local/bin/of-container-gateway
+COPY --from=builder /out/of-tcp-ingress /usr/local/bin/of-tcp-ingress
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN set -eux; \
+    test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES; \
+    setcap cap_net_bind_service+ep /usr/local/bin/of-container-gateway; \
+    apt-get purge -y libcap2-bin; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
+USER of
+WORKDIR /data
+VOLUME ["/data"]
+CMD ["/usr/local/bin/of-container-agent-supervisor"]

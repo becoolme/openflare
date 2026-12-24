@@ -1,0 +1,105 @@
+# OF standalone containers overlay — development wiring for the
+# per-tenant container-agent supervisor. Use together with the base file:
+#
+#   docker compose \
+#     -f deploy/standalone/docker-compose.yml \
+#     -f deploy/standalone/docker-compose.containers.yml \
+#     up --build
+#
+# Required:
+#   OF_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex>
+#   OF_DOCKER_SOCKET_GID=<gid owning /var/run/docker.sock>  (up.sh and the
+#   containers e2e scripts derive it from the socket when unset)
+#
+# The supervisor derives the bare digest from that one reference at process
+# start, so the workerd image and agent platform authority cannot diverge.
+# OF_CONTAINER_RUNTIME defaults to runc ONLY for this local development
+# overlay because stock Docker Desktop/Orbstack does not install runsc.
+# Production wiring must use runsc or fail closed.
+
+services:
+
+  # Containers REQUIRE host networking in this development overlay. workerd
+  # discovers the sidecar's Docker-published ingress port but dials it as
+  # 127.0.0.1:<port>; that is only truthful when of-host/workerd share the
+  # Docker host network namespace. The base bridge topology cannot represent
+  # that upstream assumption. This is intentionally local-development wiring:
+  # production of-host already runs on the host network. Compose port
+  # publishing is therefore disabled here.
+  #
+  # Under host networking every listener address is a real host interface, so
+  # the overlay must not reuse the base file's 0.0.0.0 binds (those are only
+  # reachable inside the compose bridge network there). The ingress and the
+  # unauthenticated metrics endpoints default to loopback, matching the base
+  # file's OF_BIND default. Set OF_BIND=0.0.0.0 or OF_METRICS_BIND=0.0.0.0 to
+  # expose them deliberately.
+  of-host:
+    network_mode: host
+    ports: !reset []
+
+  of-init:
+    command:
+      - init
+      - --root
+      - /data
+      - --cell
+      - ${OF_CELL:-local}
+      - --tenant
+      - ${OF_TENANT:-local}
+      - --workerd
+      - /usr/local/bin/workerd
+      - --ingress-listen
+      - ${OF_BIND:-127.0.0.1}:${OF_PORT:-8080}
+      # The optional monitoring profile scrapes these ports from the compose
+      # bridge network, which cannot reach loopback-bound listeners here.
+      # Opting in means setting OF_METRICS_BIND=0.0.0.0 and pointing the
+      # scrape targets at the host; the default keeps them off the network.
+      - --metrics-listen
+      - ${OF_METRICS_BIND:-127.0.0.1}:9494
+      - --provider-metrics-listen
+      - ${OF_METRICS_BIND:-127.0.0.1}:9493
+      - --of-sql-metrics-listen
+      - ${OF_METRICS_BIND:-127.0.0.1}:9492
+      - --dev-allow-same-device-durability
+      - --enable-containers
+      - --container-egress-interceptor-image
+      - ${OF_CONTAINER_INTERCEPTOR_IMAGE:?set a digest-pinned container egress interceptor image}
+
+  of-container-agent:
+    image: of-standalone:${OF_IMAGE_TAG:-local}
+    pull_policy: never
+    # Host firewall reconciliation is the enforcement point for tenant bridge
+    # isolation. The agent must therefore evaluate iptables in the host network
+    # namespace; NET_ADMIN is scoped to this infrastructure service, never to
+    # tenant containers. This is intentionally narrower than privileged mode,
+    # and the agent already exclusively owns the real Docker socket.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    user: "${OF_UID:-10001}:${OF_GID:-10001}"
+    # Docker socket access without running as uid 0. Orbstack/Desktop presents
+    # the mounted socket as root:root 0660 inside containers (gid 0), while
+    # Linux bind mounts preserve its host group (usually docker), so
+    # OF_DOCKER_SOCKET_GID must name the gid that can access the socket in this
+    # container. Raw compose fails fast when it is unset; up.sh and the
+    # containers e2e scripts derive it. The agent is the ONLY service allowed
+    # to see the real socket — workerd/of-host receive only derived per-tenant
+    # sockets.
+    group_add:
+      - "${OF_DOCKER_SOCKET_GID:?set to the gid owning /var/run/docker.sock in the agent container (Linux: stat -Lc %g /var/run/docker.sock; Docker Desktop/Orbstack: 0)}"
+    volumes:
+      - of-data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m
+    depends_on:
+      of-init:
+        condition: service_completed_successfully
+    environment:
+      OF_CONTAINER_INTERCEPTOR_IMAGE: ${OF_CONTAINER_INTERCEPTOR_IMAGE:?set a digest-pinned container egress interceptor image}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        exec /usr/local/bin/of-container-agent-supervisor           --tenant-config-dir /data/container-agent/descriptors           --socket-dir /data/container-agent/sockets           --control-socket-dir /data/container-agent/control           --secret-dir /data/container-agent/secrets           --registry-credential-dir /data/container-agent/registry-credentials           --upstream /var/run/docker.sock           --policy-runtime "${OF_CONTAINER_RUNTIME:-runc}"           --allow-runc-dev           --platform-allowed-digest "$${OF_CONTAINER_INTERCEPTOR_IMAGE##*@}"           --reaper-inactivity-timeout-ms "${OF_REAPER_INACTIVITY_TIMEOUT_MS:-300000}"           --reaper-sweep-interval-ms "${OF_REAPER_SWEEP_INTERVAL_MS:-5000}"           --lease-store-fs-root /data/objstore/do           --lease-holder-id-file /data/container-agent/descriptors/lease-holder

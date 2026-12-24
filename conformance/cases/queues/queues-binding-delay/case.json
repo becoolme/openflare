@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "queues-binding-delay",
+  "binding": "queues",
+  "title": "Queue binding delivery_delay inheritance, per-message delaySeconds precedence (including explicit 0), and no-default fallback",
+  "requiresWorkerd": true,
+  "evidence": [
+    "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds 0 explicitly prevents a delay)",
+    "https://developers.cloudflare.com/queues/configuration/producer-configuration/ (delivery_delay is the queue-level default delay)",
+    "snapshot-protocol/src/compute_desired.rs (QueueBinding delivery_delay_seconds contract: per-message delay always wins, including 0; absent means no queue-level default)",
+    "vrt-local/src/project_cfg.rs (wrangler queues.producers[].delivery_delay parsed and bounded)",
+    "vrt-sql/src/queue.rs (visible_at = now + delaySecs*1000)"
+  ],
+  "steps": [
+    {
+      "id": "s01-reset-delivery-log",
+      "name": "reset delivery log",
+      "request": { "method": "POST", "path": "/reset" },
+      "expect": { "status": 200, "json": { "ok": true } }
+    },
+    {
+      "id": "s02-send-inherited-binding-delay",
+      "name": "send with inherited binding delay",
+      "request": { "method": "POST", "path": "/send-inherited" },
+      "expect": { "status": 200, "json": { "threw": false } }
+    },
+    {
+      "id": "s03-send-explicit-zero",
+      "name": "send explicit zero over binding delay",
+      "request": { "method": "POST", "path": "/send-explicit-zero" },
+      "expect": { "status": 200, "json": { "threw": false } }
+    },
+    {
+      "id": "s04-send-explicit-one",
+      "name": "send explicit one over binding delay",
+      "request": { "method": "POST", "path": "/send-explicit-one" },
+      "expect": { "status": 200, "json": { "threw": false } }
+    },
+    {
+      "id": "s05-send-no-binding-default",
+      "name": "send through binding without a queue-level default",
+      "request": { "method": "POST", "path": "/send-fallback" },
+      "expect": { "status": 200, "json": { "threw": false } }
+    },
+    {
+      "id": "s06-observe-precedence-and-fallback",
+      "name": "observe inherited delay, precedence, and fallback",
+      "request": { "path": "/observed" },
+      "expect": {
+        "status": 200,
+        "json": {
+          "inheritedFound": true,
+          "explicitZeroFound": true,
+          "explicitOneFound": true,
+          "fallbackFound": true,
+          "bindingDelayInherited": true,
+          "explicitZeroWins": true,
+          "explicitOneWins": true,
+          "fallbackIsImmediate": true
+        }
+      },
+      "retry": { "timeoutMs": 60000, "intervalMs": 2000 }
+    }
+  ]
+}

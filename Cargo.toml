@@ -1,0 +1,29 @@
+# OpenFlare Rust workspace.
+#
+# snapshot-protocol: signed desired-state snapshot protocol shared by every
+# runtime component. of-config: deploy manifest -> workerd capnp config and
+# content-addressed version bundles. of-provider: binding provider (KV, R2,
+# queues, ...). of-securefs: hardened shared-filesystem helpers. of-host:
+# per-tenant workerd supervisor + ingress. cell-controller: desired-state
+# consumer / orchestrator. of-local: standalone (Docker) management plane.
+# of-sql: D1 / Durable Object SQL storage. of-objstore, of-metrics: shared
+# object-store and metrics helpers. of-container-agent: workerd-facing Docker
+# API compatibility agent.
+[workspace]
+resolver = "2"
+members = [
+    "snapshot-protocol",
+    "of-config",
+    "of-provider",
+    "of-securefs",
+    "of-host",
+    "cell-controller",
+    "of-local",
+    "of-metrics",
+    "of-objstore",
+    "of-sql",
+    "of-container-agent",
+    "of-container-exec-helper",
+    "of-container-gateway",
+    "xtask",
+]

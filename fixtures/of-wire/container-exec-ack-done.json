@@ -1,0 +1,15 @@
+{
+  "result": {
+    "durationMs": 42,
+    "exitCode": 0,
+    "instance": "ofc-0123456789abcdef-abcdef12-r0-g0",
+    "stderrBase64": "",
+    "stderrBytes": 0,
+    "stderrTruncated": false,
+    "stdoutBase64": "TkFNRT1wb3N0Z2lzCg==",
+    "stdoutBytes": 13,
+    "stdoutTruncated": false
+  },
+  "seq": 13,
+  "status": "DONE"
+}

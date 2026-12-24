@@ -1,0 +1,38 @@
+{
+  "source": "github-release",
+  "version": "of-20261222-8b7727e",
+  "upstream": {
+    "version": "1.20261217.1",
+    "commit": "12d79f4236ce9115700f348e7fb9dbd31246c6fc"
+  },
+  "artifacts": {
+    "linux-x64": {
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd-linux-x64.gz",
+      "archiveSha256": "e4ca96f7b7799f4e66554f822a71eaf3ffc7491550c44cd80afd6e63a14d9445",
+      "binarySha256": "2d56a982bf28fdacbf1933d5303693e85832d2e0a7b0aace57125e98d7b81d86",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd.capnp",
+      "capnpSha256": "1fd0daa66916bc8cdf1e3b6e8ae698d09f423e969416f73da834bf602fe40c93"
+    },
+    "linux-arm64": {
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd-linux-arm64.gz",
+      "archiveSha256": "902e91980cc92c28bc956c56e7c9aa252e575c741f4db24c5bb8348723193362",
+      "binarySha256": "886623b6915101206b3ed502a4e2f78998d1b03b66011c8ae60066085659d59f",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd.capnp",
+      "capnpSha256": "1fd0daa66916bc8cdf1e3b6e8ae698d09f423e969416f73da834bf602fe40c93"
+    },
+    "darwin-arm64": {
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd-darwin-arm64.gz",
+      "archiveSha256": "cadbef0725ee613431f6718802079cbdd62ced386ca4f48ae4bad5ce14699174",
+      "binarySha256": "1389270b7af31368764230643f3a6e7b676730f138f68e3d378a995fef923708",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd.capnp",
+      "capnpSha256": "1fd0daa66916bc8cdf1e3b6e8ae698d09f423e969416f73da834bf602fe40c93"
+    },
+    "darwin-x64": {
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd-darwin-x64.gz",
+      "archiveSha256": "41c8df0ee848350f06c2fcb5ebfe5acf9abab5dbd6736e8467af97f5ae4f430e",
+      "binarySha256": "d9a15f87b0ec6537b6339f2495a788962377e6e473c396a668b4f2e4078f55fb",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261222-8b7727e/workerd.capnp",
+      "capnpSha256": "1fd0daa66916bc8cdf1e3b6e8ae698d09f423e969416f73da834bf602fe40c93"
+    }
+  }
+}

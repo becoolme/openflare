@@ -1,0 +1,107 @@
+name: Binding conformance
+
+# Weekly end-to-end run of the binding cases against the standalone
+# compose stack (real workerd). The per-PR jobs only run the runner's
+# unit tests; this is the release gate that actually exercises KV / R2 /
+# D1 / DO / queues / cron / cache through the facade + provider.
+#
+# Release gate: release.yml requires a green run of this workflow for the
+# release commit or a recent default-branch run before it builds or
+# publishes anything. Manual dispatch is the supported way to produce that
+# run on demand; the run carries the `conformance-report` artifact.
+
+on:
+  schedule:
+    # Monday 03:00 UTC.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Standalone stack + binding cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+      - name: Read the pinned workerd version and digest
+        id: lock
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const lock = JSON.parse(fs.readFileSync("deploy/docker/workerd.lock", "utf8"));
+            const art = lock.artifacts && lock.artifacts["linux-x64"];
+            if (!lock.version || !art || !art.binarySha256) {
+              console.error("workerd.lock has no linux-x64.binarySha256 — update the lock and retry");
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,
+              `version=${lock.version}\nsha256=${art.binarySha256}\n`);
+          '
+      # Same pin of record AND the same fetch helper as
+      # .github/workflows/ci.yml: scripts/fetch-workerd.sh verifies every
+      # digest the lock lists for either pin source (npm tarball integrity,
+      # or the fork release asset and the decompressed binary), and the
+      # compose build re-checks WORKERD_SHA256. Sharing the cache key means
+      # this run reuses the binary the PR jobs already verified.
+      - name: Cache workerd binary
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci/workerd
+          key: workerd-linux-x64-${{ steps.lock.outputs.sha256 }}
+      - name: Fetch the pinned workerd binary
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/fetch-workerd.sh --out .ci/workerd --platform linux-x64
+      - name: Verify the binary and stage it for the compose build
+        run: |
+          set -euo pipefail
+          echo "${{ steps.lock.outputs.sha256 }}  .ci/workerd/workerd" | sha256sum -c -
+          .ci/workerd/workerd --version
+          cp .ci/workerd/workerd deploy/standalone/workerd
+          chmod +x deploy/standalone/workerd
+      - name: Build and start the standalone stack
+        env:
+          WORKERD_SOURCE: file
+          WORKERD_SHA256: ${{ steps.lock.outputs.sha256 }}
+        run: docker compose -f deploy/standalone/docker-compose.yml up --build --wait
+      # --fail-on-skip: a skipped case did not prove its binding, so the
+      # report cannot be green with cases that never ran.
+      - name: Run the binding cases
+        run: |
+          node conformance/run.mjs \
+            --url http://127.0.0.1:8080 \
+            --deploy-cmd ./conformance/deploy-standalone.sh \
+            --fail-on-skip
+      # Drift detector, not a gate: re-run every case that maps onto
+      # workerd's bundled modules (kv/d1/r2/ratelimits) on the bundled
+      # stack itself and diff step verdicts against the facade run.
+      # `bundledOnly` rows are behaviours our facades are missing; a red
+      # step here means the expectation or a facade drifted, so it must
+      # not fail the release gate until the divergences are triaged.
+      - name: Reference run against workerd's bundled modules
+        continue-on-error: true
+        run: |
+          node conformance/reference.mjs \
+            --workerd .ci/workerd/workerd \
+            --capnp .ci/workerd/workerd.capnp \
+            --against conformance/results/latest.json
+      - name: Stack logs on failure
+        if: failure()
+        run: |
+          docker compose -f deploy/standalone/docker-compose.yml logs \
+            --no-color --tail 500
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-report
+          path: conformance/results/
+          if-no-files-found: warn
+          retention-days: 30

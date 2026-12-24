@@ -1,0 +1,80 @@
+# OF platform mode -- cell-controller example config.
+# At deploy time replace every __OF_*__ placeholder with a real path/address; this file contains no real secrets.
+cell_id = "cell-mvp-1"
+control_plane_url = "https://cp.internal"
+token_file = "__OF_ROOT__/secrets/cell-token"       # 0600, scoped ingest token (of.cell-controller)
+health_listen = "0.0.0.0:9090"
+poll_interval_secs = 10
+settle_grace_secs = 60                                # hold PARTIAL while pods are still switching (0 = off)
+fence_file = "__OF_ROOT__/state/fence.json"          # persisted revision fence (required)
+# Per-worker quotas: the ACK capability bit. Enable ONLY after the control
+# plane's ACK schema knows `quotas` (the key is omitted from the wire while
+# false). Then: quotas = true. Deploys declaring a non-default quota are 409
+# until then (the host renders `limits` by default with the pinned workerd).
+# quotas = true
+# The same `quotas` opt-in also reports `quotasOutboundConnections` in this
+# runtime generation: the pinned fork renders and enforces
+# `limits.outboundConnections` whenever quota rendering is on.
+# Workers AI: enable only when this cell's of-provider has a working [ai]
+# upstream adapter; otherwise admitted workers would render but inference
+# calls would fail closed.
+# ai = true
+
+# egress_required = true is the default and must stay true in production: tenants are not delivered until the
+# NetworkPolicy apply + read-back is confirmed. Only set it to false explicitly for local development (it emits a
+# structured warn and healthz always reports egressPolicyDisabled; see workers-runtime-cell-controller.md).
+
+# Runtime NetworkPolicy (T13/M1; fill in pod/service CIDRs for the actual cluster)
+[netpolicy]
+policy_name = "of-tenant-egress"
+namespace = "of"
+pod_selector = { app = "of-host" }
+ingress_port = { protocol = "tcp", port = 8080 }
+node_excepts = ["10.0.0.0/8"]
+pod_cidrs = ["10.42.0.0/16"]
+service_cidrs = ["10.43.0.0/16"]
+# Allowlist of publicly reachable ports (T13/M1: empty = unreachable, not open)
+public_ports = [{ protocol = "tcp", port = 80 }, { protocol = "tcp", port = 443 }]
+# The shared entrypoint (Traefik) can reach the workerd ingress port
+[[netpolicy.ingress_peers]]
+namespace_labels = { "kubernetes.io/metadata.name" = "traefik" }
+pod_labels = { app = "traefik" }
+# Cluster DNS (kube-dns): UDP/TCP 53
+[netpolicy.dns_peer]
+namespace_labels = { "kubernetes.io/metadata.name" = "kube-system" }
+pod_labels = { "k8s-app" = "kube-dns" }
+# Platform data-plane backends (kvrocks/s3 gateway), selector or cidr + a single port
+[[netpolicy.backends]]
+selector = { peer = { namespace_labels = { "kubernetes.io/metadata.name" = "of-data" }, pod_labels = { app = "kvrocks" } }, port = { protocol = "tcp", port = 6666 } }
+[[netpolicy.backends]]
+cidr = { cidr = "203.0.113.10/32", port = { protocol = "tcp", port = 443 } }
+
+# Control-plane Ed25519 verification public key. Replace both placeholders
+# with the operator-generated control-plane key at deploy time.
+[[trusted_keys]]
+keyId = "__OF_KEY_ID__"
+publicKey = "__OF_PUBKEY__"
+
+# Periodic cell report: pod metrics + D1/queue stats + Workflow/DO instance
+# listings pushed to /api/internal/clusters/<cell>/of/metrics. Enabled by
+# default when pods or [d1sql] exist; set enabled = false to opt out.
+[report]
+enabled = true
+interval_secs = 30       # 5..=3600
+timeout_secs = 10        # 1..=60 per network call
+
+# Per-hostname traffic analytics collector (docs/traffic-analytics.md).
+# Drains every pod's POST /internal/traffic/collect and pushes merged
+# host-minute snapshots to /api/internal/clusters/<cell>/of/traffic.
+# Requires OF_TRAFFIC_ANALYTICS_TOKEN in both of-host and cell-controller.
+# Run exactly one collector per cell. Omit the section to keep analytics off.
+[traffic_analytics]
+tokenEnv = "OF_TRAFFIC_ANALYTICS_TOKEN"
+intervalSecs = 30
+timeoutMs = 10000
+
+# One delivery directory per pod + readyz probe (T14/B1 FileEnvelopePodChannel)
+[[pods]]
+id = "pod-0"
+dir = "__OF_ROOT__/pods/pod-0"                        # 0700
+readyz = "http://127.0.0.1:9091"

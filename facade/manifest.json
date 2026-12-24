@@ -1,0 +1,1481 @@
+{
+  "schemaVersion": 3,
+  "generatedBy": "facade/tools/gen-manifest.mjs",
+  "nodeVersion": "24",
+  "externals": {
+    "cloudflare:sockets": "workerd-provided external",
+    "cloudflare:workers": "workerd-provided external"
+  },
+  "workers": {
+    "facade-kv": {
+      "entrypoint": "KVNamespace",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-kv.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/facade-kv.js",
+          "dist": "facade/dist/facade/facade-kv.js",
+          "source": "facade/facade-kv.ts",
+          "sourceSha256": "fc852758c568f7f2f57d18a0907563bb8bf90801a13bf11c807594fee4f716d9",
+          "sha256": "8ace14ffc20a36cb70e19a8a0e0ac172c63a7d9d36270ab4c8eb834a13eeee29"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/kv/native-adapter.js",
+          "dist": "facade/dist/third_party/open-compute/facade/kv/native-adapter.js",
+          "source": "third_party/open-compute/facade/kv/native-adapter.ts",
+          "sourceSha256": "7118df2fa817b6dfa7b6210dd04e9056af62753cc6d17f03b2389c2148117c42",
+          "sha256": "312c11e42c98ee866c2582d8e4a5c6762750c481a6da10112d35d46bfdf417c2"
+        },
+        {
+          "name": "third_party/open-compute/facade/kv/transport.js",
+          "dist": "facade/dist/third_party/open-compute/facade/kv/transport.js",
+          "source": "third_party/open-compute/facade/kv/transport.ts",
+          "sourceSha256": "8de7162d13a89df968909723fa12e99e3e55c5ccaafa9ae704f1a5ec1b090599",
+          "sha256": "82d5b86158abd1a0170dd4053fa86524f32c639c11612c6b6eb58f14c2be3470"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-r2": {
+      "entrypoint": "R2Transport",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-r2.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/facade-r2.js",
+          "dist": "facade/dist/facade/facade-r2.js",
+          "source": "facade/facade-r2.ts",
+          "sourceSha256": "c26cccc13a517c03e8b2b2deed06eaf6627e059344763810682a2e0a3e8569b6",
+          "sha256": "679ee5883d8e5fdcd5b7256184a42d9a8c7b0424494ae0888c27c8c9bb800035"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/private-transport.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/private-transport.js",
+          "source": "third_party/open-compute/facade/bindings/private-transport.ts",
+          "sourceSha256": "d3c81cd926da20e2e8529c72617a95dae8591102293a0d885773e8a6a52a2bf9",
+          "sha256": "70d4f22624409df080a43825bc7fdebe429416fce17f66d8a75e8e51efd2afd6"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        },
+        {
+          "name": "third_party/open-compute/facade/r2/native-adapter.js",
+          "dist": "facade/dist/third_party/open-compute/facade/r2/native-adapter.js",
+          "source": "third_party/open-compute/facade/r2/native-adapter.ts",
+          "sourceSha256": "f7798bc303b0cfe2076115064d9a53ff4139f5d0fb5b8de214a20a7aa058ceb0",
+          "sha256": "0c2186678c5893c56a127a6154e7c0728bc68e4f436c6cb8a8e6a721607e827b"
+        },
+        {
+          "name": "third_party/open-compute/facade/r2/transport.js",
+          "dist": "facade/dist/third_party/open-compute/facade/r2/transport.js",
+          "source": "third_party/open-compute/facade/r2/transport.ts",
+          "sourceSha256": "57807485b32d145439c8ff563a67c708d44833c7d686c241851d0b82ba26186a",
+          "sha256": "c1299e7a51c29c821481b89bcc336eec9c1c78b42cd0ebeef974a3df31502c5d"
+        },
+        {
+          "name": "third_party/open-compute/facade/r2/validation.js",
+          "dist": "facade/dist/third_party/open-compute/facade/r2/validation.js",
+          "source": "third_party/open-compute/facade/r2/validation.ts",
+          "sourceSha256": "9ae80f5607a29493d0f776d2d243bad2b127569e3a74908d055e39d29a189d84",
+          "sha256": "ca8ee1404354248a5ccb82c988508ae57ce8c00f2ece1822dc0302edc31fb546"
+        }
+      ]
+    },
+    "facade-assets": {
+      "entrypoint": "AssetTransport",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-assets.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/facade-assets.js",
+          "dist": "facade/dist/facade/facade-assets.js",
+          "source": "facade/facade-assets.ts",
+          "sourceSha256": "ca2686a858daae5a1f24ff024fbf5e3215c47efe32e7e72d989414e36b8ac463",
+          "sha256": "611911ba90fc3997c6b7a8d69c4d5c30a938b8d5b20ab92459e66855832dd818"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/router-wire.js",
+          "dist": "facade/dist/facade/router-wire.js",
+          "source": "facade/router-wire.ts",
+          "sourceSha256": "189f400ecf6d466160c580ad610424a2f338ad2d0581950a77ae946a4c1c4f3d",
+          "sha256": "d310f6bb755e9a562d648cc220005ec50596483923f630b7d8d753ee2fdf728a"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-pg": {
+      "entrypoint": "PgTransport",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-pg.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-pg.js",
+          "dist": "facade/dist/facade/facade-pg.js",
+          "source": "facade/facade-pg.ts",
+          "sourceSha256": "d89e9e988c3a8a1e28e051f98bb09df22d27a8f05ac0c2239a1748a3f21ae460",
+          "sha256": "9a61b25032686068274022e87eec10149a42dfcf6872fbdd417dad4eb34d30b7"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-d1": {
+      "entrypoint": "D1Facade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-d1.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/d1-wire.js",
+          "dist": "facade/dist/facade/d1-wire.js",
+          "source": "facade/d1-wire.ts",
+          "sourceSha256": "60ec055551d02b83c87fe83d102e8e6ab7622ffd55e50f926e4a48e1d9b130b8",
+          "sha256": "e9ab1aef653954222e499b92243fbe45e47b39b6460abd61aacf64870c85189b"
+        },
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-d1.js",
+          "dist": "facade/dist/facade/facade-d1.js",
+          "source": "facade/facade-d1.ts",
+          "sourceSha256": "04c7eb38f2ebf43a64902361deea933a5ba57452b0af90c86d239aa9daa34f30",
+          "sha256": "28bd5fe09b3ee764bd52342aa8d5ac6c16f616b88d63de113b66e01a32a37866"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-queue": {
+      "entrypoint": "QueueFacade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-queue.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-queue.js",
+          "dist": "facade/dist/facade/facade-queue.js",
+          "source": "facade/facade-queue.ts",
+          "sourceSha256": "10a1b2d5d78a30bd4148349ee5a4fa8b22dfb59a8141a2c0d59fc3eb11b13c08",
+          "sha256": "f1f5e707bb17e4a2fe208294a869735a08f36fc0539a827cfd3bf2e24393ac6d"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-k2": {
+      "entrypoint": "K2Facade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-k2.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-k2.js",
+          "dist": "facade/dist/facade/facade-k2.js",
+          "source": "facade/facade-k2.ts",
+          "sourceSha256": "0672cb74480075e738df53666d2d6b08564a609554f8ed3422c92df02657e058",
+          "sha256": "750307159dcd7355ec31898877e4ae955a8a5302cb51a8a9a058f0bf0ab4f33c"
+        },
+        {
+          "name": "facade/k2-wire.js",
+          "dist": "facade/dist/facade/k2-wire.js",
+          "source": "facade/k2-wire.ts",
+          "sourceSha256": "8005b50eae3fb515513b5b1d08a2d871ae415f47d39d28b4eda34132c9a31f5a",
+          "sha256": "3c9f375da84a973122b4c8d9004bb3016092eac126e0a43e3d320435f33f6b89"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-email": {
+      "entrypoint": "EmailFacade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-email.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/email-wire.js",
+          "dist": "facade/dist/facade/email-wire.js",
+          "source": "facade/email-wire.ts",
+          "sourceSha256": "87ccb3a23754cf3685369ff9bb0fbe1e5a31f8b0069cef9185f2e1960c6dfac4",
+          "sha256": "e4e1c0344dc249c06b5bba4039c40e6d6a99108615320a5a253c5e3b8b80ad78"
+        },
+        {
+          "name": "facade/facade-email.js",
+          "dist": "facade/dist/facade/facade-email.js",
+          "source": "facade/facade-email.ts",
+          "sourceSha256": "5b4b019ae062fa2e0c63c24403538e86281533c6b1232d0c14ac887f755ea2e8",
+          "sha256": "4335174f6a26021f7bbe4a4f356c6a58382f354489c4b8bbfc3b0fc742db37b9"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-images": {
+      "entrypoint": "ImagesFacade",
+      "needsBindingBackend": false,
+      "mainModule": "facade/facade-images.js",
+      "cpuMs": 10000,
+      "memoryMb": 768,
+      "subRequests": 64,
+      "modules": [
+        {
+          "name": "facade/facade-images.js",
+          "dist": "facade/dist/facade/facade-images.js",
+          "source": "facade/facade-images.ts",
+          "sourceSha256": "eb2f7d7609fcfe2b292b5d4f728113b1353a715b895511612007e41c9265033d",
+          "sha256": "e7c8999109bc072d9c919d6d8e2d4fbe03255009532734d5314e787f90a694ad"
+        },
+        {
+          "name": "facade/images-decode.js",
+          "dist": "facade/dist/facade/images-decode.js",
+          "source": "facade/images-decode.ts",
+          "sourceSha256": "d41cc75e6fbabe5cd839470f45884df8a45f6da65ad99c010a59bd1b970deace",
+          "sha256": "d6df1b9388205a0ebeed16a2dd0c08ef1fe37ae4a4543ef46ce143c9748b44d0"
+        },
+        {
+          "name": "facade/images-engine.js",
+          "dist": "facade/dist/facade/images-engine.js",
+          "source": "facade/images-engine.ts",
+          "sourceSha256": "c83967c919e3a811719b454d7b4e6428aea526f949d6710de47175609a0df992",
+          "sha256": "f843114545fdc97d2a6875322e0e3cce3af70cf1341c8ce3122b7253da9064c0"
+        },
+        {
+          "name": "facade/images-metadata.js",
+          "dist": "facade/dist/facade/images-metadata.js",
+          "source": "facade/images-metadata.ts",
+          "sourceSha256": "0ec7a7a4643179a512133b382a26b3ce14add131ea57de0f6bb86bbfa2b5381e",
+          "sha256": "db3489722d8243fc78ab279c6787e2b916ccb2adc0789b7365d35480f626195b"
+        },
+        {
+          "name": "facade/images-transform.js",
+          "dist": "facade/dist/facade/images-transform.js",
+          "source": "facade/images-transform.ts",
+          "sourceSha256": "b14430e6d496bdbf6b82d1d2a093b06e8f175adfa7267136c292f42dd2806fad",
+          "sha256": "6f7519455daf19dd5bfe74bb4b4aa40b5e278b46adbb8025191519a4027414cf"
+        },
+        {
+          "name": "facade/images-wire.js",
+          "dist": "facade/dist/facade/images-wire.js",
+          "source": "facade/images-wire.ts",
+          "sourceSha256": "ae62ec38014d664ebdd649acf17a18dc0e1b70861a5e2bd7a14cd215dd5b32ea",
+          "sha256": "81987234ad25527c4ca818f2004c91db259050ff3bc67a13da5b535943de0261"
+        },
+        {
+          "name": "facade/text-rasterize.js",
+          "dist": "facade/dist/facade/text-rasterize.js",
+          "source": "facade/text-rasterize.ts",
+          "sourceSha256": "ba89bde074edd78e7a8a341c74c932ce61fa73a951ab81c6dc87c1ce98e5c5c1",
+          "sha256": "9b0700943195d6172e77d317fb1ca73232c09b6fe61c315a3c5f8e477b86631c"
+        },
+        {
+          "name": "facade/text-spec.js",
+          "dist": "facade/dist/facade/text-spec.js",
+          "source": "facade/text-spec.ts",
+          "sourceSha256": "9c3c7c8dd48dad1d6b061654eaf47aca26aeeecabfc37e24428bb4379127b5dc",
+          "sha256": "83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"
+        },
+        {
+          "name": "third_party/jsquash/avif/avif_dec.js",
+          "dist": "facade/dist/third_party/jsquash/avif/avif_dec.js",
+          "source": "third_party/jsquash/avif/avif_dec.js",
+          "sourceSha256": "65d0fd2b2e415bf2712c329694dc2bc257fc54f02572c29d5c46212ae6dc6c3c",
+          "sha256": "65d0fd2b2e415bf2712c329694dc2bc257fc54f02572c29d5c46212ae6dc6c3c"
+        },
+        {
+          "name": "third_party/jsquash/avif/avif_dec.wasm",
+          "dist": "facade/dist/third_party/jsquash/avif/avif_dec.wasm",
+          "source": "third_party/jsquash/avif/avif_dec.wasm",
+          "sourceSha256": "5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47",
+          "sha256": "5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/avif/avif_enc.js",
+          "dist": "facade/dist/third_party/jsquash/avif/avif_enc.js",
+          "source": "third_party/jsquash/avif/avif_enc.js",
+          "sourceSha256": "c6805e62cae5c1b9870fcc0448437da9e4edfc58c3da264af52361281082c63c",
+          "sha256": "c6805e62cae5c1b9870fcc0448437da9e4edfc58c3da264af52361281082c63c"
+        },
+        {
+          "name": "third_party/jsquash/avif/avif_enc.wasm",
+          "dist": "facade/dist/third_party/jsquash/avif/avif_enc.wasm",
+          "source": "third_party/jsquash/avif/avif_enc.wasm",
+          "sourceSha256": "d9f2a95164362af48558d176e619becfd49dd97b50b86c679b47100860522b3d",
+          "sha256": "d9f2a95164362af48558d176e619becfd49dd97b50b86c679b47100860522b3d",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/jpeg/mozjpeg_dec.js",
+          "dist": "facade/dist/third_party/jsquash/jpeg/mozjpeg_dec.js",
+          "source": "third_party/jsquash/jpeg/mozjpeg_dec.js",
+          "sourceSha256": "a6836b2d03d4fdda64b4aef380e6298d7421c070e7e1e4cf13ec129df7aa0b5e",
+          "sha256": "a6836b2d03d4fdda64b4aef380e6298d7421c070e7e1e4cf13ec129df7aa0b5e"
+        },
+        {
+          "name": "third_party/jsquash/jpeg/mozjpeg_dec.wasm",
+          "dist": "facade/dist/third_party/jsquash/jpeg/mozjpeg_dec.wasm",
+          "source": "third_party/jsquash/jpeg/mozjpeg_dec.wasm",
+          "sourceSha256": "a7c4b12169817e779ff4af137981393ae924944e167ad1bd95747c9199162d3e",
+          "sha256": "a7c4b12169817e779ff4af137981393ae924944e167ad1bd95747c9199162d3e",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/jpeg/mozjpeg_enc.js",
+          "dist": "facade/dist/third_party/jsquash/jpeg/mozjpeg_enc.js",
+          "source": "third_party/jsquash/jpeg/mozjpeg_enc.js",
+          "sourceSha256": "93d3b28a4c9d3278acbbe0e23ff244ec3a6bfb13e51647b87eea311a8d747694",
+          "sha256": "93d3b28a4c9d3278acbbe0e23ff244ec3a6bfb13e51647b87eea311a8d747694"
+        },
+        {
+          "name": "third_party/jsquash/jpeg/mozjpeg_enc.wasm",
+          "dist": "facade/dist/third_party/jsquash/jpeg/mozjpeg_enc.wasm",
+          "source": "third_party/jsquash/jpeg/mozjpeg_enc.wasm",
+          "sourceSha256": "24d4177f1c4963e2058b107189249651c61fdef125570e79b1dfb63c8bb49326",
+          "sha256": "24d4177f1c4963e2058b107189249651c61fdef125570e79b1dfb63c8bb49326",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/png/squoosh_png.js",
+          "dist": "facade/dist/third_party/jsquash/png/squoosh_png.js",
+          "source": "third_party/jsquash/png/squoosh_png.js",
+          "sourceSha256": "65ebe1192f970c46263d52a122edf6bd01be81174c6bf1736a16f1e6f0e9b411",
+          "sha256": "65ebe1192f970c46263d52a122edf6bd01be81174c6bf1736a16f1e6f0e9b411"
+        },
+        {
+          "name": "third_party/jsquash/png/squoosh_png_bg.wasm",
+          "dist": "facade/dist/third_party/jsquash/png/squoosh_png_bg.wasm",
+          "source": "third_party/jsquash/png/squoosh_png_bg.wasm",
+          "sourceSha256": "263d6e658808a74b72a1a99c5cc1d619237e70c150db6e41d5d84d3d117ab9be",
+          "sha256": "263d6e658808a74b72a1a99c5cc1d619237e70c150db6e41d5d84d3d117ab9be",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/resize/squoosh_resize.js",
+          "dist": "facade/dist/third_party/jsquash/resize/squoosh_resize.js",
+          "source": "third_party/jsquash/resize/squoosh_resize.js",
+          "sourceSha256": "e974c442bb6a7f2b57a7c86a879f55a008ffd6fccea5f9ed9fee14900ae56225",
+          "sha256": "e974c442bb6a7f2b57a7c86a879f55a008ffd6fccea5f9ed9fee14900ae56225"
+        },
+        {
+          "name": "third_party/jsquash/resize/squoosh_resize_bg.wasm",
+          "dist": "facade/dist/third_party/jsquash/resize/squoosh_resize_bg.wasm",
+          "source": "third_party/jsquash/resize/squoosh_resize_bg.wasm",
+          "sourceSha256": "5b1f702d502c4d0a70b99f78691bd554d566ba95859e4c57af5435955a1d74a5",
+          "sha256": "5b1f702d502c4d0a70b99f78691bd554d566ba95859e4c57af5435955a1d74a5",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/webp/webp_dec.js",
+          "dist": "facade/dist/third_party/jsquash/webp/webp_dec.js",
+          "source": "third_party/jsquash/webp/webp_dec.js",
+          "sourceSha256": "c57971611f4d9ec04e4636ce7bb4a35c031b24cbdb013518f0a017d9f6014370",
+          "sha256": "c57971611f4d9ec04e4636ce7bb4a35c031b24cbdb013518f0a017d9f6014370"
+        },
+        {
+          "name": "third_party/jsquash/webp/webp_dec.wasm",
+          "dist": "facade/dist/third_party/jsquash/webp/webp_dec.wasm",
+          "source": "third_party/jsquash/webp/webp_dec.wasm",
+          "sourceSha256": "30fb52fa2a80166d25ba7debf902218904ba1f05ccce9f959f722beff9e2f344",
+          "sha256": "30fb52fa2a80166d25ba7debf902218904ba1f05ccce9f959f722beff9e2f344",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/jsquash/webp/webp_enc_simd.js",
+          "dist": "facade/dist/third_party/jsquash/webp/webp_enc_simd.js",
+          "source": "third_party/jsquash/webp/webp_enc_simd.js",
+          "sourceSha256": "3038e60ebba6252baba08c691e31d1efe5036a185435daa7b4afaef3cc9273f9",
+          "sha256": "3038e60ebba6252baba08c691e31d1efe5036a185435daa7b4afaef3cc9273f9"
+        },
+        {
+          "name": "third_party/jsquash/webp/webp_enc_simd.wasm",
+          "dist": "facade/dist/third_party/jsquash/webp/webp_enc_simd.wasm",
+          "source": "third_party/jsquash/webp/webp_enc_simd.wasm",
+          "sourceSha256": "39c279269ec1163b987b6d69749458e3d5b03b9585f58b6ca5455b76b504a305",
+          "sha256": "39c279269ec1163b987b6d69749458e3d5b03b9585f58b6ca5455b76b504a305",
+          "type": "wasm"
+        },
+        {
+          "name": "third_party/resvg/index.js",
+          "dist": "facade/dist/third_party/resvg/index.js",
+          "source": "third_party/resvg/index.js",
+          "sourceSha256": "75de3b0862a293aa542bfca8e2f4420a3cb3d3a1a0d73aa38f280645a832e439",
+          "sha256": "75de3b0862a293aa542bfca8e2f4420a3cb3d3a1a0d73aa38f280645a832e439"
+        },
+        {
+          "name": "third_party/resvg/index_bg.wasm",
+          "dist": "facade/dist/third_party/resvg/index_bg.wasm",
+          "source": "third_party/resvg/index_bg.wasm",
+          "sourceSha256": "22bf6e9f9a100d972da0411a69c5ba504367fc1fa87b3b64e3f35e53926d2d70",
+          "sha256": "22bf6e9f9a100d972da0411a69c5ba504367fc1fa87b3b64e3f35e53926d2d70",
+          "type": "wasm"
+        }
+      ]
+    },
+    "facade-vectorize": {
+      "entrypoint": "VectorizeFacade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-vectorize.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-vectorize.js",
+          "dist": "facade/dist/facade/facade-vectorize.js",
+          "source": "facade/facade-vectorize.ts",
+          "sourceSha256": "0d65ecc098a1235fb7878a04d7ef4df29d020d58ad28c76a26a01fd2bdefc467",
+          "sha256": "f9f5dcfa6508f06789299954c87e689c72193606a88cd591f95171392c373853"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "facade/vectorize-wire.js",
+          "dist": "facade/dist/facade/vectorize-wire.js",
+          "source": "facade/vectorize-wire.ts",
+          "sourceSha256": "d048f86929ca379d0c7dd83d924a0695e2596306842d46b95000fb6ea9a0dab0",
+          "sha256": "2d99121ee6ea90fa174d40bb2734e3f4a97e09a3f9447e39a9cbaf066aaa9550"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-ai": {
+      "entrypoint": "AiFacade",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-ai.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/ai-wire.js",
+          "dist": "facade/dist/facade/ai-wire.js",
+          "source": "facade/ai-wire.ts",
+          "sourceSha256": "f3dd36e409bdc71e6a5ce55fb5870ef1783c138c93b30f65613d54da35b45cbe",
+          "sha256": "a67255589ee0b8870aae15793764657e7bdc50a8c12d70ec24217b1f0ebded2d"
+        },
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-ai.js",
+          "dist": "facade/dist/facade/facade-ai.js",
+          "source": "facade/facade-ai.ts",
+          "sourceSha256": "643529a230229bf118e8cf222cc5bac8655701b76d2545c372af7fbf081eac20",
+          "sha256": "d53b2ef9e4658bd1e95d383a405a51ade9d0a67d88d59b8addd2950de069dd40"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-mtls": {
+      "entrypoint": "MtlsCertificate",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-mtls.js",
+      "cpuMs": 2000,
+      "memoryMb": 192,
+      "subRequests": 64,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/egress/ip.js",
+          "dist": "facade/dist/facade/egress/ip.js",
+          "source": "facade/egress/ip.ts",
+          "sourceSha256": "baa582e799c8545c6b7df0b693b4356dd2781dca75fa9703d38c3909caef11ac",
+          "sha256": "6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"
+        },
+        {
+          "name": "facade/egress/policy.js",
+          "dist": "facade/dist/facade/egress/policy.js",
+          "source": "facade/egress/policy.ts",
+          "sourceSha256": "327fea030d6bf083d1eb5eb46273e0bcf29c359f4a03ecf5f212aa527d1a8440",
+          "sha256": "e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"
+        },
+        {
+          "name": "facade/egress/shared.js",
+          "dist": "facade/dist/facade/egress/shared.js",
+          "source": "facade/egress/shared.ts",
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
+        },
+        {
+          "name": "facade/facade-mtls.js",
+          "dist": "facade/dist/facade/facade-mtls.js",
+          "source": "facade/facade-mtls.ts",
+          "sourceSha256": "52c40796952c984a260868848fb3273c3d8d8827a42ca548e467444e214e0534",
+          "sha256": "4f0772da9291b2e6cabc23f83b4a0423c4f4cb8399296b98d174cbe7406c5b7a"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-ratelimit": {
+      "entrypoint": "RateLimiter",
+      "needsBindingBackend": false,
+      "mainModule": "facade/facade-ratelimit.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/facade-ratelimit.js",
+          "dist": "facade/dist/facade/facade-ratelimit.js",
+          "source": "facade/facade-ratelimit.ts",
+          "sourceSha256": "a2fecf5e259c6f919662195db922dc302f2ee770f54b610db7b16a750ace393e",
+          "sha256": "53c094769f9a3e67e86a2ca4b72399ee05c86a4bcdb1ab691262f1b71457fd7e"
+        },
+        {
+          "name": "facade/ratelimit-core.js",
+          "dist": "facade/dist/facade/ratelimit-core.js",
+          "source": "facade/ratelimit-core.ts",
+          "sourceSha256": "46190524c63f36208d36946ed72655d51c960c0b021c18693adae17f2623d5c9",
+          "sha256": "3553c417246ebca24419c689ac0357e133c1ce15512a0205ae678cbe26c1bb6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
+    "facade-qconsumer": {
+      "entrypoint": "QueueConsumerFacade",
+      "needsBindingBackend": false,
+      "mainModule": "facade/facade-qconsumer.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/facade-qconsumer.js",
+          "dist": "facade/dist/facade/facade-qconsumer.js",
+          "source": "facade/facade-qconsumer.ts",
+          "sourceSha256": "172736bff75bab0e0fb141bfa743bb7dd8f6d64c3aa3782742d5b58f6be291ed",
+          "sha256": "63bdbb511c9bdd59d23ccaa0825461fe293f3c67da790a028fe31180575be0d5"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
+        }
+      ]
+    },
+    "facade-router": {
+      "entrypoint": "AssetsRouter",
+      "needsBindingBackend": false,
+      "mainModule": "facade/facade-router.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/facade-router.js",
+          "dist": "facade/dist/facade/facade-router.js",
+          "source": "facade/facade-router.ts",
+          "sourceSha256": "249eeee9e9406886ee44f714e99b95f53b5779116785068cf61cb1bf5d34f16b",
+          "sha256": "a4d89bcd7d94d9b841381e2e9e5d9780cb73d8f51d698c18b2e623bdf7be2ca1"
+        },
+        {
+          "name": "facade/router-core.js",
+          "dist": "facade/dist/facade/router-core.js",
+          "source": "facade/router-core.ts",
+          "sourceSha256": "0fed0275655341ba975cce98ce503bb11415f71f8de301db446a44c095b5b7f5",
+          "sha256": "54dbd29f4817f0ef4a794104744a164562f5d767ce3aed8ba754674692dfb57a"
+        },
+        {
+          "name": "facade/router-wire.js",
+          "dist": "facade/dist/facade/router-wire.js",
+          "source": "facade/router-wire.ts",
+          "sourceSha256": "189f400ecf6d466160c580ad610424a2f338ad2d0581950a77ae946a4c1c4f3d",
+          "sha256": "d310f6bb755e9a562d648cc220005ec50596483923f630b7d8d753ee2fdf728a"
+        }
+      ]
+    },
+    "of-egress": {
+      "entrypoint": "EgressProxy",
+      "needsBindingBackend": false,
+      "mainModule": "facade/egress/egress.js",
+      "cpuMs": 2000,
+      "memoryMb": 192,
+      "subRequests": 64,
+      "modules": [
+        {
+          "name": "facade/egress/cf-image.js",
+          "dist": "facade/dist/facade/egress/cf-image.js",
+          "source": "facade/egress/cf-image.ts",
+          "sourceSha256": "7574c884278adbab1d306377e666c0288c6cad738fea180c790465048397dc7c",
+          "sha256": "67b037e4b374347b2a3d581df88b29e9e522db5af5fb33f117cd6e7f9916ba0e"
+        },
+        {
+          "name": "facade/egress/egress.js",
+          "dist": "facade/dist/facade/egress/egress.js",
+          "source": "facade/egress/egress.ts",
+          "sourceSha256": "af9799d389e77f74d3e0acc0c41d51f0643cb57d1174a456c72fab0dbf74be2f",
+          "sha256": "f3fb6fc617a745a3faa9923d12668cb1a67820f3f1e6fddfa67cc3024dec7ae1"
+        },
+        {
+          "name": "facade/egress/images-binding.js",
+          "dist": "facade/dist/facade/egress/images-binding.js",
+          "source": "facade/egress/images-binding.ts",
+          "sourceSha256": "6ecb6436d6d53ebbce537d7b0562a1729d1a9a4accbfad0129f71a62cc7f08f1",
+          "sha256": "ec1d3058454cde7f9f886e11e95b2b63d5b25067dfe961b027744b497a148c33"
+        },
+        {
+          "name": "facade/egress/ip.js",
+          "dist": "facade/dist/facade/egress/ip.js",
+          "source": "facade/egress/ip.ts",
+          "sourceSha256": "baa582e799c8545c6b7df0b693b4356dd2781dca75fa9703d38c3909caef11ac",
+          "sha256": "6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"
+        },
+        {
+          "name": "facade/egress/policy.js",
+          "dist": "facade/dist/facade/egress/policy.js",
+          "source": "facade/egress/policy.ts",
+          "sourceSha256": "327fea030d6bf083d1eb5eb46273e0bcf29c359f4a03ecf5f212aa527d1a8440",
+          "sha256": "e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"
+        },
+        {
+          "name": "facade/egress/shared.js",
+          "dist": "facade/dist/facade/egress/shared.js",
+          "source": "facade/egress/shared.ts",
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
+        },
+        {
+          "name": "facade/images-wire.js",
+          "dist": "facade/dist/facade/images-wire.js",
+          "source": "facade/images-wire.ts",
+          "sourceSha256": "ae62ec38014d664ebdd649acf17a18dc0e1b70861a5e2bd7a14cd215dd5b32ea",
+          "sha256": "81987234ad25527c4ca818f2004c91db259050ff3bc67a13da5b535943de0261"
+        },
+        {
+          "name": "facade/svg-hush.js",
+          "dist": "facade/dist/facade/svg-hush.js",
+          "source": "facade/svg-hush.ts",
+          "sourceSha256": "ff1527db47b70ce581fffc59d8b7b06e4e4b3c9a44295712f94c6ad5166fac1f",
+          "sha256": "1cbea85b97a30249d74963dd68f4033b194c710a720c9bde4fd401c5ed95299e"
+        },
+        {
+          "name": "facade/text-spec.js",
+          "dist": "facade/dist/facade/text-spec.js",
+          "source": "facade/text-spec.ts",
+          "sourceSha256": "9c3c7c8dd48dad1d6b061654eaf47aca26aeeecabfc37e24428bb4379127b5dc",
+          "sha256": "83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"
+        }
+      ]
+    },
+    "of-no-network": {
+      "entrypoint": "DenyAll",
+      "needsBindingBackend": false,
+      "mainModule": "facade/egress/deny.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "modules": [
+        {
+          "name": "facade/egress/deny.js",
+          "dist": "facade/dist/facade/egress/deny.js",
+          "source": "facade/egress/deny.ts",
+          "sourceSha256": "854ae1fb2f482d80e98d80f895305327890ad6c6b3dec05528e3f8a43c82ccec",
+          "sha256": "0c26fa9cfd049f30e32c570d949576d7eb1aafb87e8474f9f10fc5e4d94540d0"
+        },
+        {
+          "name": "facade/egress/shared.js",
+          "dist": "facade/dist/facade/egress/shared.js",
+          "source": "facade/egress/shared.ts",
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
+        }
+      ]
+    },
+    "facade-kitesurf": {
+      "entrypoint": "",
+      "needsBindingBackend": false,
+      "mainModule": "kitesurf/engine/index.js",
+      "cpuMs": 300000,
+      "memoryMb": 1024,
+      "subRequests": 10000,
+      "compatibilityDate": "2026-09-11",
+      "compatibilityFlags": [
+        "global_fetch_strictly_public"
+      ],
+      "bindings": [
+        {
+          "type": "workerLoader",
+          "name": "LOADER",
+          "maxWorkers": 32
+        },
+        {
+          "type": "service",
+          "name": "FONT_ASSETS",
+          "service": "facade-kitesurf-front",
+          "entrypoint": "Assets"
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_ENV",
+          "value": "production"
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_VERSION",
+          "value": "0affe70c"
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_RESOURCE_DRAIN_QUIET_TURNS",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_NATIVE_EVAL",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_DISABLE_PARTIAL_RASTER",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_PAGE_CPU_MS_CAP",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_PAGE_WALL_MS_CAP",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_LAG_WATCHDOG",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_FONT_PROFILE",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_INSPECTOR_BASE_URL",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_INSPECTOR_FALLBACK_URL",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "KITESURF_ALLOW_PRIVATE_NETWORK",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "WEB_BOT_AUTH_SIGNATURE_AGENT",
+          "value": ""
+        },
+        {
+          "type": "text",
+          "name": "WEB_BOT_AUTH_JWK",
+          "value": ""
+        }
+      ],
+      "outbound": "publicOnly",
+      "modules": [
+        {
+          "name": "kitesurf/engine/4eff2cf6f3190839efd045b6552dc1fbd25775ef-renderer_core.glue.js",
+          "dist": "facade/dist/kitesurf/engine/4eff2cf6f3190839efd045b6552dc1fbd25775ef-renderer_core.glue.js",
+          "source": "facade/dist/kitesurf/engine/4eff2cf6f3190839efd045b6552dc1fbd25775ef-renderer_core.glue.js",
+          "sourceSha256": "46054c96e30c65bf2f2f7d5dc1a758f3b99c3ad65abe059e7e368c93c7a34d9c",
+          "sha256": "46054c96e30c65bf2f2f7d5dc1a758f3b99c3ad65abe059e7e368c93c7a34d9c",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/540fdfdebf9198ade3b634364ecfe4432461c35b-stylesheet.css",
+          "dist": "facade/dist/kitesurf/engine/540fdfdebf9198ade3b634364ecfe4432461c35b-stylesheet.css",
+          "source": "facade/dist/kitesurf/engine/540fdfdebf9198ade3b634364ecfe4432461c35b-stylesheet.css",
+          "sourceSha256": "593c5f368764453f2de3217299cafaa4ac2df64758125773c1cf04e728d205b1",
+          "sha256": "593c5f368764453f2de3217299cafaa4ac2df64758125773c1cf04e728d205b1",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/79b558057760acae23ae6a79da4568ff42d08dae-kitesurf_core.glue.js",
+          "dist": "facade/dist/kitesurf/engine/79b558057760acae23ae6a79da4568ff42d08dae-kitesurf_core.glue.js",
+          "source": "facade/dist/kitesurf/engine/79b558057760acae23ae6a79da4568ff42d08dae-kitesurf_core.glue.js",
+          "sourceSha256": "a605aaa1fc2f48672106fc5de8f5caeaaa1936aa0efa399daf8fc79784de31b2",
+          "sha256": "a605aaa1fc2f48672106fc5de8f5caeaaa1936aa0efa399daf8fc79784de31b2",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/94cd05a17ab71d50a930f3626e2630ba768212a5-public-suffix-list.dat",
+          "dist": "facade/dist/kitesurf/engine/94cd05a17ab71d50a930f3626e2630ba768212a5-public-suffix-list.dat",
+          "source": "facade/dist/kitesurf/engine/94cd05a17ab71d50a930f3626e2630ba768212a5-public-suffix-list.dat",
+          "sourceSha256": "347b147702878a99c37f699ab796a3c8eae3e4ee648db4eae5968d6f1583b037",
+          "sha256": "347b147702878a99c37f699ab796a3c8eae3e4ee648db4eae5968d6f1583b037",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/9f2c9ae5a20c0f9011e8c9625b1950dd8beb21ee-stylesheet-level2.css",
+          "dist": "facade/dist/kitesurf/engine/9f2c9ae5a20c0f9011e8c9625b1950dd8beb21ee-stylesheet-level2.css",
+          "source": "facade/dist/kitesurf/engine/9f2c9ae5a20c0f9011e8c9625b1950dd8beb21ee-stylesheet-level2.css",
+          "sourceSha256": "7c4f917ba974bd1e24a9fe1283dcefa34777a78dd424ae6a01d35bd9dc86774f",
+          "sha256": "7c4f917ba974bd1e24a9fe1283dcefa34777a78dd424ae6a01d35bd9dc86774f",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/d27054f6d90d83e18e4233cc5840662b98cfaa73-focus.css",
+          "dist": "facade/dist/kitesurf/engine/d27054f6d90d83e18e4233cc5840662b98cfaa73-focus.css",
+          "source": "facade/dist/kitesurf/engine/d27054f6d90d83e18e4233cc5840662b98cfaa73-focus.css",
+          "sourceSha256": "d968eeb7e117c24517922093726011faee3062e1ff4573800148eaeb7ac4467f",
+          "sha256": "d968eeb7e117c24517922093726011faee3062e1ff4573800148eaeb7ac4467f",
+          "type": "text"
+        },
+        {
+          "name": "kitesurf/engine/da77753baf0e11fcd3fca084597b5cfb83406a1f-kitesurf_core_bg.wasm",
+          "dist": "facade/dist/kitesurf/engine/da77753baf0e11fcd3fca084597b5cfb83406a1f-kitesurf_core_bg.wasm",
+          "source": "facade/dist/kitesurf/engine/da77753baf0e11fcd3fca084597b5cfb83406a1f-kitesurf_core_bg.wasm",
+          "sourceSha256": "702503b4a79ff239523ed1f566cf026e1d609d1d74731b8a1c8119861441e9b6",
+          "sha256": "702503b4a79ff239523ed1f566cf026e1d609d1d74731b8a1c8119861441e9b6",
+          "type": "wasm"
+        },
+        {
+          "name": "kitesurf/engine/f02e02048e9c6fd85e90f02df1470f7fa937b266-renderer_core_bg.wasm",
+          "dist": "facade/dist/kitesurf/engine/f02e02048e9c6fd85e90f02df1470f7fa937b266-renderer_core_bg.wasm",
+          "source": "facade/dist/kitesurf/engine/f02e02048e9c6fd85e90f02df1470f7fa937b266-renderer_core_bg.wasm",
+          "sourceSha256": "35b7abf76633632fef48f40edee72d79be290b66b0ce7b70fb4fb900b9c3a15a",
+          "sha256": "35b7abf76633632fef48f40edee72d79be290b66b0ce7b70fb4fb900b9c3a15a",
+          "type": "wasm"
+        },
+        {
+          "name": "kitesurf/engine/index.js",
+          "dist": "facade/dist/kitesurf/engine/index.js",
+          "source": "facade/dist/kitesurf/engine/index.js",
+          "sourceSha256": "a4c93a237550c8e214f9fce3507f1084eb49886506856a6419ecfc221243afcf",
+          "sha256": "a4c93a237550c8e214f9fce3507f1084eb49886506856a6419ecfc221243afcf"
+        }
+      ]
+    },
+    "facade-kitesurf-front": {
+      "entrypoint": "Assets",
+      "needsBindingBackend": false,
+      "mainModule": "kitesurf/front.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "compatibilityDate": "2026-09-11",
+      "bindings": [
+        {
+          "type": "service",
+          "name": "ENGINE",
+          "service": "facade-kitesurf"
+        },
+        {
+          "type": "service",
+          "name": "PUBLIC",
+          "service": "facade-kitesurf-public"
+        },
+        {
+          "type": "json",
+          "name": "HEADERS",
+          "value": "[{\"pattern\":\"^/fonts/.*$\",\"set\":[[\"cache-control\",\"public, max-age=31536000, immutable\"]],\"unset\":[]},{\"pattern\":\"^/inspector/.*$\",\"set\":[[\"cache-control\",\"public, max-age=3600\"]],\"unset\":[]}]"
+        }
+      ],
+      "outbound": "deny",
+      "modules": [
+        {
+          "name": "kitesurf/front.js",
+          "dist": "facade/dist/kitesurf/front.js",
+          "source": "facade/dist/kitesurf/front.js",
+          "sourceSha256": "8f06f24160377894f4da440cfcca8f9125872db85cdaf45da0ab4be403a4490b",
+          "sha256": "8f06f24160377894f4da440cfcca8f9125872db85cdaf45da0ab4be403a4490b"
+        }
+      ]
+    },
+    "facade-browser": {
+      "entrypoint": "BrowserBinding",
+      "needsBindingBackend": false,
+      "mainModule": "facade/facade-browser.js",
+      "cpuMs": 1000,
+      "memoryMb": 128,
+      "subRequests": 8,
+      "bindings": [
+        {
+          "type": "service",
+          "name": "ENGINE",
+          "service": "facade-kitesurf-front"
+        },
+        {
+          "type": "json",
+          "name": "BROWSER_LIMITS",
+          "value": "{\"maxConcurrentSessions\":4,\"maxSessionMs\":900000,\"maxKeepAliveMs\":600000,\"pendingTtlMs\":60000,\"historyCap\":100}"
+        }
+      ],
+      "outbound": "deny",
+      "modules": [
+        {
+          "name": "facade/browser-core.js",
+          "dist": "facade/dist/facade/browser-core.js",
+          "source": "facade/browser-core.ts",
+          "sourceSha256": "ab994dd2113eef241ac1cb7ec9c5a2d2b6ff2e18580c94de05b3590b646b57c7",
+          "sha256": "feec7c536455383409fc6c12c16a4e57e9cdd73aa93e5cd7bebc917f002c8855"
+        },
+        {
+          "name": "facade/facade-browser.js",
+          "dist": "facade/dist/facade/facade-browser.js",
+          "source": "facade/facade-browser.ts",
+          "sourceSha256": "675fd1e7293867894aa5f99eac561e3a2b28df2f15437f22cfc7fa5143e9a51e",
+          "sha256": "369156f55b81613f62e510e2ec3da5884078672e535aaf4754752db559c250dc"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    }
+  },
+  "diskServices": [
+    {
+      "serviceName": "facade-kitesurf-public",
+      "path": "kitesurf-public"
+    }
+  ]
+}

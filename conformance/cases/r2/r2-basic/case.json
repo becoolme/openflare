@@ -1,0 +1,258 @@
+{
+  "schemaVersion": 1,
+  "id": "r2-basic",
+  "binding": "r2",
+  "title": "R2 put/get/head/delete/list, range reads, conditional ops, list delimiter",
+  "requiresWorkerd": true,
+  "evidence": [
+    "https://developers.cloudflare.com/r2/api/workers/workers-api-reference/ (R2Bucket head/get/put/delete/list; miss -> null; put precondition failure -> null; onlyIf as R2Conditional or Headers; range; list shape)",
+    "of-provider/tests/r2_memory.rs (wildcard/strong etag precondition semantics, 32-char md5 etag + quoted httpEtag)"
+  ],
+  "steps": [
+    {
+      "name": "put o1",
+      "request": {
+        "method": "PUT",
+        "path": "/put?key=o1",
+        "headers": {
+          "content-type": "application/octet-stream"
+        },
+        "body": "hello-r2"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "meta": {
+            "key": "o1",
+            "size": 8,
+            "etagLen": 32,
+            "customMetadata": {
+              "m": "v"
+            },
+            "contentType": "text/plain",
+            "versionNonEmpty": true,
+            "httpEtagOk": true
+          }
+        }
+      },
+      "id": "s01-put-o1"
+    },
+    {
+      "name": "get o1",
+      "request": {
+        "path": "/get?key=o1"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "hit": true,
+          "text": "hello-r2",
+          "meta": {
+            "key": "o1",
+            "size": 8
+          }
+        }
+      },
+      "id": "s02-get-o1"
+    },
+    {
+      "name": "head o1",
+      "request": {
+        "path": "/head?key=o1"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "meta": {
+            "key": "o1",
+            "size": 8,
+            "etagLen": 32
+          }
+        }
+      },
+      "id": "s03-head-o1"
+    },
+    {
+      "name": "get missing \u2192 null",
+      "request": {
+        "path": "/get?key=nope"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "hit": false
+        }
+      },
+      "id": "s04-get-missing-null"
+    },
+    {
+      "name": "head missing \u2192 null",
+      "request": {
+        "path": "/head?key=nope"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "meta": null
+        }
+      },
+      "id": "s05-head-missing-null"
+    },
+    {
+      "name": "range read offset=6 length=2",
+      "request": {
+        "path": "/range?key=o1&offset=6&length=2"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "hit": true,
+          "text": "r2",
+          "range": {
+            "offset": 6,
+            "length": 2
+          }
+        }
+      },
+      "id": "s06-range-read-offset-6-length-2"
+    },
+    {
+      "name": "conditional put (if-not-exists) on missing \u2192 written",
+      "request": {
+        "path": "/put-cond?key=cond&mode=if-not-exists"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "written": true
+        }
+      },
+      "id": "s07-conditional-put-if-not-exists-on-missing"
+    },
+    {
+      "name": "conditional put (if-not-exists) on existing \u2192 rejected",
+      "request": {
+        "path": "/put-cond?key=cond&mode=if-not-exists"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "written": false
+        }
+      },
+      "id": "s08-conditional-put-if-not-exists-on-existin"
+    },
+    {
+      "name": "conditional put (if-exists) on existing \u2192 written",
+      "request": {
+        "path": "/put-cond?key=cond&mode=if-exists"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "written": true
+        }
+      },
+      "id": "s09-conditional-put-if-exists-on-existing-wr"
+    },
+    {
+      "name": "conditional put (if-exists) on missing \u2192 rejected",
+      "request": {
+        "path": "/put-cond?key=missing&mode=if-exists"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "written": false
+        }
+      },
+      "id": "s10-conditional-put-if-exists-on-missing-rej"
+    },
+    {
+      "name": "delete cond",
+      "request": {
+        "method": "POST",
+        "path": "/delete",
+        "json": {
+          "keys": [
+            "cond"
+          ]
+        }
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true
+        }
+      },
+      "id": "s11-delete-cond"
+    },
+    {
+      "name": "seed dir/b1 + dir/sub/c1",
+      "request": {
+        "method": "PUT",
+        "path": "/put?key=dir/b1",
+        "body": "x"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "meta": {
+            "key": "dir/b1"
+          }
+        }
+      },
+      "id": "s12-seed-dir-b1-dir-sub-c1"
+    },
+    {
+      "name": "seed dir/sub/c1",
+      "request": {
+        "method": "PUT",
+        "path": "/put?key=dir/sub/c1",
+        "body": "y"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "meta": {
+            "key": "dir/sub/c1"
+          }
+        }
+      },
+      "id": "s13-seed-dir-sub-c1"
+    },
+    {
+      "name": "list prefix=dir/",
+      "request": {
+        "path": "/list?prefix=dir/"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "names": [
+            "dir/b1",
+            "dir/sub/c1"
+          ],
+          "truncated": false
+        }
+      },
+      "id": "s14-list-prefix-dir"
+    },
+    {
+      "name": "list delimiter folds subdir",
+      "request": {
+        "path": "/list?prefix=&delimiter=/"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "delimitedPrefixes": [
+            "dir/"
+          ],
+          "truncated": false
+        }
+      },
+      "id": "s15-list-delimiter-folds-subdir"
+    }
+  ]
+}

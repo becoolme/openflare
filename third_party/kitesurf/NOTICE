@@ -1,0 +1,130 @@
+kitesurf
+Copyright (c) 2026 Cloudflare, Inc.
+
+This file covers the vendored kitesurf build artifacts redistributed by
+OpenFlare: the engine payload under facade/dist/kitesurf/engine/, the
+front worker facade/dist/kitesurf/front.js and the public asset tree
+facade/kitesurf-public/. Each component keeps its license text in the
+location named below. Texts under licenses/ are reproduced verbatim from
+the pinned upstream commit (see UPSTREAM.md and VERSION).
+
+Fonts
+  - Noto Sans, Noto Serif, Noto Sans Mono, and script-specific Noto faces in
+    facade/kitesurf-public/fonts/, including their shaping-only derivatives,
+    except for Noto Color Emoji, Noto Sans SC, Noto Sans CJK JP and TC, and
+    Noto Sans KR below. The OpenType name records identify The Noto Project
+    Authors: 2022 for most faces, 2024 for Hebrew, and 2025 for Bengali. The
+    family repositories recorded in those name tables are:
+    https://github.com/notofonts/latin-greek-cyrillic,
+    https://github.com/notofonts/arabic, https://github.com/notofonts/armenian,
+    https://github.com/notofonts/bengali, https://github.com/notofonts/devanagari,
+    https://github.com/notofonts/ethiopic, https://github.com/notofonts/georgian,
+    https://github.com/notofonts/gujarati, https://github.com/notofonts/gurmukhi,
+    https://github.com/notofonts/hebrew, https://github.com/notofonts/kannada,
+    https://github.com/notofonts/khmer, https://github.com/notofonts/lao,
+    https://github.com/notofonts/malayalam, https://github.com/notofonts/math,
+    https://github.com/notofonts/myanmar, https://github.com/notofonts/sinhala,
+    https://github.com/notofonts/symbols, https://github.com/notofonts/tamil,
+    https://github.com/notofonts/telugu, and https://github.com/notofonts/thai.
+    Seventeen script faces are byte-identical to the hinted TTFs in
+    https://github.com/notofonts/notofonts.github.io at commit
+    5c3913063bb189df4edc94b766584dfb4c04a187 (fonts/NotoSans<Script>/hinted/ttf/).
+    Noto Sans, Noto Sans Italic, Noto Serif, and Noto Sans Mono are the
+    google/fonts ofl/ variable fonts with the wdth axis pinned to 100 and glyph
+    names removed. Noto Sans Devanagari and Noto Sans Symbols2 match upstream
+    by version only; their exact source build is not recorded. Noto Sans Math
+    (NotoSansMath.ttf and NotoSansMath.shaping.otf) is the hinted TTF from the
+    NotoSansMath-v3.000 release of https://github.com/notofonts/math and its
+    shaping-only derivative; its name record says Copyright 2022 Google LLC.
+    SIL Open Font License 1.1, see
+    facade/kitesurf-public/fonts/NotoSansMath-OFL.txt for Noto Sans Math and
+    facade/kitesurf-public/fonts/OFL.txt for the rest.
+  - Noto Color Emoji
+    (facade/kitesurf-public/fonts/noto-color-emoji.woff2 and
+    facade/kitesurf-public/fonts/noto-color-emoji.shaping.otf)
+    Source: https://github.com/googlefonts/noto-emoji
+    Upstream OFL text: https://github.com/googlefonts/noto-emoji/blob/main/LICENSE
+    Copyright 2013 Google LLC in the upstream OFL text. The stored font's
+    OpenType name record says Copyright 2022 Google Inc. The WOFF2 is the
+    upstream asset with its SVG table removed during upstream packaging; the
+    shaping OTF is a derived asset. SIL Open Font License 1.1, see
+    licenses/OFL-1.1-Noto-Color-Emoji.txt
+  - Noto Sans SC CJK
+    (facade/kitesurf-public/fonts/NotoSansCJKsc-Regular.woff2 and
+    facade/kitesurf-public/fonts/NotoSansCJKsc-Regular.shaping.otf)
+    The shaping OTF's OpenType name record identifies Noto Sans SC
+    version 2.004;GOOG;NotoSansSC-Regular;ADOBE, copyright metadata
+    (c) 2014-2021 Adobe (http://www.adobe.com/), and OFL 1.1. The WOFF2 is a
+    lossless conversion of Sans/SubsetOTF/SC/NotoSansSC-Regular.otf from
+    https://github.com/notofonts/noto-cjk tag Sans2.004 (commit
+    523d033d6cb47f4a80c58a35753646f5c3608a78). The full OFL text,
+    including Adobe's Reserved Font Name notice, is in
+    licenses/OFL-1.1-Noto-SC.txt; upstream license source:
+    https://github.com/google/fonts/blob/main/ofl/notosanssc/OFL.txt
+  - Noto Sans CJK JP and TC
+    (facade/kitesurf-public/fonts/NotoSansCJKjp-Regular.woff2,
+    facade/kitesurf-public/fonts/NotoSansCJKjp-Regular.shaping.otf,
+    facade/kitesurf-public/fonts/NotoSansCJKtc-Regular.woff2 and
+    facade/kitesurf-public/fonts/NotoSansCJKtc-Regular.shaping.otf)
+    The OpenType name records identify Noto Sans JP and Noto Sans TC version
+    2.004;GOOG;NotoSans<JP|TC>-Regular;ADOBE, copyright metadata
+    (c) 2014-2021 Adobe (http://www.adobe.com/), and OFL 1.1. They are the
+    Sans/SubsetOTF regional Regular faces of https://github.com/notofonts/noto-cjk
+    as WOFF2; the shaping OTFs are derived assets. The OFL text, including
+    Adobe's Reserved Font Name notice, is the same as licenses/OFL-1.1-Noto-SC.txt.
+  - Noto Sans KR (facade/kitesurf-public/fonts/NotoSansKR.ttf and
+    facade/kitesurf-public/fonts/NotoSansKR.shaping.otf)
+    Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name
+    'Source'. Noto Sans KR from https://github.com/google/fonts (ofl/notosanskr),
+    subset to the Hangul blocks and instanced to wght 400-900.
+    SIL Open Font License 1.1, see
+    facade/kitesurf-public/fonts/NotoSansKR-OFL.txt
+  - Inter (facade/kitesurf-public/fonts/inter-latin-variable.woff2,
+    InterVariable.ttf and InterVariable-Italic.ttf)
+    Copyright (c) 2016 The Inter Project Authors
+    SIL Open Font License 1.1, see facade/kitesurf-public/fonts/Inter-OFL.txt
+  - Arimo and Tinos (facade/kitesurf-public/fonts/Arimo.ttf,
+    facade/kitesurf-public/fonts/Arimo-Italic.ttf,
+    facade/kitesurf-public/fonts/Tinos-Regular.ttf,
+    facade/kitesurf-public/fonts/Tinos-Bold.ttf and
+    facade/kitesurf-public/fonts/Tinos-Italic.ttf)
+    Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo)
+    and The Tinos Project Authors (https://github.com/googlefonts/tinos) in the
+    upstream OFL texts. The Arimo OpenType name records say Copyright 2020.
+    SIL Open Font License 1.1, see facade/kitesurf-public/fonts/Arimo-OFL.txt
+    and facade/kitesurf-public/fonts/Tinos-OFL.txt
+  - Gelasio (facade/kitesurf-public/fonts/Gelasio.ttf and Gelasio-Italic.ttf)
+    Copyright 2022 The Gelasio Project Authors (https://github.com/SorkinType/Gelasio)
+    The hhea and OS/2 vertical metrics are changed to match Georgia's.
+    SIL Open Font License 1.1, see facade/kitesurf-public/fonts/Gelasio-OFL.txt
+  - The shaping-only derivatives (*.shaping.otf) of the faces above.
+
+Public Suffix List
+  - The public-suffix-list data module in facade/dist/kitesurf/engine/ is a
+    byte-for-byte snapshot of
+    https://publicsuffix.org/list/public_suffix_list.dat, version
+    2026-11-09_13-00-17_UTC (commit
+    ab73a956765706dc3f42dbac5c7e48df2297e1ac). It contains the ICANN and
+    PRIVATE sections, is bundled unmodified as a text module, and is parsed at
+    runtime by kitesurf. The list is licensed under the Mozilla Public License
+    2.0; see licenses/MPL-2.0-PSL.txt.
+
+WPT-derived corner-shape contours
+  - Kitesurf's painting Wasm includes a Rust adaptation of WPT's
+    css/css-borders/corner-shape/resources/render-corner-shape.js.
+    Copyright web-platform-tests contributors; 3-Clause BSD.
+    Source: https://github.com/web-platform-tests/wpt/blob/6efb1b12b95725c026cb1f5a451138345cfca937/css/css-borders/corner-shape/resources/render-corner-shape.js
+    See licenses/BSD-3-Clause-WPT.txt. The adaptation is compiled into
+    Kitesurf's painting Wasm; retain this notice with that distribution.
+
+JPEG encoder
+  - jpeg-encoder 0.7.0, compiled into the scene host WebAssembly module
+    (facade/kitesurf-public/rbi/scene_host.wasm; crates.io package; source:
+    https://github.com/vstroebel/jpeg-encoder; pinned source:
+    https://docs.rs/crate/jpeg-encoder/0.7.0/source/src/fdct.rs). The crate is
+    licensed (MIT OR Apache-2.0) AND IJG; the Apache 2.0 text is in LICENSE,
+    the MIT text is in licenses/MIT-jpeg-encoder-0.7.0.txt; IJG terms are in
+    licenses/IJG-jpeg-encoder-0.7.0.txt. The IJG-derived FDCT code includes
+    Copyright (C) 1991-2020 Thomas G. Lane and Guido Vollbeding, with
+    libjpeg-turbo modifications Copyright (C) 2015, 2020 D. R. Commander.
+    This software is based in part on the work of the Independent JPEG Group.

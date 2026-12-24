@@ -1,0 +1,15 @@
+{
+  "result": {
+    "backupKept": true,
+    "epoch": 2,
+    "fencedEpoch": 4,
+    "manifest": "do/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/2/snap-1234567890.json",
+    "replacedVersion": "v-old",
+    "resumedEpoch": 5,
+    "seq": 1234567890,
+    "version": "v-new",
+    "writesLostMs": 1234
+  },
+  "seq": 13,
+  "status": "DONE"
+}

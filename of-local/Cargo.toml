@@ -1,0 +1,40 @@
+[package]
+name = "of-local"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone-mode control plane for the OpenFlare Workers runtime — local signed-desired production, bundle packing, file-backed state (T16)"
+license = "MIT"
+
+[dependencies]
+of-config = { path = "../of-config" }
+of-metrics = { path = "../of-metrics" }
+of-securefs = { path = "../of-securefs" }
+of-sql = { path = "../of-sql" }
+snapshot-protocol = { path = "../snapshot-protocol" }
+cell-controller = { path = "../cell-controller" }
+of-provider = { path = "../of-provider" }
+base64 = "0.23"
+chrono = "0.4"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sha2 = "0.11"
+axum = { version = "0.8", features = ["json"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tower = "0.5"
+subtle = "2"
+tar = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ring = "0.17"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }

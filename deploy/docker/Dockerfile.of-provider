@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+# of-provider — KV/R2/PG binding data plane. Pure Rust + TLS to Kvrocks/S3/gateway; no workerd.
+# debian-slim over distroless: same support contract as of-host —
+# read-only root in manifests; writable state is the mounted /data only.
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+WORKDIR /build
+COPY . .
+RUN set -eux; \
+    cargo build --release --locked -p of-provider --bin of-provider; \
+    install -D -m 0755 target/release/of-provider /out/of-provider
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+ARG OF_UID=10001
+ARG OF_GID=10001
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --system --gid "${OF_GID}" of; \
+    useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
+    install -d -o of -g of -m 0700 /data /tmp
+COPY --from=builder /out/of-provider /usr/local/bin/of-provider
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+USER of
+WORKDIR /data
+VOLUME ["/data"]
+CMD ["/usr/local/bin/of-provider", "/etc/of/of-provider.toml"]
