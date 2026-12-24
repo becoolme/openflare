@@ -2,11 +2,14 @@
 
 - Upstream: <https://github.com/cloudflare/kitesurf>
 - Pinned commit: `0affe70c9202b80396e3c5bf147018cb760af633` (see `VERSION`)
-- License: Apache-2.0 (`LICENSE` and `NOTICE` copied verbatim)
+- License: Apache-2.0 (`LICENSE` copied verbatim; `NOTICE` is upstream's
+  notice trimmed to the artifacts that are actually shipped)
 - Scope: the **built** engine worker payload (`packages/engine/dist`),
   the Docker front worker (`docker/front.js`) and the static `public/`
   tree. The TypeScript sources, Bazel build graph and test corpus are
   NOT vendored — the payload is a build artifact, pinned like workerd.
+- `licenses/` is copied verbatim from the same upstream commit so the
+  license texts referenced by `NOTICE` ship with the vendored payload.
 
 ## Where the payload lives
 
@@ -30,6 +33,7 @@ git clone https://github.com/cloudflare/kitesurf && cd kitesurf
 git checkout $(cat VERSION)
 pnpm install && pnpm run build        # bazel; needs ~30 min + rustup
 # payload := packages/engine/dist/*, docker/front.js, packages/engine/public/*
+# licenses := licenses/*
 ```
 
 ## Local deviations from the upstream Docker wiring

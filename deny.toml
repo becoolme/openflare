@@ -59,8 +59,8 @@ deny = [
 # diagnostics.
 unused-allowed-license = "allow"
 # publish = false helper crates (xtask and of-bundler) are internal build
-# tooling and do not carry package licence metadata.
-private = { ignore = true }
+# tooling; they still declare their MIT licence metadata so the license scan
+# covers them like every other workspace member.
 allow = [
   "Apache-2.0",
   "BSD-2-Clause",
