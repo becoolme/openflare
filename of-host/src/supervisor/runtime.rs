@@ -571,9 +571,10 @@ impl TenantRuntime {
 
     /// Whether a cold-start request for this tenant should fail fast
     /// instead of waiting in the ingress hold. True when no launch is
-    /// progressing toward serving: an assembly or launch failure is
-    /// recorded while starting, or the tenant is backing off / down
-    /// (`Crashed`, `CircuitOpen`, `Draining`, `Stopped`).
+    /// progressing toward serving: a fatal assembly/launch failure is
+    /// recorded while starting (a degraded listener bind is not fatal),
+    /// the tenant is backing off, or it is down (`Crashed`,
+    /// `CircuitOpen`, `Draining`, `Stopped`).
     pub fn cold_start_failing(&self) -> bool {
         match self.state() {
             TenantState::Crashed
