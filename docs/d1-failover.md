@@ -1,7 +1,7 @@
 # D1 failover: staged design
 
-Status: stages 1–3 implemented (manual promotion, provider routing, opt-in
-automatic failover).
+Status: stages 1–4 implemented (manual promotion, provider routing, opt-in
+automatic failover, object-store writer takeover).
 
 ## Goal
 
@@ -17,7 +17,9 @@ to the new writer.
   decision. A disconnected writer cannot commit because its publish CAS fails.
 - A promoted writer starts from the newest follower generation whose manifest
   chain was verified, and publishes a baseline snapshot before accepting
-  writes.
+  writes. A writer takeover without a follower starts from the newest verified
+  object-store snapshot plus its segment tail and follows the same baseline
+  rule.
 - Failover is explicit until quorum/liveness is well understood. Automatic
   promotion must be opt-in per cell.
 
@@ -51,11 +53,42 @@ to the new writer.
      which republishes the signed desired document.
    - `cooldown_secs` bounds retries; a failed promotion never reports and never
      blocks on a hung endpoint.
+4. **Object-store writer takeover — implemented**
+   - `of-sql takeover --config writer.toml --database <id> --expect-epoch N`
+     needs no follower. It downloads the newest manifest snapshot and segment
+     tail from `[persistence]`, verifies object hashes, chain continuity and
+     SQLite integrity, publishes that image as the epoch `N+1` baseline, CASes
+     the manifest and adopts it as the local writer image.
+   - The takeover fails closed if the manifest epoch is not `N`. If a
+     concurrent commit moves the object-store head while the image is being
+     rebuilt, the final CAS fails instead of rolling acknowledged state back.
+     A stale `--expect-epoch` is refused before any object-store or local
+     writer change.
+   - Like promotion, a crash between the manifest CAS and local adoption is
+     resumable: rerun the same command and the manifest's promotion marker
+     lets it finish adoption without taking another epoch.
+   - The offline command takes the same writer flock as `of-sql serve` and
+     refuses to replace an image a local writer still has open. After adoption
+     it releases the new lease, like promotion, so a separate `of-sql serve`
+     process can claim it.
+   - The writer service exposes the same operation as authenticated
+     `POST /internal/dbs/{id}/takeover` plus a polling status route. A cell
+     `TAKEOVER` D1 op starts that job on its local of-sql endpoint, waits for
+     completion and returns `epoch/lsn`; the control plane can then publish
+     that epoch with `writerAddr`, as it does after promotion. Cell outcomes
+     are counted by `of_cell_d1_takeover_total{outcome=...}`.
+   - RPO: because every acknowledged writer commit is uploaded before the
+     writer acknowledges it, takeover from the object-store head preserves all
+     acknowledged writes. Only writes that were in flight and never
+     acknowledged can be absent (assuming the configured object store preserves
+     committed objects). This is stronger than asynchronous-follower failover,
+     where acknowledged writes not yet pulled by the follower can be lost.
 
 ## Non-goals
 
 Strongly consistent multi-replica D1, read-your-writes across replicas, and
-zero-RPO failover. The current follower is asynchronous.
+zero-RPO follower promotion. The current follower is asynchronous; the
+object-store takeover path is the no-follower recovery path described above.
 
 ## Tests
 
@@ -65,3 +98,6 @@ zero-RPO failover. The current follower is asynchronous.
 - Provider writer-address override and replica fallback
   (`of-provider/src/d1.rs` unit tests).
 - Stale writer epoch rejected at the wire (`of-sql/src/wire.rs`).
+- Object-store takeover without a follower, snapshot+tail reconstruction,
+  stale expected epoch refusal, CAS/adoption resume and restart fencing
+  (`of-sql/tests/takeover_tests.rs`).

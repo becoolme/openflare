@@ -22,6 +22,8 @@ pub mod replica;
 pub mod security;
 pub mod seg;
 pub mod service;
+pub mod takeover;
+pub mod takeover_http;
 pub mod time_travel;
 pub mod timeline;
 pub mod wal;

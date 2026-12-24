@@ -4017,6 +4017,22 @@ impl EngineRegistry {
         Ok(state.engines.remove(&key))
     }
 
+    /// Writer takeover uses the same restore gate as time travel. The caller
+    /// must drain the returned evicted engine before adopting the object-store
+    /// image; while the gate is held no cold open can race the replacement.
+    pub fn begin_writer_takeover(
+        &self,
+        kind: crate::paths::ResourceKind,
+        database_id: &str,
+    ) -> Result<Option<Arc<RusqliteEngine>>, EngineError> {
+        self.begin_time_travel(kind, database_id)
+    }
+
+    /// Clear a writer-takeover gate on every outcome path.
+    pub fn end_writer_takeover(&self, kind: crate::paths::ResourceKind, database_id: &str) {
+        self.end_time_travel(kind, database_id);
+    }
+
     /// D1 time travel: clear the restoring gate. MUST be called on every outcome path after
     /// [`Self::begin_time_travel`] succeeded -- the next `get` cold-opens at the restored epoch.
     pub fn end_time_travel(&self, kind: crate::paths::ResourceKind, database_id: &str) {

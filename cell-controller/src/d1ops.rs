@@ -185,24 +185,31 @@ static PROMOTE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn is_d1_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "EXECUTE" | "MIGRATIONS_APPLY" | "DROP" | "PROMOTE" | "TIME_TRAVEL" | "EXPORT" | "IMPORT"
+        "EXECUTE"
+            | "MIGRATIONS_APPLY"
+            | "DROP"
+            | "PROMOTE"
+            | "TAKEOVER"
+            | "TIME_TRAVEL"
+            | "EXPORT"
+            | "IMPORT"
     )
 }
 
-/// Long-poll kinds (issue #880): TIME_TRAVEL polls the writer-side
-/// restore for up to 15 min and EXPORT/IMPORT poll the transfer job
-/// for up to 20 min. Run inline they freeze the serial ops loop and
+/// Long-poll kinds (issue #880): TAKEOVER/TIME_TRAVEL poll writer-side
+/// jobs for up to 15 min and EXPORT/IMPORT poll the transfer job for
+/// up to 20 min. Run inline they freeze the serial ops loop and
 /// expire every op queued behind them, so both channels spawn them
 /// (see [`D1LongOpTracker`]) instead of awaiting them in the loop.
 pub fn is_d1_long_kind(kind: &str) -> bool {
-    matches!(kind, "TIME_TRAVEL" | "EXPORT" | "IMPORT")
+    matches!(kind, "TAKEOVER" | "TIME_TRAVEL" | "EXPORT" | "IMPORT")
 }
 
 impl D1OpKind {
     pub fn is_long_poll(self) -> bool {
         matches!(
             self,
-            D1OpKind::TimeTravel | D1OpKind::Export | D1OpKind::Import
+            D1OpKind::Takeover | D1OpKind::TimeTravel | D1OpKind::Export | D1OpKind::Import
         )
     }
 }
@@ -314,6 +321,7 @@ impl D1Op {
             "MIGRATIONS_APPLY" => D1OpKind::MigrationsApply,
             "DROP" => D1OpKind::Drop,
             "PROMOTE" => D1OpKind::Promote,
+            "TAKEOVER" => D1OpKind::Takeover,
             "TIME_TRAVEL" => D1OpKind::TimeTravel,
             "EXPORT" => D1OpKind::Export,
             "IMPORT" => D1OpKind::Import,
@@ -342,6 +350,8 @@ pub enum D1OpKind {
     Drop,
     #[serde(rename = "PROMOTE")]
     Promote,
+    #[serde(rename = "TAKEOVER")]
+    Takeover,
     #[serde(rename = "TIME_TRAVEL")]
     TimeTravel,
     #[serde(rename = "EXPORT")]
@@ -397,7 +407,7 @@ const ACK_BODY_OVERHEAD_BYTES: usize = 16;
 const DATABASE_ID_LEN: usize = 26;
 
 /// Outcome of reading a response body under a hard byte cap.
-enum CappedBody {
+pub(crate) enum CappedBody {
     /// The whole body arrived within the cap.
     Complete(Vec<u8>),
     /// The body exceeds the cap and the read was aborted (issue #661).
@@ -415,7 +425,10 @@ enum CappedBody {
 /// A truthful Content-Length over the cap is refused before any body
 /// byte is read; a missing or lying one is still caught by the
 /// streaming bound, so memory stays at `cap` plus one chunk.
-async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<CappedBody, String> {
+pub(crate) async fn read_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<CappedBody, String> {
     let declared = resp.content_length();
     if let Some(len) = declared {
         if len > cap as u64 {
@@ -1007,6 +1020,28 @@ impl D1OpsExecutor {
                     }
                     Err(e) => {
                         crate::metrics::d1_promote("failed");
+                        fail(op, &e)
+                    }
+                }
+            }
+            D1OpKind::Takeover => {
+                let result = crate::d1takeover::takeover_db(
+                    &self.http,
+                    &self.endpoint,
+                    self.signer.as_ref(),
+                    self.timeout,
+                    &op.database_id,
+                    &op.payload,
+                    op.expires_at,
+                )
+                .await;
+                match result {
+                    Ok(v) => {
+                        crate::metrics::d1_takeover("ok");
+                        done(op, v)
+                    }
+                    Err(e) => {
+                        crate::metrics::d1_takeover("failed");
                         fail(op, &e)
                     }
                 }
@@ -2802,7 +2837,7 @@ mod tests {
 
     #[test]
     fn is_d1_kind_routes_the_d1_kinds() {
-        for k in ["EXECUTE", "MIGRATIONS_APPLY", "DROP", "PROMOTE"] {
+        for k in ["EXECUTE", "MIGRATIONS_APPLY", "DROP", "PROMOTE", "TAKEOVER"] {
             assert!(is_d1_kind(k), "{k}");
         }
         for k in ["WF_GET", "WF_CREATE", "execute", "", "DROP_TABLE"] {
