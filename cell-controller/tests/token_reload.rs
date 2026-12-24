@@ -37,6 +37,11 @@ async fn desired_fetch_uses_rewritten_token_without_restart() {
     let dir = tempfile::tempdir().unwrap();
     let token_path = dir.path().join("cell-token");
     std::fs::write(&token_path, "old-token\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let provider = FileTokenProvider::open(&token_path).unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::new()));
