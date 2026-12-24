@@ -829,6 +829,21 @@ impl SupervisorHost {
                 }
             }
         }
+        // Issue #1373: a class key declared in the current snapshot
+        // must not stay queued in the durable purge ledger from a
+        // previous incarnation's tombstone. Cancel before this
+        // converge's bounded drain runs.
+        if let Some(purge) = &self.deps.purge {
+            for (tenant_id, _worker_id, key) in &classes_present {
+                if purge.cancel(key) {
+                    tracing::info!(
+                        tenant = %tenant_id,
+                        class = %key,
+                        "cancelled queued DO object purge — class declared again in desired"
+                    );
+                }
+            }
+        }
         let mut per_tenant: std::collections::BTreeMap<String, Vec<DoDeletion>> =
             std::collections::BTreeMap::new();
         for d in &desired.deletions {

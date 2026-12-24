@@ -16,6 +16,10 @@
 //!   a foreign/live holder or an in-flight migration reservation skips
 //!   the entry (it stays queued; the owning pod drains it, and a
 //!   permanently-foreign record leaks objects — the safe direction).
+//! - A class key declared again cancels any pending ledger entry
+//!   for it (issue #1373): a re-created class can reuse the key and
+//!   write new snapshots/WAL under the same `do/{class_key}/`
+//!   prefix, which a stale purge must never destroy.
 //! - Idempotent: deleting a missing key is a no-op; a partially
 //!   deleted prefix resumes naturally.
 
@@ -67,6 +71,10 @@ pub struct DoPurge {
     store: Arc<dyn ObjectStore>,
     placement: Arc<crate::do_placement_store::ManifestDoPlacement>,
     inner: Mutex<BTreeMap<String, PurgeEntry>>,
+    /// Serializes whole `drain` passes against `cancel`: a cancel that
+    /// returns `true` must drop the entry before any drain can select
+    /// or delete it.
+    op_lock: Mutex<()>,
     /// Rotating drain cursor: the last class key the previous
     /// `drain` attempted. Selection resumes after it (wrapping to
     /// the head), so permanently skipped/failed entries at the
@@ -140,6 +148,7 @@ impl DoPurge {
             store,
             placement,
             inner: Mutex::new(entries),
+            op_lock: Mutex::new(()),
             drain_cursor: Mutex::new(None),
             now_ms,
         }
@@ -169,6 +178,31 @@ impl DoPurge {
         self.persist(&inner);
     }
 
+    /// Cancel a queued purge because the class key is declared again
+    /// (issue #1373). Returns `true` when an entry was removed and the
+    /// removal persisted. A live class must never be destroyed by a
+    /// stale ledger entry left from its previous incarnation.
+    pub fn cancel(&self, class_key: &str) -> bool {
+        // Fast path: the caller cancels every declared class on each
+        // apply/converge, so avoid waiting on an in-flight drain when
+        // there is nothing queued for this key.
+        if !self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(class_key)
+        {
+            return false;
+        }
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.remove(class_key).is_none() {
+            return false;
+        }
+        self.persist(&inner);
+        true
+    }
+
     /// Current pending-entry count — surfaced as a gauge by callers.
     pub fn pending(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -179,6 +213,7 @@ impl DoPurge {
     /// drop out durably; everything else stays queued for the next
     /// pass (converge tick, restart resume).
     pub fn drain(&self, max_entries: usize, max_keys: usize) -> PurgeDrain {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Rotating selection: resume after the previous drain's last
         // attempted key, wrapping to the head to fill the bound.
         // Without the cursor, `keys().take(max_entries)` would
@@ -424,6 +459,38 @@ mod tests {
                 "foreign-held {ch}… class must NOT be purged by this pod"
             );
         }
+    }
+
+    /// Issue #1373: a queued key that becomes declared again is
+    /// cancelled — the drain deletes no objects and the entry is
+    /// dropped durably.
+    #[test]
+    fn cancel_drops_queued_purge_without_deleting_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, plc, purge) = fixture(dir.path());
+        let obj = format!("do/{}/snap", key('d'));
+        of_objstore::block_on_store(store.put(&obj, b"live")).unwrap();
+        purge.queue("t1", "w1", &key('d'));
+        assert_eq!(purge.pending(), 1);
+        assert!(purge.cancel(&key('d')));
+        assert_eq!(purge.pending(), 0);
+        // Cancellation is durable across restart.
+        let purge2 = DoPurge::open(dir.path(), store.clone(), plc);
+        assert_eq!(purge2.pending(), 0);
+        let d = purge2.drain(32, 100);
+        assert_eq!(d.completed, 0);
+        assert_eq!(d.deleted, 0);
+        assert_eq!(d.pending, 0);
+        assert!(
+            of_objstore::block_on_store(store.get(&obj))
+                .unwrap()
+                .is_some(),
+            "declared class objects must survive the drain"
+        );
+        assert!(
+            !purge2.cancel(&key('d')),
+            "cancelling a missing entry is false"
+        );
     }
 
     #[test]
