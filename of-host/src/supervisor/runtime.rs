@@ -88,6 +88,8 @@ pub type InstallSwapHook = dyn Fn(&TenantRuntime) + Send + Sync;
 pub struct TenantRuntime {
     pub(super) tenant_id: String,
     state: AtomicU8,
+    /// Set while the actor waits out a retry backoff with no launch in flight.
+    backing_off: AtomicBool,
     pub(super) routing: ArcSwap<BTreeMap<String, Arc<EndpointSlot>>>,
     /// T37b: `workerId → sock-qconsumer-<id>` slot map (empty for
     /// workers without `queueConsumers`).
@@ -215,6 +217,10 @@ pub struct TenantRuntime {
     /// instead of on the next reload tick. Unset in unit tests / any
     /// host that does not publish routes.
     route_wake: std::sync::OnceLock<Arc<Notify>>,
+    /// Cold-start holds watch this to wake when the tenant's launch
+    /// state or failure diagnostics change, so a request held during a
+    /// healthy launch fails fast if that launch starts failing.
+    state_changed: Notify,
 }
 
 impl TenantRuntime {
@@ -223,6 +229,7 @@ impl TenantRuntime {
         Arc::new(Self {
             tenant_id: tenant_id.into(),
             state: AtomicU8::new(TenantState::Starting.as_u8()),
+            backing_off: AtomicBool::new(false),
             routing: ArcSwap::from_pointee(BTreeMap::new()),
             qconsumer_routing: ArcSwap::from_pointee(BTreeMap::new()),
             wfops_routing: ArcSwap::from_pointee(BTreeMap::new()),
@@ -258,6 +265,7 @@ impl TenantRuntime {
             gate_notify: Notify::new(),
             install_swap_hook: std::sync::Mutex::new(None),
             route_wake: std::sync::OnceLock::new(),
+            state_changed: Notify::new(),
         })
     }
 
@@ -536,7 +544,12 @@ impl TenantRuntime {
 
     /// Record/clear the assemble-failure reason (converger write side).
     pub fn set_assemble_error(&self, reason: Option<String>) {
-        self.assemble_error.store(reason.map(std::sync::Arc::new));
+        let prev = self
+            .assemble_error
+            .swap(reason.clone().map(std::sync::Arc::new));
+        if prev.as_deref().map(String::as_str) != reason.as_deref() {
+            self.notify_state_changed();
+        }
     }
 
     /// Sanitized stderr tail of the last launch failure, if any
@@ -548,7 +561,49 @@ impl TenantRuntime {
     /// Record/clear the launch-failure diagnostic (actor write side).
     /// Input is ALREADY sanitized + secret-redacted at capture.
     pub fn set_last_error(&self, detail: Option<String>) {
-        self.last_error.store(detail.map(std::sync::Arc::new));
+        let prev = self
+            .last_error
+            .swap(detail.clone().map(std::sync::Arc::new));
+        if prev.as_deref().map(String::as_str) != detail.as_deref() {
+            self.notify_state_changed();
+        }
+    }
+
+    /// Whether a cold-start request for this tenant should fail fast
+    /// instead of waiting in the ingress hold. True when no launch is
+    /// progressing toward serving: an assembly or launch failure is
+    /// recorded while starting, or the tenant is backing off / down
+    /// (`Crashed`, `CircuitOpen`, `Draining`, `Stopped`).
+    pub fn cold_start_failing(&self) -> bool {
+        match self.state() {
+            TenantState::Crashed
+            | TenantState::CircuitOpen
+            | TenantState::Draining
+            | TenantState::Stopped => true,
+            TenantState::Starting => {
+                let last_error_fatal = self.last_error.load().as_deref().is_some_and(|detail| {
+                    // Listener bind failures degrade the launch but do
+                    // not stop it from reaching Ready.
+                    !detail.starts_with("cache-bind:") && !detail.starts_with("ae-bind:")
+                });
+                self.assemble_error.load().is_some()
+                    || last_error_fatal
+                    || self.backing_off.load(Ordering::Acquire)
+            }
+            _ => false,
+        }
+    }
+
+    /// Wake cold-start holds re-evaluating this tenant's state.
+    pub(crate) fn notify_state_changed(&self) {
+        self.state_changed.notify_waiters();
+    }
+
+    /// Register a cold-start-hold wake for this tenant's state changes.
+    /// As with `switch_gate.cleared`, the caller MUST enable the future
+    /// before re-checking [`Self::cold_start_failing`].
+    pub(crate) fn state_changed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state_changed.notified()
     }
 
     /// Publish the serving fingerprint (actor write side, on install).
@@ -810,6 +865,12 @@ impl TenantRuntime {
         self.set_state(state);
     }
 
+    /// Test hook: stage the actor's launch-retry backoff flag.
+    #[doc(hidden)]
+    pub fn test_set_backing_off(&self, backing_off: bool) {
+        self.set_backing_off(backing_off);
+    }
+
     /// Hibernation commit: empty every route map (the actor already
     /// dropped `serving`). Actor write side.
     pub(crate) fn clear_routes(&self) {
@@ -846,6 +907,17 @@ impl TenantRuntime {
     }
 
     pub(super) fn set_state(&self, state: TenantState) {
-        self.state.store(state.as_u8(), Ordering::SeqCst);
+        let prev = TenantState::from_u8(self.state.swap(state.as_u8(), Ordering::SeqCst));
+        if prev != state {
+            self.notify_state_changed();
+        }
+    }
+
+    /// Actor-side: publish whether a launch retry backoff is armed.
+    pub(crate) fn set_backing_off(&self, backing_off: bool) {
+        let prev = self.backing_off.swap(backing_off, Ordering::AcqRel);
+        if prev != backing_off {
+            self.notify_state_changed();
+        }
     }
 }

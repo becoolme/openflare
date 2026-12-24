@@ -750,6 +750,13 @@ impl Actor {
         }
     }
 
+    /// Arm or clear the retry timer and publish the matching
+    /// cold-start-hold backing-off state.
+    pub(super) fn set_retry_at(&mut self, retry_at: Option<Instant>) {
+        self.retry_at = retry_at;
+        self.runtime.set_backing_off(retry_at.is_some());
+    }
+
     fn transit(&mut self, event: Transition) {
         match self.state.transition(event) {
             Ok(next) => self.set_state(next),

@@ -249,7 +249,7 @@ impl Actor {
                         class = %pair.1,
                         "do launch deferred: departing final snapshot still uploading from this class dir"
                     );
-                    self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                    self.set_retry_at(Some(Instant::now() + Duration::from_secs(1)));
                     return;
                 }
                 // Consume the serialized-switch carry — a leftover
@@ -571,7 +571,7 @@ impl Actor {
                         &leases,
                         pipe_cfg.concurrency,
                     );
-                    self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    self.set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
                     return;
                 }
                 if let Some((_, set)) = &degraded {

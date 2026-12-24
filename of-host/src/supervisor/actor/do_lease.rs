@@ -415,7 +415,7 @@ impl Actor {
             self.runtime.set_active_pid(0);
             self.runtime.stats.crashes.fetch_add(1, Ordering::Relaxed);
             self.transit(Transition::Crash);
-            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            self.set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
         }
     }
 

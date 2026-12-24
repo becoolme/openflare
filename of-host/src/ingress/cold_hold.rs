@@ -10,13 +10,19 @@
 //! - the hostname goes live: the request continues with the new table;
 //! - the hostname turns out to be unknown once a table is installed:
 //!   the usual definitive 404;
+//! - the owning tenant's launch is failing (assembly/launch failure
+//!   recorded, backing off, crashed, circuit open, draining or stopped):
+//!   fail fast with the retryable `host_starting` 503 instead of
+//!   waiting out the budget;
 //! - `ingress.coldStartHoldMs` runs out: the retryable `host_starting`
 //!   503, as before.
 //!
 //! Held requests are bounded per tenant by the switch-hold caps
 //! (`switchHoldMaxReqs` / `switchHoldMaxBytes`). A request that arrives
 //! before any table names its hostname has no tenant to charge and is
-//! counted in one shared "unattributed" bucket with the same caps.
+//! counted in one shared "unattributed" bucket with the same caps. Its
+//! hold budget is 1/12 of the configured budget, so junk Host values
+//! cannot occupy that shared bucket for the full cold-start wait.
 
 use super::{dev_catch_all_target, IngressError, IngressState};
 use crate::route::RouteTable;
@@ -32,6 +38,19 @@ use tokio::sync::Notify;
 const UNATTRIBUTED: &str = "";
 /// Metric label used for [`UNATTRIBUTED`].
 const UNATTRIBUTED_LABEL: &str = "_unattributed";
+/// Unattributed requests wait at most `coldStartHoldMs / 12` (5 s at
+/// the 60 s default) before the retryable 503.
+const UNATTRIBUTED_BUDGET_DIVISOR: u32 = 12;
+
+/// Hold budget for one request: the configured budget for a tenant
+/// attributed by a published table, a shorter one when unattributed.
+fn hold_budget(params: &ColdStartHoldParams, attributed: bool) -> Duration {
+    if attributed {
+        params.budget
+    } else {
+        params.budget / UNATTRIBUTED_BUDGET_DIVISOR
+    }
+}
 
 /// Bounds of the cold-start hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +203,16 @@ pub(super) async fn resolve_routes(
         Probe::Unknown => return Err(IngressError::UnknownHost),
         Probe::Starting(tenant) => tenant,
     };
+    if let Some(tenant_id) = tenant.as_deref() {
+        if state
+            .registry
+            .get(tenant_id)
+            .is_some_and(|rt| rt.cold_start_failing())
+        {
+            record_reject(tenant_id, "tenant_failing");
+            return Err(IngressError::HostStarting);
+        }
+    }
     let hold = &state.cold_hold;
     let params = hold.params();
     if params.budget.is_zero() {
@@ -195,7 +224,8 @@ pub(super) async fn resolve_routes(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let key = tenant.unwrap_or_else(|| UNATTRIBUTED.to_owned());
+    let attributed = tenant.is_some();
+    let key = tenant.clone().unwrap_or_else(|| UNATTRIBUTED.to_owned());
     let Some(_permit) = hold.admit(&key, declared_bytes, &params) else {
         record_reject(&key, "capacity");
         return Err(IngressError::HostStarting);
@@ -205,17 +235,43 @@ pub(super) async fn resolve_routes(
         &[("tenant", label(&key))],
         1.0,
     );
-    let deadline = tokio::time::Instant::now() + params.budget;
+    let deadline = tokio::time::Instant::now() + hold_budget(&params, attributed);
     loop {
-        let notified = hold.routes_changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        match probe(state, host) {
+        // Register and enable every wake BEFORE re-reading the table or
+        // runtime state so no publication, transition or failure can
+        // land between the check and the wait and be lost.
+        let routes_notified = hold.routes_changed.notified();
+        tokio::pin!(routes_notified);
+        routes_notified.as_mut().enable();
+        let current_tenant = match probe(state, host) {
             Probe::Ready(routes) => return Ok(routes),
             Probe::Unknown => return Err(IngressError::UnknownHost),
-            Probe::Starting(_) => {}
-        }
-        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            Probe::Starting(tenant) => tenant,
+        };
+        let observed = current_tenant.as_deref().or(tenant.as_deref());
+        let runtime = observed.and_then(|tenant_id| state.registry.get(tenant_id));
+        let timed_out = if let Some(rt) = runtime {
+            let state_notified = rt.state_changed_notified();
+            tokio::pin!(state_notified);
+            state_notified.as_mut().enable();
+            if rt.cold_start_failing() {
+                record_reject(&key, "tenant_failing");
+                return Err(IngressError::HostStarting);
+            }
+            tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    _ = &mut routes_notified => {}
+                    _ = &mut state_notified => {}
+                }
+            })
+            .await
+            .is_err()
+        } else {
+            tokio::time::timeout_at(deadline, &mut routes_notified)
+                .await
+                .is_err()
+        };
+        if timed_out {
             return match probe(state, host) {
                 Probe::Ready(routes) => Ok(routes),
                 Probe::Unknown => Err(IngressError::UnknownHost),

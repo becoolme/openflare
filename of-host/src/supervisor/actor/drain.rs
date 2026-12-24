@@ -416,7 +416,7 @@ impl Actor {
         }
         self.finish_wake_err(crate::hibernate::WakeError::Failed("tenant-draining"));
         self.desired_spec = None;
-        self.retry_at = None;
+        self.set_retry_at(None);
         self.cooldown_until = None;
         self.half_open = false;
         self.do_wait_since = None;

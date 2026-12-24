@@ -5,7 +5,8 @@ mod common;
 
 use common::*;
 use of_host::ingress::{ColdStartHoldParams, IngressState};
-use of_host::supervisor::TenantRegistry;
+use of_host::state::TenantState;
+use of_host::supervisor::{TenantRegistry, TenantRuntime};
 use snapshot_protocol::compute_desired::{ComputeDesired, RouteDesired};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,16 @@ fn state() -> Arc<IngressState> {
 }
 
 fn held_state(budget: Duration, max_reqs: usize) -> Arc<IngressState> {
+    held_state_with_registry(TenantRegistry::new(), budget, max_reqs)
+}
+
+fn held_state_with_registry(
+    registry: Arc<TenantRegistry>,
+    budget: Duration,
+    max_reqs: usize,
+) -> Arc<IngressState> {
     let state = IngressState::new(
-        TenantRegistry::new(),
+        registry,
         Duration::from_secs(5),
         Duration::from_millis(500),
         1024,
@@ -265,6 +274,146 @@ async fn cold_start_hold_is_bounded_per_tenant() {
         assert_eq!(status, 503, "{body}");
         assert_eq!(header(&headers, "x-of-error"), Some("tenant_unavailable"));
     }
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failing_tenant_fails_fast_with_host_starting() {
+    type Prepare = fn(&TenantRuntime);
+    let cases: [(&str, Prepare); 7] = [
+        ("launch_error", |rt| {
+            rt.set_last_error(Some("do-placement-unavailable".into()));
+        }),
+        ("assemble_error", |rt| {
+            rt.set_assemble_error(Some("bundle-unavailable".into()));
+        }),
+        ("backing_off", |rt| rt.test_set_backing_off(true)),
+        ("crashed", |rt| rt.test_set_state(TenantState::Crashed)),
+        ("draining", |rt| rt.test_set_state(TenantState::Draining)),
+        ("circuit_open", |rt| {
+            rt.test_set_state(TenantState::CircuitOpen)
+        }),
+        ("stopped", |rt| rt.test_set_state(TenantState::Stopped)),
+    ];
+    for (name, prepare) in cases {
+        let registry = TenantRegistry::new();
+        let rt = TenantRuntime::new("t1");
+        prepare(&rt);
+        registry.insert("t1".to_string(), rt);
+        let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+        let desired = desired();
+        state.publish_converged_routes(&desired, &desired, None, |_| false);
+        let ig = start_ingress(&state).await;
+
+        let started = Instant::now();
+        let headers = assert_error(ig.addr, "one.test", 503, "host_starting").await;
+        assert_eq!(header(&headers, "retry-after"), Some("1"), "{name}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{name}: failing tenant must not hold: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.cold_start_held(Some("t1")), 0, "{name}");
+        assert!(ig.stop().await, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_request_wakes_when_tenant_launch_fails() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+
+    let failed = Instant::now();
+    rt.set_last_error(Some("do-placement-unavailable".into()));
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("host_starting"));
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
+    assert!(failed.elapsed() < Duration::from_secs(2));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_request_wakes_when_tenant_circuit_opens() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+
+    let opened = Instant::now();
+    rt.test_set_state(TenantState::CircuitOpen);
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("host_starting"));
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
+    assert!(opened.elapsed() < Duration::from_secs(2));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unattributed_request_uses_a_shorter_hold() {
+    let budget = Duration::from_millis(1200);
+    let state = held_state(budget, 256);
+    let ig = start_ingress(&state).await;
+
+    let started = Instant::now();
+    let headers = assert_error(ig.addr, "unknown.test", 503, "host_starting").await;
+    let elapsed = started.elapsed();
+    assert_eq!(header(&headers, "retry-after"), Some("1"));
+    assert!(
+        elapsed >= Duration::from_millis(50) && elapsed < budget / 2,
+        "unattributed hold should be much shorter than the configured budget: {elapsed:?}"
+    );
+    assert_eq!(state.cold_start_held(None), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_starting_tenant_still_holds_until_route_is_live() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    // A degraded listener bind is not a launch failure; the tenant is
+    // still starting and its requests should keep waiting.
+    rt.set_last_error(Some("cache-bind: permission denied".into()));
+    let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let started = Instant::now();
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+
+    state.publish_converged_routes(&desired, &desired, None, |_| true);
+    let (status, headers, body) = held.await.unwrap();
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(header(&headers, "x-of-error"), Some("tenant_unavailable"));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
 
     assert!(ig.stop().await);
 }

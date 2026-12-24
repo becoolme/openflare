@@ -2001,8 +2001,10 @@ pub struct IngressConfig {
     /// Longest one request waits for its hostname while the host is
     /// starting (route table not installed yet, or the tenant's first
     /// generation not ready). 0 disables the hold (immediate retryable
-    /// `host_starting` 503). Range 0..=300000, default 60000; bounded
-    /// per tenant by `switchHoldMaxReqs` / `switchHoldMaxBytes`.
+    /// `host_starting` 503). Requests before the first table share one
+    /// unattributed bucket and use a shorter hold (1/12 of this budget).
+    /// Range 0..=300000, default 60000; bounded per tenant by
+    /// `switchHoldMaxReqs` / `switchHoldMaxBytes`.
     #[serde(default = "default_cold_start_hold_ms")]
     pub cold_start_hold_ms: u64,
     /// W4-r2: per-tenant bound on simultaneously held requests.
