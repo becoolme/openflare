@@ -114,13 +114,8 @@ export function renderBody({
     `  --upstream-version ${version} --check`,
     "```",
     "",
-    "Merge only after this PR's CI is green. If this PR has no checks (the workflow opens it with",
-    "`GITHUB_TOKEN`, which does not always trigger `pull_request` workflows), the pin workflow",
-    "dispatches `ci.yml` on the branch instead:",
-    "",
-    "```sh",
-    `gh workflow run ci.yml --ref chore/pin-workerd-${tag}`,
-    "```",
+    "The workflow opens this PR with a dedicated GitHub App installation token, so its normal",
+    "`pull_request` CI starts on its own. Merge only after that CI is green.",
     "",
   ].join("\n");
 }
