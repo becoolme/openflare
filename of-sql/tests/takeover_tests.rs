@@ -231,6 +231,87 @@ fn takeover_bootstraps_from_the_newest_snapshot_and_replays_its_tail() {
 }
 
 #[test]
+fn takeover_empty_database_advances_the_epoch_at_lsn_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let old = old_reg.get(D1, DB).unwrap();
+    assert_eq!(old.lease_epoch(), 1);
+
+    let new_root = tmp.path().join("writer-b");
+    let promoter = persister(store.clone(), clock.clone(), new_root.clone(), "takeover-b");
+    let out = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-empty")).unwrap();
+    assert_eq!(
+        (
+            out.writer.previous_epoch,
+            out.writer.previous_lsn,
+            out.writer.epoch,
+            out.writer.lsn
+        ),
+        (1, 0, 2, 0)
+    );
+    assert!(!out.writer.resumed);
+    let mut handle = out.writer.handle.clone();
+    promoter.release(DB, &mut handle, clock.now_ms()).unwrap();
+    drop(old);
+    drop(old_reg);
+
+    let new_reg = writer(store, clock, new_root, "writer-b");
+    let new = new_reg.get(D1, DB).unwrap();
+    write(&new, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&new, "INSERT INTO t VALUES (1)").unwrap();
+    assert_eq!(read_count(&new), 1);
+}
+
+#[test]
+fn takeover_preserves_an_adopted_lsn_zero_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old_root = tmp.path().join("writer-a");
+    // Start with a pre-persistence local database, then attach persistence so
+    // the existing content is adopted as the manifest's snapshot at lsn 0.
+    {
+        let plain = EngineRegistry::new(old_root.clone());
+        let e = plain.get(D1, DB).unwrap();
+        write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+        write(&e, "INSERT INTO t VALUES (42)").unwrap();
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(store.clone(), clock.clone(), old_root, "writer-a");
+    let old = old_reg.get(D1, DB).unwrap();
+    assert_eq!(old.lease_epoch(), 1);
+    let manifest = old_reg
+        .persister_for(D1)
+        .unwrap()
+        .read_manifest_doc(DB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.lsn, 0);
+    assert!(manifest.snapshot.is_some());
+
+    let new_root = tmp.path().join("writer-b");
+    let promoter = persister(store.clone(), clock.clone(), new_root.clone(), "takeover-b");
+    let out = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-adopted")).unwrap();
+    assert_eq!((out.writer.epoch, out.writer.lsn), (2, 0));
+    let mut handle = out.writer.handle.clone();
+    promoter.release(DB, &mut handle, clock.now_ms()).unwrap();
+    drop(old);
+    drop(old_reg);
+
+    let new_reg = writer(store, clock, new_root, "writer-b");
+    let new = new_reg.get(D1, DB).unwrap();
+    assert_eq!(read_count(&new), 1);
+    write(&new, "INSERT INTO t VALUES (43)").unwrap();
+    assert_eq!(read_count(&new), 2);
+}
+
+#[test]
 fn takeover_rejects_an_unadvanceable_expected_epoch_before_touching_the_store() {
     let tmp = tempfile::tempdir().unwrap();
     let mem = Arc::new(MemoryStore::new());

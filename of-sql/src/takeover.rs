@@ -30,8 +30,6 @@ pub enum TakeoverError {
     Tombstoned,
     #[error("expected epoch {expected} does not match manifest epoch {actual}")]
     UnexpectedEpoch { expected: u64, actual: u64 },
-    #[error("database has no committed state to take over")]
-    Empty,
     #[error("object-store materialization failed: {0}")]
     Materialize(#[from] FollowerError),
     #[error("takeover CAS/adoption failed: {0}")]
@@ -103,9 +101,6 @@ pub fn preflight(
             actual: manifest.epoch,
         });
     }
-    if manifest.lsn == 0 {
-        return Err(TakeoverError::Empty);
-    }
     Ok(())
 }
 
@@ -166,8 +161,8 @@ pub fn takeover_from_store(
         persister.clock().clone(),
     )?;
     let sync = follower.sync_once()?;
-    if sync.phase == FollowerPhase::Empty || sync.to_lsn == 0 {
-        return Err(TakeoverError::Empty);
+    if sync.phase == FollowerPhase::Empty {
+        return Err(TakeoverError::NoManifest);
     }
     let generation = follower
         .current_db_path()?

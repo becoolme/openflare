@@ -64,6 +64,10 @@ to the new writer.
      rebuilt, the final CAS fails instead of rolling acknowledged state back.
      A stale `--expect-epoch` is refused before any object-store or local
      writer change.
+   - Baseline-only databases are included: a newly created database at lsn 0
+     and a pre-persistence local image adopted as the lsn 0 snapshot both
+     rebuild without inventing a commit. The first write after takeover then
+     starts at lsn 1 under the serving writer's epoch.
    - Like promotion, a crash between the manifest CAS and local adoption is
      resumable: rerun the same command and the manifest's promotion marker
      lets it finish adoption without taking another epoch.

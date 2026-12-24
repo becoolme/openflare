@@ -15,7 +15,6 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -85,6 +84,16 @@ fn valid_takeover_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Kernel-random job id. A timestamp plus process-local counter can repeat
+/// after a restart; a stale poll must never be able to attach to a different
+/// takeover that happens to reuse the same id.
+fn new_takeover_id() -> std::io::Result<String> {
+    use std::io::Read;
+    let mut random = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(hex::encode(random))
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,15 +203,16 @@ async fn start_takeover(
         }
     };
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let takeover_id = format!(
-        "{:x}{:04x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
-        COUNTER.fetch_add(1, Ordering::Relaxed) % 0x10000
-    );
+    let takeover_id = match new_takeover_id() {
+        Ok(id) => id,
+        Err(e) => {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "OF_TAKEOVER_NO_ID",
+                &format!("takeover id randomness unavailable: {e}"),
+            )
+        }
+    };
     {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if jobs.len() >= STATUS_CAP {
@@ -323,7 +333,6 @@ fn outcome_json(db: &str, outcome: &TakeoverOutcome) -> serde_json::Value {
         "previousLsn": writer.previous_lsn,
         "epoch": writer.epoch,
         "lsn": writer.lsn,
-        "holder": writer.holder,
         "resumed": writer.resumed,
         "segmentsReplayed": outcome.segments_replayed,
         "bootstrapped": outcome.bootstrapped,

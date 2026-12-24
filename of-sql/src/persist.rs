@@ -1643,20 +1643,15 @@ impl Persister {
         expected_lsn: u64,
         generation: &Path,
     ) -> Result<PromotedWriter, PersistError> {
-        if expected_lsn == 0 {
-            return Err(PersistError::InvalidGeneration(
-                "an empty database cannot be promoted".into(),
-            ));
-        }
         let meta = std::fs::metadata(generation).map_err(|e| {
             PersistError::InvalidGeneration(format!(
                 "generation stat {}: {e}",
                 generation.display()
             ))
         })?;
-        if !meta.is_file() || meta.len() == 0 {
+        if !meta.is_file() || (expected_lsn != 0 && meta.len() == 0) {
             return Err(PersistError::InvalidGeneration(
-                "generation is not a non-empty regular file".into(),
+                "generation is not a valid regular file".into(),
             ));
         }
         if meta.len() > self.cfg.snapshot_max_bytes {
@@ -1728,7 +1723,12 @@ impl Persister {
                     expected_lsn,
                 });
             }
-            let owner = epoch_for_lsn(&m.chain, m.lsn);
+            let owner = (m.lsn == 0
+                && m.chain
+                    .iter()
+                    .any(|s| s.epoch == m.epoch && s.first_lsn == 1))
+            .then_some(m.epoch)
+            .or_else(|| epoch_for_lsn(&m.chain, m.lsn));
             if owner != Some(m.epoch) {
                 return Err(PersistError::InvalidGeneration(format!(
                     "manifest chain owner {owner:?} != epoch {}",

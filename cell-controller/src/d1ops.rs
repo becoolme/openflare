@@ -2846,6 +2846,12 @@ mod tests {
     }
 
     #[test]
+    fn takeover_uses_the_long_op_channel() {
+        assert!(is_d1_long_kind("TAKEOVER"));
+        assert!(D1OpKind::Takeover.is_long_poll());
+    }
+
+    #[test]
     fn promote_payload_is_strict_and_bounded() {
         let ok = promote_payload(&serde_json::json!({
             "expectedEpoch": 2,
