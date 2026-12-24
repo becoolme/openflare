@@ -1191,10 +1191,10 @@ mod tests {
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
                "schema":"of-container-registry-credential/v1","tenantId":"tenant:alpha",
                "registry":"ghcr.io","username":"builder","password":"registry-secret",
-               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":7},
+               "repositoryPrefix":"example/of-containers/","credentialRevision":7},
                "legacy":{"schema":"of-container-registry-credential/v1",
                "registry":"ghcr.io","username":"builder","password":"legacy-secret",
-               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":7}},
+               "repositoryPrefix":"example/of-containers/","credentialRevision":7}},
                "tenants":{"t":{"vars":{},"secrets":{}}}}"#,
         )
         .unwrap();
@@ -1208,7 +1208,7 @@ mod tests {
         assert_eq!(credential["tenantId"], "tenant:alpha");
         assert_eq!(credential["registry"], "ghcr.io");
         assert_eq!(credential["password"], "registry-secret");
-        assert_eq!(credential["repositoryPrefix"], "vibeploy/of-containers/");
+        assert_eq!(credential["repositoryPrefix"], "example/of-containers/");
         assert_eq!(credential["credentialRevision"], 7);
         assert!(doc["credentials"].get("legacy").is_none());
         let artifact =
@@ -1245,7 +1245,7 @@ mod tests {
         let bad_schema: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
                "schema":"wrong","registry":"ghcr.io","username":"u","password":"p",
-               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":1}},"tenants":{}}"#,
+               "repositoryPrefix":"example/of-containers/","credentialRevision":1}},"tenants":{}}"#,
         )
         .unwrap();
         assert!(bad_schema.validate().is_err());

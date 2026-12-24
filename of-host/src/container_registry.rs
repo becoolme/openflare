@@ -297,7 +297,7 @@ mod tests {
                     "registry": "ghcr.io",
                     "username": "builder",
                     "password": password,
-                    "repositoryPrefix": "vibeploy/of-containers/",
+                    "repositoryPrefix": "example/of-containers/",
                     "credentialRevision": 7,
                 }
             }
@@ -322,12 +322,12 @@ mod tests {
             .authorize_reference(
                 "tenant:alpha",
                 "platform-runtime-images",
-                &reference("vibeploy/of-containers/worker/source"),
+                &reference("example/of-containers/worker/source"),
             )
             .unwrap();
         for repo in [
             "other/of-containers/worker/source",
-            "vibeploy/of-containers-evil/worker/source",
+            "example/of-containers-evil/worker/source",
         ] {
             assert!(credentials
                 .authorize_reference("tenant:alpha", "platform-runtime-images", &reference(repo))
@@ -337,14 +337,14 @@ mod tests {
             .authorize_reference(
                 "tenant:alpha",
                 "missing",
-                &reference("vibeploy/of-containers/worker/source")
+                &reference("example/of-containers/worker/source")
             )
             .is_err());
         assert!(credentials
             .authorize_reference(
                 "tenant:beta",
                 "platform-runtime-images",
-                &reference("vibeploy/of-containers/worker/source")
+                &reference("example/of-containers/worker/source")
             )
             .is_err());
     }
@@ -360,7 +360,7 @@ mod tests {
                     "registry": "ghcr.io",
                     "username": "builder",
                     "password": "registry-secret",
-                    "repositoryPrefix": "vibeploy/of-containers/",
+                    "repositoryPrefix": "example/of-containers/",
                     "credentialRevision": 7,
                 }
             }
@@ -372,7 +372,7 @@ mod tests {
             .authorize_reference(
                 "tenant:alpha",
                 "platform-runtime-images",
-                &reference("vibeploy/of-containers/worker/source"),
+                &reference("example/of-containers/worker/source"),
             )
             .unwrap_err();
         assert!(error.contains("tenant scope"), "{error}");

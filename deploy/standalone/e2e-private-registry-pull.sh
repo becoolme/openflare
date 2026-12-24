@@ -101,7 +101,7 @@ printf '%s' "$REGISTRY_PASSWORD" | docker login "127.0.0.1:$REGISTRY_PORT" \
 
 step "push image into private repository"
 docker pull "$SOURCE_IMAGE" >/dev/null
-PRIVATE_REPO="127.0.0.1:$REGISTRY_PORT/vibeploy/of-containers/e2e/$TENANT/app"
+PRIVATE_REPO="127.0.0.1:$REGISTRY_PORT/example/of-containers/e2e/$TENANT/app"
 PRIVATE_TAG="$PRIVATE_REPO:immutable"
 docker tag "$SOURCE_IMAGE" "$PRIVATE_TAG"
 docker push "$PRIVATE_TAG" >/dev/null

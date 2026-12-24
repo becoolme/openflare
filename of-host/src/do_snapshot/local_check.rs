@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 /// Wall time `integrity_check` may take across all databases of one
 /// class dir. `quick_check` always runs to the end: it reads every
 /// b-tree page once and catches structural damage. `integrity_check`
-/// also looks up every row in every index, which on a cold multi-GB
-/// class took 76-94 s (opencounter, 2026-12-23) while the class, and
-/// before #1345 the whole tenant, stayed down. Same split as the
-/// snapshot commit check (`do_snapshot_check`).
+/// also looks up every row in every index, so a cold multi-GB class
+/// can take minutes. That delay can keep the class, and before #1345
+/// the whole tenant, unavailable. Same split as the snapshot commit
+/// check (`do_snapshot_check`).
 pub(super) const LOCAL_INTEGRITY_BUDGET: Duration = Duration::from_secs(5);
 
 pub(super) enum SqliteHealth {
