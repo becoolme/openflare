@@ -374,6 +374,10 @@ pub fn spawn_supervisor(
             .map(crate::hibernate::AutoState::new),
         sleep_until: None,
     };
+    // Issue #1373: a persisted purge ledger entry for a class the
+    // first-boot spec declares again must be cancelled before any
+    // drain can act on it.
+    actor.cancel_declared_purges();
     // Unlimited until an auto policy says otherwise.
     actor
         .runtime
