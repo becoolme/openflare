@@ -126,8 +126,8 @@ impl EpochFences {
     }
 
     fn record(&mut self, key: EpochFenceKey, epoch: u64) {
-        if self.max.contains_key(&key) {
-            self.max.insert(key, epoch);
+        if let Some(slot) = self.max.get_mut(&key) {
+            *slot = epoch;
             return;
         }
         while self.max.len() >= MAX_EPOCH_FENCES {
