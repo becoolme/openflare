@@ -351,7 +351,8 @@ with an unchanged worker version takes no pre-deploy snapshot.
 ### Restoring a pre-deploy snapshot
 
 The host exposes two authenticated operations on the loopback control listener
-(same trust model as `/v1/do/migrate`):
+(same trust model as `/v1/do/migrate`: the caller sends the host's control
+bearer token, read from `control-token` beside the desired envelope):
 
 `POST /v1/do/pre-deploy-snapshots` lists a class's active pinned pre-deploy
 snapshots:

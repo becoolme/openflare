@@ -151,6 +151,19 @@ pub fn tail_once(
     after: u64,
     limit: usize,
 ) -> Result<Option<TailResponse>, LocalError> {
+    tail_once_auth(base, None, worker_id, boot_id, after, limit)
+}
+
+/// [`tail_once`] with the of-host control bearer token (see
+/// [`crate::control_auth`]); `None` sends no `authorization` header.
+pub fn tail_once_auth(
+    base: &str,
+    token: Option<&str>,
+    worker_id: &str,
+    boot_id: Option<&str>,
+    after: u64,
+    limit: usize,
+) -> Result<Option<TailResponse>, LocalError> {
     let body = serde_json::json!({
         "workerId": worker_id,
         "bootId": boot_id,
@@ -163,8 +176,9 @@ pub fn tail_once(
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .map_err(|_| LocalError::Op("logs", "control listener".into()))?;
+    let auth = crate::control_auth::header_line(token);
     let req = format!(
-        "POST /v1/logs/tail HTTP/1.0\r\nhost: {base}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "POST /v1/logs/tail HTTP/1.0\r\nhost: {base}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{auth}\r\n{body}",
         body.len()
     );
     stream
@@ -476,6 +490,9 @@ pub struct LogsOpts {
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Test knob — bound the follow loop so it terminates.
     pub max_polls: Option<u64>,
+    /// of-host control token file, re-read on every poll (the host
+    /// may create it after the tail starts). `None` → no header.
+    pub token_file: Option<std::path::PathBuf>,
 }
 
 impl Default for LogsOpts {
@@ -489,6 +506,7 @@ impl Default for LogsOpts {
             poll: std::time::Duration::from_millis(800),
             stop: None,
             max_polls: None,
+            token_file: None,
         }
     }
 }
@@ -506,7 +524,13 @@ pub fn logs_run(
     let mut boot: Option<String> = None;
     let mut polls = 0u64;
     loop {
-        if let Some(resp) = tail_once(base, worker_id, boot.as_deref(), seq, 200)? {
+        let token = opts
+            .token_file
+            .as_deref()
+            .and_then(cell_controller::control_auth::read_token_file);
+        if let Some(resp) =
+            tail_once_auth(base, token.as_deref(), worker_id, boot.as_deref(), seq, 200)?
+        {
             seq = resp.next_seq;
             boot = Some(resp.boot_id);
             for rec in &resp.records {

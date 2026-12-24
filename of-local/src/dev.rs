@@ -531,6 +531,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         local.resolve_worker_id(&worker_name).ok().map(|wid| {
             start_log_tail(
                 ports.control.clone(),
+                crate::control_auth::token_path(&root),
                 wid,
                 !opts.no_color && !opts.test_mode,
                 opts.test_mode,
@@ -605,7 +606,13 @@ impl Drop for LogTailGuard {
 /// Stream the deployed worker's hub records (console.log, exceptions,
 /// platform codes) to stdout — read-only `/v1/logs/tail` polling, so
 /// the cell-controller drain keeps its own cursor.
-fn start_log_tail(base: String, worker_id: String, color: bool, json: bool) -> LogTailGuard {
+fn start_log_tail(
+    base: String,
+    token_file: PathBuf,
+    worker_id: String,
+    color: bool,
+    json: bool,
+) -> LogTailGuard {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = std::thread::spawn(move || {
@@ -615,6 +622,7 @@ fn start_log_tail(base: String, worker_id: String, color: bool, json: bool) -> L
             json,
             poll: Duration::from_millis(500),
             stop: Some(stop2),
+            token_file: Some(token_file),
             ..Default::default()
         };
         let _ = crate::logtail::logs_run(&mut std::io::stdout(), &base, &worker_id, &opts);

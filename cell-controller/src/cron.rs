@@ -34,6 +34,7 @@
 //! `snapshot-protocol` validates this same subset before dispatch.
 
 use crate::assign::{AssignedWorker, PodAssignment};
+use crate::control_auth::ControlAuth;
 use crate::lease::{LeaseOutcome, LeaseStore};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc, Weekday};
 use snapshot_protocol::compute_desired::ComputeDesired;
@@ -1094,6 +1095,7 @@ impl HttpCronInvoker {
         let resp = self
             .client
             .post(&url)
+            .control_auth(base)
             .header("x-of-cron-idempotency-key", trigger.idempotency_key())
             .json(&body)
             .send()

@@ -48,6 +48,7 @@ pub async fn cmd_logs(args: &[String]) -> Result<(), String> {
         level,
         since_ms: cutoff,
         color: false,
+        token_file: Some(crate::control_auth::token_path(root)),
         ..Default::default()
     };
     let mut out = std::io::stdout().lock();
