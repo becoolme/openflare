@@ -671,6 +671,10 @@ fn declare_all(r: &Registry) {
         "Background probes of left-out DO classes by outcome (recovered/failed/stale).",
     );
     r.declare_gauge(
+        "of_host_do_degrade_redegrade_streak",
+        "Consecutive recover-to-re-degrade cycles for left-out DO classes since the last stable full generation or new desired.",
+    );
+    r.declare_gauge(
         "of_host_do_lease_remaining_seconds",
         "Smallest remaining lease lifetime across held classes (seconds).",
     );
@@ -1273,6 +1277,15 @@ mod tests {
                 "{name} missing/wrong type in /metrics"
             );
         }
+    }
+
+    #[test]
+    fn do_degrade_redegrade_streak_series_is_exported() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_do_degrade_redegrade_streak gauge"),
+            "degrade re-degrade streak gauge missing/wrong type"
+        );
     }
 
     #[test]

@@ -199,6 +199,8 @@ impl Actor {
         self.runtime
             .set_excluded_workers(self.excluded.iter().cloned().collect());
         self.publish_degraded_do();
+        self.degrade_probe
+            .note_full_install(Instant::now(), self.degraded_do.is_empty());
         self.attributed.clear();
         self.runtime.set_attributed_workers(Vec::new());
         // #433 test seam: the new maps are live and the gate is closed,
