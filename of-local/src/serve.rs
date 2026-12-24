@@ -529,7 +529,7 @@ async fn cron_loop(root: &Path) {
             return std::future::pending::<()>().await;
         }
     };
-    crate::control_auth::register_for(root, &control);
+    crate::cli::control_auth::register_for(root, &control);
     let invoker = match cell_controller::cron::HttpCronInvoker::new(
         &[("local".to_string(), control)],
         // CR1: must exceed of-host's DISPATCH_TIMEOUT (30s) — a
@@ -672,7 +672,7 @@ async fn queue_dispatch_loop(root: &Path) {
             return std::future::pending::<()>().await;
         }
     };
-    crate::control_auth::register_for(root, &control);
+    crate::cli::control_auth::register_for(root, &control);
     let invoker = match cell_controller::queue_dispatch::HttpQueueInvoker::new(
         &[("local".to_string(), control)],
         Duration::from_secs(60),

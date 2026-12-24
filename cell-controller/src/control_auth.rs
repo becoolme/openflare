@@ -88,6 +88,11 @@ impl ControlAuth for reqwest::RequestBuilder {
     }
 }
 
+/// `POST {base}{path}` on `client` with the control token for `base`.
+pub fn post(client: &reqwest::Client, base: &str, path: &str) -> reqwest::RequestBuilder {
+    client.post(format!("{base}{path}")).control_auth(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

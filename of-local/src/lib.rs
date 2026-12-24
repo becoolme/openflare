@@ -41,7 +41,6 @@ mod bundle_spec;
 pub mod check;
 pub mod cli;
 pub mod cli_catalog;
-pub mod control_auth;
 pub mod custombuild;
 pub mod deploy_drift;
 mod desired;

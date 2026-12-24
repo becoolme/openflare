@@ -248,7 +248,7 @@ pub fn cmd_wfop(args: &[String]) -> Result<(), String> {
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
         .map_err(|e| e.to_string())?;
-    let auth = crate::control_auth::header_line(crate::control_auth::token(root).as_deref());
+    let auth = super::control_auth::header_line(super::control_auth::token(root).as_deref());
     let req = format!(
         "POST /v1/wfops HTTP/1.0\r\nhost: {base}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{auth}\r\n{body}",
         body.len()
@@ -493,7 +493,7 @@ pub fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(90)))
         .map_err(|e| e.to_string())?;
-    let auth = crate::control_auth::header_line(crate::control_auth::token(root).as_deref());
+    let auth = super::control_auth::header_line(super::control_auth::token(root).as_deref());
     let req = format!(
         "POST {path} HTTP/1.0\r\nhost: {base}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-of-do-migrate-key: {key}\r\n{auth}\r\n{body}",
         body.len()

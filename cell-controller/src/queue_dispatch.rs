@@ -41,7 +41,6 @@
 //! without the attempt budget the lease was meant to buy.
 
 use crate::assign::PodAssignment;
-use crate::control_auth::ControlAuth;
 use of_provider::d1::{SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER};
 use serde::Deserialize;
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired, QueueConsumerDesired};
@@ -632,10 +631,7 @@ impl QueueInvoker for HttpQueueInvoker {
         let Some(base) = self.pods.get(pod_id) else {
             return Err(DeliveryError::of("unassigned"));
         };
-        let resp = self
-            .client
-            .post(format!("{base}/v1/queue/dispatch"))
-            .control_auth(base)
+        let resp = crate::control_auth::post(&self.client, base, "/v1/queue/dispatch")
             .json(&serde_json::json!({
                 "tenantId": req.tenant_id,
                 "workerId": req.worker_id,

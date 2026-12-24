@@ -155,7 +155,7 @@ pub fn tail_once(
 }
 
 /// [`tail_once`] with the of-host control bearer token (see
-/// [`crate::control_auth`]); `None` sends no `authorization` header.
+/// [`crate::cli::control_auth`]); `None` sends no `authorization` header.
 pub fn tail_once_auth(
     base: &str,
     token: Option<&str>,
@@ -176,7 +176,7 @@ pub fn tail_once_auth(
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .map_err(|_| LocalError::Op("logs", "control listener".into()))?;
-    let auth = crate::control_auth::header_line(token);
+    let auth = crate::cli::control_auth::header_line(token);
     let req = format!(
         "POST /v1/logs/tail HTTP/1.0\r\nhost: {base}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{auth}\r\n{body}",
         body.len()
@@ -556,6 +556,53 @@ pub fn logs_run(
             return Ok(());
         }
         std::thread::sleep(opts.poll);
+    }
+}
+
+/// Owns the stdout log-tail thread — dropping the guard (end of
+/// `run_loop`, early failure, or session shutdown) sets the flag and
+/// joins the thread, so the tail never outlives the session.
+pub(crate) struct LogTailGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogTailGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Stream the deployed worker's hub records (console.log, exceptions,
+/// platform codes) to stdout — read-only `/v1/logs/tail` polling, so
+/// the cell-controller drain keeps its own cursor.
+pub(crate) fn start_log_tail(
+    base: String,
+    token_file: std::path::PathBuf,
+    worker_id: String,
+    color: bool,
+    json: bool,
+) -> LogTailGuard {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let opts = LogsOpts {
+            follow: true,
+            color,
+            json,
+            poll: std::time::Duration::from_millis(500),
+            stop: Some(stop2),
+            token_file: Some(token_file),
+            ..Default::default()
+        };
+        let _ = logs_run(&mut std::io::stdout(), &base, &worker_id, &opts);
+    });
+    LogTailGuard {
+        stop,
+        handle: Some(handle),
     }
 }
 
