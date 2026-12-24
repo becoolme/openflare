@@ -58,13 +58,6 @@ pub(super) struct DyingPending {
     pub(super) aborted_at: Instant,
 }
 
-/// MIG-9: an off-actor `workerd test` preflight in flight. `attempt`
-/// is the spec actually checked (possibly an exclusion-reduced
-/// rebuild); `desired` is the FULL desired spec — both stay parked on
-/// the actor while the check runs on a blocking-pool thread, then
-/// travel to the verdict handler so the launch proceeds on exactly
-/// the checked bytes. `cancel` group-kills + reaps the child when the
-/// actor abandons the check (stop/supersede/drain).
 /// Issue #1356: a launch attempt that finished its DO placement and
 /// restore work after releasing the host-wide launch permit, and is
 /// waiting for a fresh permit before spawning the process. Keeping
@@ -77,6 +70,13 @@ pub(super) struct PreparedLaunch {
     pub(super) degraded_spec: Option<Box<TenantLaunchSpec>>,
 }
 
+/// MIG-9: an off-actor `workerd test` preflight in flight. `attempt`
+/// is the spec actually checked (possibly an exclusion-reduced
+/// rebuild); `desired` is the FULL desired spec — both stay parked on
+/// the actor while the check runs on a blocking-pool thread, then
+/// travel to the verdict handler so the launch proceeds on exactly
+/// the checked bytes. `cancel` group-kills + reaps the child when the
+/// actor abandons the check (stop/supersede/drain).
 pub(super) struct PreflightCtx {
     pub(super) seq: u64,
     pub(super) attempt: Box<TenantLaunchSpec>,

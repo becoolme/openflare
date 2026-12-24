@@ -439,6 +439,8 @@ async fn parked_restore_lease_loss_aborts_attempt() {
     assert!(lost.retry_at.is_some(), "a retry is armed after the abort");
 }
 
+/// Issue #401: the jitter draw bound is the CURRENT backoff
+/// ceiling (full jitter), not a fixed 1 s window.
 #[test]
 fn next_backoff_delay_draws_against_the_current_ceiling() {
     let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));

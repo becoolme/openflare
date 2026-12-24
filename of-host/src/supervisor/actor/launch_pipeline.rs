@@ -221,13 +221,6 @@ impl Actor {
                     return;
                 }
             }
-            // Issue #1356: DO placement/restore can take arbitrarily
-            // long (a large local scan or snapshot pull). Do not hold
-            // the host-wide launch permit through it: other tenants'
-            // launches would queue behind this restore. The permit is
-            // re-acquired before the process spawn below; if the cap
-            // is busy the attempt parks as `prepared_launch`.
-            self.release_launch_permit();
             // P3c-2: placement lease `acquire` for every class the
             // new generation will open, BEFORE launch. Authoritative
             // impls (object-store CAS) fail CLOSED — no lease, no
@@ -260,6 +253,14 @@ impl Actor {
                 self.release_probed();
             }
             if let Some(do_spec) = &desired.do_storage {
+                // Issue #1356: DO placement/restore can take
+                // arbitrarily long (a large local scan or snapshot
+                // pull). Do not hold the host-wide launch permit
+                // through it: other tenants' launches would queue
+                // behind this restore. The permit is re-acquired
+                // before the process spawn below; if the cap is busy
+                // the attempt parks as `prepared_launch`.
+                self.release_launch_permit();
                 // A departing `Final` upload for a class this
                 // generation re-declares is still reading its class
                 // dir off-actor. Launching now would let the new
