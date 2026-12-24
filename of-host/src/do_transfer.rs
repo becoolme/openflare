@@ -265,12 +265,29 @@ pub fn move_class_dir(
                 for (src_sib, dst_sib) in &leftovers {
                     check_sibling_destination(src_sib, dst_sib).map_err(HandoffError::Io)?;
                 }
-                for (src_sib, dst_sib) in &leftovers {
-                    std::fs::rename(src_sib, dst_sib).map_err(HandoffError::Io)?;
+                let mut moved: Vec<&(PathBuf, PathBuf)> = Vec::new();
+                let rollback = |moved: &[&(PathBuf, PathBuf)]| {
+                    for (src_sib, dst_sib) in moved.iter().rev() {
+                        let _ = std::fs::rename(dst_sib, src_sib);
+                    }
+                    let _ = crate::do_snapshot::fsync_dir(&src_worker_dir);
+                    let _ = crate::do_snapshot::fsync_dir(dst_worker_dir);
+                };
+                for pair in &leftovers {
+                    match std::fs::rename(&pair.0, &pair.1) {
+                        Ok(()) => moved.push(pair),
+                        Err(e) => {
+                            rollback(&moved);
+                            return Err(HandoffError::Io(e));
+                        }
+                    }
                 }
-                crate::do_snapshot::fsync_dir(&src_worker_dir)
+                if let Err(e) = crate::do_snapshot::fsync_dir(&src_worker_dir)
                     .and_then(|_| crate::do_snapshot::fsync_dir(dst_worker_dir))
-                    .map_err(HandoffError::Io)?;
+                {
+                    rollback(&moved);
+                    return Err(HandoffError::Io(e));
+                }
                 return Ok(HandoffMove::Moved);
             }
         }
@@ -352,9 +369,20 @@ pub fn move_class_dir(
         rollback_siblings(&moved);
         return Err(HandoffError::Io(e));
     }
-    crate::do_snapshot::fsync_dir(&src_worker_dir)
+    if let Err(e) = crate::do_snapshot::fsync_dir(&src_worker_dir)
         .and_then(|_| crate::do_snapshot::fsync_dir(dst_worker_dir))
-        .map_err(HandoffError::Io)?;
+    {
+        // A retry must not observe the destination dir and skip this
+        // durability barrier: roll the dir and siblings back to the
+        // source when possible so the whole move is retried.
+        if std::fs::rename(dst_dir, &src_dir).is_ok() {
+            rollback_siblings(&moved);
+        } else {
+            let _ = crate::do_snapshot::fsync_dir(&src_worker_dir);
+            let _ = crate::do_snapshot::fsync_dir(dst_worker_dir);
+        }
+        return Err(HandoffError::Io(e));
+    }
     Ok(HandoffMove::Moved)
 }
 
@@ -643,6 +671,43 @@ mod tests {
             b"{\"snap_epoch\":5}",
             "pending marker ends up beside the destination class dir"
         );
+    }
+
+    #[test]
+    fn move_class_dir_recovery_fsync_failure_rolls_marker_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("do");
+        let key = "a".repeat(64);
+        let dst_worker = tenant.join("w2");
+        let dst = dst_worker.join(&key);
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("obj1.sqlite"), b"db").unwrap();
+        let src_marker = tenant.join("w1").join(format!("{key}.wal-replay-pending"));
+        std::fs::create_dir_all(src_marker.parent().unwrap()).unwrap();
+        std::fs::write(&src_marker, b"pending").unwrap();
+
+        {
+            let _guard = crate::do_snapshot::fsync_faults::block(&dst_worker);
+            let err = move_class_dir(&tenant, "w1", &key, &dst).unwrap_err();
+            assert!(matches!(err, HandoffError::Io(_)));
+        }
+        assert!(
+            src_marker.exists(),
+            "marker stays at the source when recovery fsync fails"
+        );
+        assert!(
+            !dst_worker
+                .join(format!("{key}.wal-replay-pending"))
+                .exists(),
+            "failed recovery does not leave a second marker at destination"
+        );
+
+        let moved = move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+        assert_eq!(moved, HandoffMove::Moved);
+        assert!(dst_worker
+            .join(format!("{key}.wal-replay-pending"))
+            .exists());
+        assert!(!src_marker.exists());
     }
 
     #[test]
