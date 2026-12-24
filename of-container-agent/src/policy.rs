@@ -389,6 +389,11 @@ pub fn enforce_create_policy(
         // PublishAllPorts=true outside the exact sidecar shape. Strip any
         // remaining value (false or non-boolean) so it is never forwarded.
         remove_ci(host_config, "PublishAllPorts");
+        if platform_sidecar_image {
+            confine_platform_helper_network(host_config, config);
+        } else {
+            confine_tenant_network(host_config);
+        }
     }
     let runtime = if sidecar_shape && platform_sidecar_image {
         PLATFORM_SIDECAR_RUNTIME
@@ -399,6 +404,42 @@ pub fn enforce_create_policy(
 
     serde_json::to_vec(&value)
         .map_err(|_| PolicyError::invalid_config("failed to serialize rewritten create body"))
+}
+
+/// Tenant images never get a Docker-managed network of their own. The only
+/// network a tenant container may use is its paired sidecar's namespace
+/// (`container:<name>-proxy`, validated in `enforce_dangerous_host_config`),
+/// where egress policy applies. A request for the default bridge, explicit
+/// or implied by omitting `NetworkMode`, is rewritten to `none` so the
+/// container never sits directly on the Docker default bridge.
+fn confine_tenant_network(host_config: &mut Map<String, Value>) {
+    let joins_sidecar = get_ci(host_config, "NetworkMode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.starts_with("container:"));
+    if !joins_sidecar {
+        set_ci(
+            host_config,
+            "NetworkMode",
+            Value::String("none".to_string()),
+        );
+    }
+}
+
+/// Unnamed platform helpers (workerd's snapshot copy/tar helpers) run the
+/// platform image with workerd-chosen commands. When the supervisor has
+/// provisioned an agent-owned network for this session they are moved onto
+/// it, exactly like the sidecar, instead of the Docker default bridge.
+fn confine_platform_helper_network(host_config: &mut Map<String, Value>, config: &PolicyConfig) {
+    let Some(network) = &config.tenant_network else {
+        return;
+    };
+    let on_default_bridge = match get_ci(host_config, "NetworkMode") {
+        None => true,
+        Some(mode) => mode.as_str() == Some("bridge"),
+    };
+    if on_default_bridge {
+        set_ci(host_config, "NetworkMode", Value::String(network.clone()));
+    }
 }
 
 fn enforce_image_digest(
@@ -1145,6 +1186,60 @@ mod tests {
         // helpers. They receive no NET_ADMIN and are not application containers.
         let helper = create(&digest('f'), "{\"NetworkMode\":\"bridge\"}");
         enforce_create_policy(&helper, None, &policy()).unwrap();
+    }
+
+    fn rewritten_network_mode(body: &[u8], name: Option<&str>, policy: &PolicyConfig) -> Value {
+        let rewritten = enforce_create_policy(body, name, policy).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        let host_config = json["HostConfig"].as_object().unwrap();
+        get_ci(host_config, "NetworkMode")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn tenant_containers_never_use_the_default_bridge() {
+        for (host_config, name) in [
+            (r#"{"NetworkMode":"bridge"}"#, Some("app")),
+            (r#"{"NetworkMode":"bridge"}"#, None),
+            (r#"{"networkmode":"bridge"}"#, Some("app")),
+            ("{}", Some("app")),
+            ("{}", None),
+        ] {
+            let body = create(&digest('a'), host_config);
+            assert_eq!(
+                rewritten_network_mode(&body, name, &policy()),
+                Value::String("none".to_string()),
+                "expected tenant network confinement for {host_config} {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tenant_containers_keep_their_paired_sidecar_namespace() {
+        let app = create(&digest('a'), r#"{"NetworkMode":"container:app-proxy"}"#);
+        assert_eq!(
+            rewritten_network_mode(&app, Some("app"), &policy()),
+            Value::String("container:app-proxy".to_string())
+        );
+    }
+
+    #[test]
+    fn platform_helpers_move_to_the_session_network_when_provisioned() {
+        let network = format!("of-{}", "a".repeat(64));
+        let provisioned = policy().with_tenant_network(network.clone());
+        for host_config in [r#"{"NetworkMode":"bridge"}"#, "{}"] {
+            let helper = create(&digest('f'), host_config);
+            assert_eq!(
+                rewritten_network_mode(&helper, None, &provisioned),
+                Value::String(network.clone())
+            );
+        }
+        let helper = create(&digest('f'), r#"{"NetworkMode":"bridge"}"#);
+        assert_eq!(
+            rewritten_network_mode(&helper, None, &policy()),
+            Value::String("bridge".to_string())
+        );
     }
 
     #[test]
