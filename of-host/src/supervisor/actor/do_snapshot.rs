@@ -1005,7 +1005,14 @@ impl Actor {
             // never sees a stale bind. Best-effort, before the
             // snapshot staging below (uses l.scope, whose class_dir
             // still points at the real cell dir).
-            crate::do_snapshot::clear_replay_pending(&l.scope);
+            if let Err(e) = crate::do_snapshot::clear_replay_pending(&l.scope) {
+                tracing::warn!(
+                    tenant = %self.tenant_id,
+                    class = %l.scope.class_key,
+                    %e,
+                    "do final snapshot: replay-pending marker clear failed (best-effort)"
+                );
+            }
             // Transfer = the KEY survives under a different worker;
             // delete = the key is gone entirely.
             let is_transfer = desired_workers.iter().any(|(w, keys)| {

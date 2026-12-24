@@ -57,7 +57,9 @@ use crate::supervisor::DoLeaseEntry;
 use of_objstore::ObjectStore;
 
 mod budget;
-use budget::{budget_gate, refresh_due_leases, Abort};
+use budget::{
+    budget_gate, clear_replay_pending, mark_epoch_before_launch, refresh_due_leases, Abort,
+};
 mod probe;
 pub use probe::{probe, probe_with_cancel, ProbeOutcome, ProbeProof};
 
@@ -283,26 +285,6 @@ fn timed<R>(tenant: &str, op: &'static str, f: impl FnOnce() -> R) -> (R, Durati
         e.as_secs_f64(),
     );
     (r, e)
-}
-
-/// Persist local-dir provenance before the writer claim. This marker
-/// is a launch credential, not informational bookkeeping: when it is
-/// absent or stale a later switch cannot tell a fenced stale dir from
-/// newer data written after a failed marker update.
-fn mark_epoch_before_launch(
-    tenant: &str,
-    scope: &PlacementScope,
-    epoch: u64,
-) -> Result<(), PipeFail> {
-    crate::do_snapshot::mark_local_dir_epoch(scope, epoch).map_err(|e| {
-        tracing::error!(
-            tenant = %tenant,
-            class = %scope.class_key,
-            %e,
-            "do lease-epoch marker write failed; refusing to launch (fail closed)"
-        );
-        PipeFail::Restore(format!("lease epoch marker write: {e}"))
-    })
 }
 
 /// Abort+budget gate run BEFORE an op — a dead attempt starts no new
@@ -975,7 +957,9 @@ fn phase_one(
                                 );
                             }
                             Ok(rep) => {
-                                crate::do_snapshot::clear_replay_pending(scope);
+                                if let Err(f) = clear_replay_pending(scope) {
+                                    return fail_out(out, abort, f);
+                                }
                                 crate::metrics::registry().inc(
                                     "of_host_do_wal_replay_total",
                                     &[("tenant", tenant), ("outcome", "ok")],
@@ -1014,7 +998,9 @@ fn phase_one(
                         // pre-mark (Intact dir, no prior marker) or a
                         // stale marker for a superseded baseline /
                         // dead writer epoch.
-                        crate::do_snapshot::clear_replay_pending(scope);
+                        if let Err(f) = clear_replay_pending(scope) {
+                            return fail_out(out, abort, f);
+                        }
                     }
                     // An undeploy that purged the worker dir while this
                     // unit restored or replayed leaves no restore product
@@ -1206,7 +1192,11 @@ fn phase_one(
                         // mode: `replay_for_restore` skips every stem
                         // pre-selection (P0-C genesis `continue`), so
                         // no rejected arm is needed here.
-                        Ok(_) => crate::do_snapshot::clear_replay_pending(scope),
+                        Ok(_) => {
+                            if let Err(f) = clear_replay_pending(scope) {
+                                return fail_out(out, abort, f);
+                            }
+                        }
                         Err(e) => {
                             crate::metrics::registry().inc(
                                 "of_host_do_wal_replay_total",
@@ -1228,7 +1218,9 @@ fn phase_one(
                     }
                 } else if pending_ctx.is_some() {
                     // Stale genesis marker for a dead writer epoch.
-                    crate::do_snapshot::clear_replay_pending(scope);
+                    if let Err(f) = clear_replay_pending(scope) {
+                        return fail_out(out, abort, f);
+                    }
                 }
             }
             if let Err(f) = mark_epoch_before_launch(tenant, scope, epoch) {

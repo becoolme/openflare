@@ -998,10 +998,46 @@ pub fn replay_pending(scope: &PlacementScope) -> Option<ReplayPending> {
     serde_json::from_str(&s).ok()
 }
 
+/// Flush a directory's entry table so renames and removals just made in
+/// it survive a power loss. A process crash alone does not reorder them,
+/// but a power loss can drop the directory entry after the caller has
+/// already observed the operation succeed.
+pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if fsync_faults::is_blocked(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected directory fsync failure",
+        ));
+    }
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Test seam (cfg-gated — no production surface): fail `fsync_dir` for
+/// one directory path so tests can exercise the fail-closed paths without
+/// racing other tests.
+#[cfg(test)]
+pub(crate) mod fsync_faults;
+
 /// Clear the marker — only after `replay_for_restore` succeeded (or
 /// the marker provably belongs to a different baseline/writer epoch).
-pub fn clear_replay_pending(scope: &PlacementScope) {
-    let _ = std::fs::remove_file(sibling_replay_pending_file(scope));
+/// The removal is fsynced on the parent directory so a power loss cannot
+/// resurrect the marker after the class launches and writes new state.
+pub fn clear_replay_pending(scope: &PlacementScope) -> std::io::Result<()> {
+    let file = sibling_replay_pending_file(scope);
+    match std::fs::remove_file(&file) {
+        Ok(()) => {
+            let parent = file.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "replay-pending marker has no parent directory",
+                )
+            })?;
+            fsync_dir(parent)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// What one `-wal` file's content proves about its frame area,
@@ -1410,6 +1446,37 @@ mod tests {
         assert!(
             has_live_wal_frames(&bad).is_err(),
             "an unreadable wal is an explicit error, never a silent verdict"
+        );
+    }
+
+    #[test]
+    fn clear_replay_pending_fsyncs_parent_and_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        std::fs::create_dir_all(&scope.class_dir).unwrap();
+        mark_replay_pending(
+            &scope,
+            ReplayPending {
+                snap_epoch: 5,
+                snap_seq: 42,
+                writer_epoch: 5,
+            },
+        )
+        .unwrap();
+        let marker = sibling_replay_pending_file(&scope);
+        assert!(marker.exists());
+
+        let guard = fsync_faults::block(scope.class_dir.parent().unwrap());
+        assert!(
+            clear_replay_pending(&scope).is_err(),
+            "a failed parent-directory fsync must surface as an error"
+        );
+        drop(guard);
+        assert!(!marker.exists(), "the marker file itself was unlinked");
+        assert!(
+            clear_replay_pending(&scope).is_ok(),
+            "clearing an absent marker is idempotent"
         );
     }
 

@@ -361,7 +361,8 @@ pub fn restore_pre_deploy_snapshot(
         // Only after the replaced dir is safely staged and placed do we
         // drop any old replay-pending marker; a failed restore leaves the
         // previous dir and its marker untouched for the rollback retry.
-        crate::do_snapshot::clear_replay_pending(scope);
+        crate::do_snapshot::clear_replay_pending(scope)
+            .map_err(|e| MigError::Snap(crate::do_snapshot::DoSnapOp::Io(e)))?;
         migrator
             .placement
             .commit_restored_snapshot(scope, fenced_epoch, pin.snapshot.clone())
