@@ -37,13 +37,23 @@ pub(super) fn sqlite_health(p: &Path, deadline: Instant) -> SqliteHealth {
     sqlite_health_until(p, Some(deadline), None)
 }
 
+/// Wall-clock cap on one background re-check. The check holds a WAL
+/// read snapshot on a database a live workerd is writing, so it must
+/// not run unbounded: past this it reports `Unfinished` (counted as
+/// `unknown`, never as damage).
+pub(super) const RECHECK_BUDGET: Duration = Duration::from_secs(10 * 60);
+
 /// [issue #1355] The full check a background re-check runs after the
-/// launch kept a database on `quick_check`: no deadline, and a busy
-/// timeout so a concurrent writer does not turn a readable database
-/// into an unknown verdict. A genuine corruption result still returns
-/// [`SqliteHealth::Damaged`] and flags the class.
+/// launch kept a database on `quick_check`: bounded by
+/// [`RECHECK_BUDGET`], with a busy timeout so a concurrent writer does
+/// not turn a readable database into an unknown verdict. A genuine
+/// corruption result still returns [`SqliteHealth::Damaged`].
 pub(super) fn sqlite_integrity_recheck(p: &Path) -> SqliteHealth {
-    sqlite_health_until(p, None, Some(Duration::from_secs(5)))
+    sqlite_health_until(
+        p,
+        Some(Instant::now() + RECHECK_BUDGET),
+        Some(Duration::from_secs(5)),
+    )
 }
 
 fn sqlite_health_until(
@@ -123,16 +133,19 @@ pub(super) fn note_unfinished(scope: &PlacementScope, unfinished: &[String]) {
 }
 
 /// Re-run the full `integrity_check` in the background for databases
-/// [`classify_local`] kept on `quick_check` alone. No deadline: the
-/// launch is already serving, so this only has to reach a verdict and
-/// flag the class if the index cross-check fails. At most one check
-/// per database path is in flight at a time; a repeated request while
-/// a check is still running is skipped instead of stacking I/O.
+/// [`classify_local`] kept on `quick_check` alone. The launch is
+/// already serving, so this only has to reach a verdict and report
+/// it if the index cross-check fails. At most one check per database
+/// path is in flight at a time (a repeated request while a check is
+/// still running is skipped), and checks run one at a time host-wide
+/// so many tenants restarting together cannot stack full scans; each
+/// is capped by [`RECHECK_BUDGET`].
 pub(crate) fn spawn_recheck(scope: &PlacementScope, databases: &[String]) {
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::{Mutex, OnceLock};
     static IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    static HOST_WIDE: Mutex<()> = Mutex::new(());
 
     if databases.is_empty() {
         return;
@@ -182,6 +195,7 @@ pub(crate) fn spawn_recheck(scope: &PlacementScope, databases: &[String]) {
             let _guard = guard_thread;
             let m = crate::metrics::registry();
             for (rel, path) in pending {
+                let _one_at_a_time = HOST_WIDE.lock().unwrap_or_else(|e| e.into_inner());
                 let health = match std::fs::symlink_metadata(&path) {
                     Ok(md) if md.is_file() => sqlite_integrity_recheck(&path),
                     _ => SqliteHealth::Unknown,
