@@ -17,8 +17,10 @@
 //!   the entry (it stays queued; the owning pod drains it, and a
 //!   permanently-foreign record leaks objects — the safe direction).
 //! - A class key declared again cancels any pending ledger entry
-//!   for it (issue #1373): a re-created class can reuse the key and
-//!   write new snapshots/WAL under the same `do/{class_key}/`
+//!   for it (issue #1373): a live class may carry a key whose
+//!   previous tombstone is still queued (for example a rollback to a
+//!   version that still declares it, or an idempotent re-declaration)
+//!   and write new snapshots/WAL under the same `do/{class_key}/`
 //!   prefix, which a stale purge must never destroy.
 //! - Idempotent: deleting a missing key is a no-op; a partially
 //!   deleted prefix resumes naturally.
