@@ -1150,6 +1150,13 @@ fn storage_domain_capability_is_optional_and_has_the_control_plane_wire_name() {
     }))
     .unwrap();
     assert_eq!(parsed.storage_domain.as_deref(), Some(domain.as_str()));
+    let explicit_null: AckCapabilities = serde_json::from_value(serde_json::json!({
+        "cron": true,
+        "assets": true,
+        "storageDomain": null
+    }))
+    .unwrap();
+    assert_eq!(explicit_null.storage_domain, None);
 }
 
 #[test]

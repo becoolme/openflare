@@ -177,6 +177,12 @@ mod tests {
         let b = from_sections(Some(&objstore), Some(&kv)).expect("shared storage fingerprint");
         assert_eq!(a, b);
         assert_hex_fingerprint(&a);
+        // Pin the exact specification:
+        // sha256(endpoint + NUL + bucket + NUL + prefix + NUL + kv endpoint).
+        assert_eq!(
+            a,
+            "b2d3c1ee36775b2a796dafeaa57b67c5339e2314309a66874283199d6cb95b66"
+        );
     }
 
     #[test]
