@@ -128,6 +128,12 @@ impl ObjstoreLeaseStore {
         let effective = self.effective_holder(holder);
         let now_ms = now.timestamp_millis();
         let until_ms = (now + ttl).timestamp_millis();
+        // Drop local claims whose hold already expired so removed schedules
+        // do not accumulate in memory for the lifetime of the process.
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, claim| now < claim.until);
         let current = match self.store.get(key).await {
             Ok(current) => current,
             Err(error) => {
@@ -146,6 +152,7 @@ impl ObjstoreLeaseStore {
                     Ok(record)
                         if record.schema_version == 1
                             && record.epoch > 0
+                            && record.until_unix_ms > 0
                             && !record.holder.is_empty() =>
                     {
                         record
@@ -256,11 +263,12 @@ impl LeaseStore for ObjstoreLeaseStore {
     }
 
     fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        let key = self.cell_key();
         self.last
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|current| current == claim && now < current.until)
+            .get(&key)
+            .is_some_and(|current| current == claim && now < current.until)
     }
 
     fn per_worker_schedule(&self) -> bool {
@@ -322,5 +330,52 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(key, store.scope_key(&other_schedule));
+    }
+
+    #[tokio::test]
+    async fn different_schedules_hold_independently() {
+        let shared = Arc::new(of_objstore::MemoryStore::new());
+        let cell_a = ObjstoreLeaseStore::new(shared.clone(), "cell-a");
+        let cell_b = ObjstoreLeaseStore::new(shared, "cell-b");
+        let s1 = LeaseScope {
+            tenant_id: "team-a".into(),
+            worker_id: "w1".into(),
+            schedule_id: "c1".into(),
+            generation: 1,
+        };
+        let s2 = LeaseScope {
+            schedule_id: "c2".into(),
+            ..s1.clone()
+        };
+        let now = DateTime::parse_from_rfc3339("2026-11-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(matches!(
+            cell_a
+                .claim_scoped(&s1, "replica-0", Duration::seconds(30), now)
+                .await,
+            Ok(LeaseOutcome::Held(_))
+        ));
+        assert!(matches!(
+            cell_b
+                .claim_scoped(&s2, "replica-0", Duration::seconds(30), now)
+                .await,
+            Ok(LeaseOutcome::Held(_))
+        ));
+        // Each cell still loses a live foreign hold on the other schedule.
+        assert_eq!(
+            cell_a
+                .claim_scoped(&s2, "replica-0", Duration::seconds(30), now)
+                .await
+                .unwrap(),
+            LeaseOutcome::Lost
+        );
+        assert_eq!(
+            cell_b
+                .claim_scoped(&s1, "replica-0", Duration::seconds(30), now)
+                .await
+                .unwrap(),
+            LeaseOutcome::Lost
+        );
     }
 }

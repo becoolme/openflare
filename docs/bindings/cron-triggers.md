@@ -96,10 +96,10 @@ conditional_writes = true
 ### Object-store leases
 
 `[cron_lease] type = "objstore"` keeps each hold in the shared
-`[objstore]` backend (the same store cells use for placement and the
-storage-domain fingerprint). It requires `[objstore]` with a configured
-`fs` or `s3` backend; S3 requires `conditional_writes = true` because
-acquire and renew are conditional writes (`If-None-Match: *` on create,
+`[objstore]` backend (the bucket/prefix shared by the cells in one
+storage domain). It requires `[objstore]` with a configured `fs` or
+`s3` backend; S3 requires `conditional_writes = true` because acquire
+and renew are conditional writes (`If-None-Match: *` on create,
 `If-Match` with the observed ETag on renew/takeover). Any store error or
 corrupt record is lease loss (fail closed).
 
@@ -111,18 +111,21 @@ corrupt record is lease loss (fail closed).
   `compute.desired`. A move increments it; a cell whose desired snapshot
   shows a newer generation may take an unexpired hold, and the old holder
   loses on its next renewal even when it can no longer reach the control
-  plane but can still reach the bucket. Every holder change increments
-  the schedule's epoch, which of-host's per-schedule `leaseEpoch` fence
-  uses to reject a stale trigger.
-- TTL trade-off: without cross-cell fencing, the lease TTL had to be
-  short to bound duplicate firing after a move, which also shortened how
-  long a cell could survive a control-plane outage before its desired
-  snapshot expired. With object-store leases, `placementGeneration`
-  handles handover after a move, so `lease_seconds` can be longer to
-  tolerate plane outages and transient store errors; keep it comfortably
-  above `poll_interval_secs` (the renewal cadence) and below the desired
-  snapshot validity if you want expiry-based fallback to bound stale
-  triggers when generations are not emitted.
+  plane but can still reach the bucket. Every takeover (expiry or newer
+  placement generation) increments the schedule's epoch, which of-host's
+  per-schedule `leaseEpoch` fence uses to reject a stale trigger.
+- TTL trade-off: without cross-cell fencing, the desired-state snapshot
+  lifetime had to stay short to bound duplicate firing after a move,
+  which also shortened how long a cell could keep serving through a
+  control-plane outage. With object-store leases, `placementGeneration`
+  handles move handover immediately (the target takes the hold and the
+  old holder loses on its next renewal), so the snapshot lifetime no
+  longer has to be squeezed for that. `lease_seconds` is the hold
+  lifetime: keep it comfortably above `poll_interval_secs` (the renewal
+  cadence) so transient store latency or errors do not expire a live
+  hold, and short enough that when a holder stops renewing without a
+  newer generation, another cell can take over within the intended
+  failover bound.
 - Cells with a local file store, or without a shared object store, keep
   the single-replica or Kubernetes behavior above.
 

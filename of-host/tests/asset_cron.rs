@@ -226,11 +226,11 @@ async fn cron_trigger_rejects_stale_lease_epoch() {
     // is rejected 409 (partitioned ex-leader fencing).
     let stale = serde_json::json!({
         "tenantId": "tenant-1",
-        "workerId": "worker-9",
+        "workerId": "worker-1",
         "versionId": "v2",
-        "scheduleId": "0 * * * *",
-        "scheduledTime": "2026-01-01T01:00:00Z",
-        "cron": "0 * * * *",
+        "scheduleId": "*/5 * * * *",
+        "scheduledTime": "2026-01-01T00:05:00Z",
+        "cron": "*/5 * * * *",
         "leaseEpoch": 3,
     })
     .to_string();
@@ -242,7 +242,7 @@ async fn cron_trigger_rejects_stale_lease_epoch() {
                 .header("content-type", "application/json")
                 .header(
                     "x-of-cron-idempotency-key",
-                    "worker-9:v2:0 * * * *:2026-01-01T01:00:00Z",
+                    "worker-1:v2:*/5 * * * *:2026-01-01T00:05:00Z",
                 )
                 .body(Body::from(stale))
                 .unwrap(),
@@ -254,6 +254,62 @@ async fn cron_trigger_rejects_stale_lease_epoch() {
     assert!(std::str::from_utf8(&body)
         .unwrap()
         .contains("OF_CRON_STALE_EPOCH"));
+}
+
+#[tokio::test]
+async fn cron_trigger_epoch_fence_is_per_schedule() {
+    let app = cron_trigger::router(TenantRegistry::new());
+    let req = |worker: &str, schedule: &str, second: u64, epoch: u64| {
+        let scheduled_time = format!("2026-01-01T00:{second:02}:00Z");
+        let body = serde_json::json!({
+            "tenantId": "tenant-1",
+            "workerId": worker,
+            "versionId": "v1",
+            "scheduleId": schedule,
+            "scheduledTime": scheduled_time,
+            "cron": "* * * * *",
+            "leaseEpoch": epoch,
+        })
+        .to_string();
+        Request::builder()
+            .method("POST")
+            .uri("/v1/cron/trigger")
+            .header("content-type", "application/json")
+            .header(
+                "x-of-cron-idempotency-key",
+                format!("{worker}:v1:{schedule}:{scheduled_time}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    };
+    // Schedule A presents epoch 7 (the fence advances even on a 404).
+    let res = app
+        .clone()
+        .oneshot(req("worker-1", "schedule-a", 1, 7))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // Schedule B (and a different worker) starts at a lower epoch and must
+    // not be fenced by A's lease history.
+    let res = app
+        .clone()
+        .oneshot(req("worker-1", "schedule-b", 2, 1))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app
+        .clone()
+        .oneshot(req("worker-2", "schedule-a", 3, 1))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // A stale epoch for the same schedule is still rejected.
+    let res = app
+        .clone()
+        .oneshot(req("worker-1", "schedule-a", 4, 6))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
 }
 
 fn cron_epoch_req(epoch: u64, scheduled_time: &str) -> Request<Body> {

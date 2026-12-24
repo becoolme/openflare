@@ -132,6 +132,11 @@ pub fn manual_schedule_slot(op_id: &str) -> String {
     format!("manual!{}", hex::encode(Sha256::digest(op_id.as_bytes())))
 }
 
+/// Lease key slot shared by all ad hoc manual runs of one worker/tenant.
+/// It stays outside the configured schedule-id charset and avoids creating
+/// a permanent per-op lease object in the shared store.
+const MANUAL_LEASE_SLOT: &str = "manual!";
+
 /// Build the exact bounded terminal result contract documented for
 /// CRON_RUN (`{delivered,outcome,cron,scheduledTime}`). Exposed for wire
 /// fixture generation so the pinned JSON is real serializer output, not
@@ -311,7 +316,7 @@ impl CronRunExecutor {
                 schedule_id,
                 expression,
             } => (expression.clone(), schedule_id.clone()),
-            Selector::Adhoc { expression } => (expression.clone(), manual_schedule_slot(&op.id)),
+            Selector::Adhoc { expression } => (expression.clone(), MANUAL_LEASE_SLOT.to_string()),
         };
         let scope = LeaseScope {
             tenant_id: tenant_id.to_string(),

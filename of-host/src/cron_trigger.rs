@@ -39,12 +39,16 @@ use axum::Router;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Bounded idempotency-key dedupe set (insertion-order eviction).
 const MAX_DEDUPE_KEYS: usize = 4096;
+/// Bound on remembered per-schedule epoch fences (insertion-order eviction,
+/// like the dedupe set) so trigger bodies cannot grow host memory without
+/// limit.
+const MAX_EPOCH_FENCES: usize = 16_384;
 /// Upper bound for the trigger body — larger is a protocol violation.
 const MAX_TRIGGER_BODY: usize = 4 * 1024;
 /// Upstream (facade socket) timeout for the scheduled call — ~CF's
@@ -108,6 +112,35 @@ pub struct EpochFenceKey {
     pub schedule_id: String,
 }
 
+/// Bounded map of the highest accepted lease epoch per
+/// `(tenant, worker, schedule)`.
+#[derive(Default)]
+struct EpochFences {
+    max: HashMap<EpochFenceKey, u64>,
+    order: VecDeque<EpochFenceKey>,
+}
+
+impl EpochFences {
+    fn get(&self, key: &EpochFenceKey) -> u64 {
+        self.max.get(key).copied().unwrap_or(0)
+    }
+
+    fn record(&mut self, key: EpochFenceKey, epoch: u64) {
+        if self.max.contains_key(&key) {
+            self.max.insert(key, epoch);
+            return;
+        }
+        while self.max.len() >= MAX_EPOCH_FENCES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.max.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.max.insert(key, epoch);
+    }
+}
+
 /// Shared handler state.
 pub struct CronTriggerState {
     /// Tenant registry (worker → endpoint lookup).
@@ -119,7 +152,7 @@ pub struct CronTriggerState {
     /// epoch and is rejected. Monotonic per schedule so independent
     /// per-worker-schedule leases (the object-store lease) can advance
     /// their own epochs without fencing each other.
-    pub max_epochs: Mutex<HashMap<EpochFenceKey, u64>>,
+    max_epochs: Mutex<EpochFences>,
     /// CR1-r2: bound on a single request's fence advance (see
     /// [`DEFAULT_MAX_EPOCH_JUMP`]). Stored on state so tests can
     /// construct a router with a small bound.
@@ -155,7 +188,7 @@ fn router_inner(
     let state = Arc::new(CronTriggerState {
         registry,
         dedupe: CronDedupe::default(),
-        max_epochs: Mutex::new(HashMap::new()),
+        max_epochs: Mutex::new(EpochFences::default()),
         max_epoch_jump,
         hold,
     });
@@ -258,7 +291,7 @@ async fn trigger(
     };
     {
         let mut epochs = state.max_epochs.lock().unwrap_or_else(|e| e.into_inner());
-        let fence_now = epochs.get(&fence_key).copied().unwrap_or(0);
+        let fence_now = epochs.get(&fence_key);
         // CR1-r2: bound a single request's fence advance BEFORE the
         // stale check — a claimed epoch further than `max_epoch_jump`
         // above the current fence is rejected and does NOT move the
@@ -284,7 +317,7 @@ async fn trigger(
             );
         }
         if body.lease_epoch > fence_now {
-            epochs.insert(fence_key, body.lease_epoch);
+            epochs.record(fence_key, body.lease_epoch);
         }
     }
     // Worker lookup + readiness gate — a not-yet-serving generation
@@ -556,5 +589,36 @@ async fn trigger(
                 "worker did not accept the scheduled event",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(schedule: &str) -> EpochFenceKey {
+        EpochFenceKey {
+            tenant_id: "t".into(),
+            worker_id: "w".into(),
+            schedule_id: schedule.into(),
+        }
+    }
+
+    #[test]
+    fn epoch_fences_are_bounded_and_evict_oldest() {
+        let mut fences = EpochFences::default();
+        for i in 0..MAX_EPOCH_FENCES {
+            fences.record(key(&format!("s{i}")), 1);
+        }
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        fences.record(key("s-new"), 2);
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        assert_eq!(fences.get(&key("s0")), 0);
+        assert_eq!(fences.get(&key("s-new")), 2);
+        // Updating an existing key keeps its place and does not evict.
+        fences.record(key("s1"), 5);
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        assert_eq!(fences.get(&key("s1")), 5);
+        assert_eq!(fences.get(&key("s2")), 1);
     }
 }

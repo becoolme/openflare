@@ -309,6 +309,15 @@ async fn newer_placement_generation_takes_unexpired_hold_and_old_holder_loses() 
             .unwrap(),
     );
     assert_eq!(renewed.epoch, 2);
+    // Even after the newer generation's record expires, a stale cell
+    // cannot resurrect its old generation.
+    assert_eq!(
+        old_cell
+            .claim_scoped(&old_scope, "replica-0", ttl, at(100))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost
+    );
 }
 
 #[tokio::test]
@@ -341,6 +350,51 @@ async fn store_errors_map_to_lease_loss() {
             .unwrap(),
     );
     assert_eq!(claim.epoch, 1);
+}
+
+#[tokio::test]
+async fn runner_stops_firing_when_store_unavailable() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    let endpoint = serve_fake(state.clone());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut cell = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a"),
+        "replica-a",
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    let desired = desired_with_cron(1);
+    let expires = at(3600);
+    let assigns = assignments();
+    // First tick takes the per-schedule hold; second tick fires one minute.
+    cell.tick(Some(&desired), Some(expires), &assigns, at(60))
+        .await;
+    let fired = cell
+        .tick(Some(&desired), Some(expires), &assigns, at(120))
+        .await;
+    assert_eq!(fired.fired.len(), 1);
+    // Store outage means renewal fails: the runner fails closed, fires
+    // nothing, and drops the stale tenure.
+    state.lock().unwrap().fail_get = true;
+    let outage = cell
+        .tick(Some(&desired), Some(expires), &assigns, at(180))
+        .await;
+    assert!(outage.fired.is_empty());
+    assert!(outage.not_leader);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+    // Recovery re-claims the same epoch and takes the fresh-tenure blackout
+    // minute before firing again.
+    state.lock().unwrap().fail_get = false;
+    let recovered = cell
+        .tick(Some(&desired), Some(expires), &assigns, at(240))
+        .await;
+    assert!(recovered.fired.is_empty());
+    let next = cell
+        .tick(Some(&desired), Some(expires), &assigns, at(300))
+        .await;
+    assert_eq!(next.fired.len(), 1);
+    assert_eq!(sent.lock().unwrap().len(), 2);
 }
 
 fn desired_with_cron(generation: u64) -> ComputeDesired {

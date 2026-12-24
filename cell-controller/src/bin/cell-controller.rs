@@ -13,7 +13,8 @@
 //! # and a [cron_lease], the legacy "cell-controller" value is rejected.
 //! # Optional distributed lease:
 //! # [cron_lease]
-//! # type = "objstore"   # or "kubernetes"; uses the shared [objstore] store
+//! # type = "kubernetes"   # or "objstore" to use the shared [objstore] store
+//! # namespace = "of-system"
 //! # lease_seconds = 120
 //! fence_file = "/var/lib/openflare-cell/revision-fence.json"
 //! # allow_insecure_http = true   # local/test ONLY — production must use https
