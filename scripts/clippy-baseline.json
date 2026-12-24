@@ -64,7 +64,6 @@
     "of-local::clippy::useless_borrows_in_formatting": 1,
     "of-local::clippy::useless_format": 2,
     "of-local::clippy::while_let_on_iterator": 1,
-    "of-metrics::clippy::needless_borrow": 4,
     "of-objstore::clippy::len_without_is_empty": 1,
     "of-objstore::clippy::suspicious_open_options": 1,
     "of-provider::clippy::collapsible_if": 1,
