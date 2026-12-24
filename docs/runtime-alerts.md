@@ -27,9 +27,14 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   integrity check) and the tenant now serves without it; requests to that class
   fail while the rest of the tenant serves. A background probe retries the
   class with backoff (1 min doubling to 30 min) and switches the tenant back to
-  the full generation once it passes. Check the host log for
-  `do degrade probe failed` (stage and error), `/readyz` `degradedDo`, and
-  `of_host_do_degrade_probe_total`. A new deploy of the tenant retries at once.
+  the full generation once it passes. If the class is left out again by the
+  real launch, the backoff is kept and escalated; it resets only after the full
+  generation has served without left-out classes for 5 minutes. Check the host
+  log for `do degrade probe failed` (stage and error) and `do classes left out
+  again after probe recovery` (streak and backoff), `/readyz` `degradedDo`,
+  `of_host_do_degrade_probe_total`, and
+  `of_host_do_degrade_redegrade_streak`. A new deploy of the tenant retries at
+  once.
   The class data stays exportable through `/v1/do/export`, which reads the
   committed snapshot and WAL from object storage.
 - **DoRestoreIntegrityUnfinished**: the 5 s local restore check kept a

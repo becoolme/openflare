@@ -300,16 +300,26 @@ impl DoPlacement for ProbedOnly {
 
 /// A degraded tenant serving its desired: `bad` left out, the active
 /// generation on the same digest.
+async fn settled_degraded_with(
+    name: &str,
+    bad: &str,
+    good: &str,
+    placement: Arc<dyn DoPlacement>,
+) -> Fx {
+    let mut fx = fixture_with(name, bad, good, &[bad, good], true, placement);
+    fx.actor.degraded_do = BTreeSet::from([bad.to_string()]);
+    fx.actor.state = TenantState::Ready;
+    let gen_dir = tmpdir(&format!("{name}-active"));
+    fx.actor.active = Some(fake_live_gen(&gen_dir, wall_now_ms() + 120_000).await);
+    fx
+}
+
 async fn settled_degraded(name: &str, bad: &str, good: &str) -> (Fx, Arc<ProbedOnly>) {
     let p = Arc::new(ProbedOnly {
         bad: bad.to_string(),
         fences: AtomicUsize::new(0),
     });
-    let mut fx = fixture_with(name, bad, good, &[bad, good], true, p.clone());
-    fx.actor.degraded_do = BTreeSet::from([bad.to_string()]);
-    fx.actor.state = TenantState::Ready;
-    let gen_dir = tmpdir(&format!("{name}-active"));
-    fx.actor.active = Some(fake_live_gen(&gen_dir, wall_now_ms() + 120_000).await);
+    let fx = settled_degraded_with(name, bad, good, p.clone()).await;
     (fx, p)
 }
 
@@ -531,4 +541,251 @@ async fn new_digest_during_probe_keeps_the_old_generation_serving() {
     );
     assert_eq!(fx.actor.draining.len(), 1, "old generation drains now");
     assert!(fx.actor.draining.iter().any(|g| g.id == old_id));
+}
+
+/// Refuses the probe lease when the real full-generation launch tries
+/// to reaffirm it — the class is left out again by the pipeline.
+struct ReaffirmRefused {
+    bad: String,
+    fences: AtomicUsize,
+}
+impl DoPlacement for ReaffirmRefused {
+    fn authoritative(&self) -> bool {
+        true
+    }
+    fn acquire(
+        &self,
+        s: &crate::do_placement::PlacementScope,
+    ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+        if s.class_key == self.bad {
+            return Err(PlacementError::Reserved { until_ms: u64::MAX });
+        }
+        Ok(crate::do_placement::PlacementLease {
+            epoch: PlacementEpoch(3),
+            expires_at_ms: u64::MAX / 2,
+        })
+    }
+    fn reaffirm(
+        &self,
+        s: &crate::do_placement::PlacementScope,
+        _expected: PlacementEpoch,
+    ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+        if s.class_key == self.bad {
+            return Err(PlacementError::Precondition("probe lease lost".into()));
+        }
+        Ok(crate::do_placement::PlacementLease {
+            epoch: PlacementEpoch(3),
+            expires_at_ms: u64::MAX / 2,
+        })
+    }
+    fn fence(
+        &self,
+        _s: &crate::do_placement::PlacementScope,
+        _e: PlacementEpoch,
+    ) -> Result<(), PlacementError> {
+        self.fences.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn claim_writer(
+        &self,
+        _s: &crate::do_placement::PlacementScope,
+        _e: PlacementEpoch,
+    ) -> Result<(), PlacementError> {
+        Ok(())
+    }
+}
+
+/// A passing probe keeps the backoff earned by earlier failures; when
+/// the real full-generation launch leaves the class out again, the
+/// backoff escalates instead of returning to the base delay.
+#[tokio::test]
+async fn redegrade_after_recovery_keeps_and_escalates_backoff() {
+    let (bad, good) = ("d1".repeat(32), "d2".repeat(32));
+    let placement = Arc::new(ReaffirmRefused {
+        bad: bad.clone(),
+        fences: AtomicUsize::new(0),
+    });
+    let mut fx = settled_degraded_with("probe-redegrade", &bad, &good, placement).await;
+    let seq = fx.actor.degrade_probe.seq;
+    // Two failed probes earn a 120 s backoff before the class recovers.
+    for want in [60u64, 120] {
+        fx.actor.degrade_probe.in_flight = Some(seq);
+        fx.actor
+            .on_degrade_probe_done(seq, vec![probe_err(&fx, &bad)]);
+        assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(want));
+    }
+
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_ok(&fx, &bad, 7)]);
+    assert!(fx.actor.degraded_do.is_empty(), "the class rejoined");
+    assert_eq!(
+        fx.actor.degrade_probe.backoff,
+        Duration::from_secs(120),
+        "a passing probe does not reset the earned backoff"
+    );
+    assert!(fx.actor.degrade_probe.recovering);
+
+    // The serialized switch drains the degraded generation first;
+    // then the full launch fails to reaffirm the probed lease and
+    // leaves the class out again.
+    assert_eq!(fx.actor.draining.len(), 1);
+    fx.actor.draining.clear();
+    fx.actor.start_pending_launch(false);
+    assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(240));
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 1);
+    assert!(!fx.actor.degrade_probe.recovering);
+    let now = Instant::now();
+    fx.actor.service_degrade_probe(now);
+    assert_eq!(
+        fx.actor.degrade_probe.next_at,
+        Some(now + Duration::from_secs(240)),
+        "the next probe waits the escalated backoff"
+    );
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(now + Duration::from_secs(240))
+    );
+    abort_pending(&mut fx);
+}
+
+/// Re-degrade streaks escalate to the cap and reset only after a full
+/// generation has stayed stable for the window (or a new desired).
+#[tokio::test]
+async fn redegrade_streak_escalates_to_cap_and_resets_after_stable_window() {
+    const WINDOW: Duration = Duration::from_secs(300);
+    let (bad, good) = ("d3".repeat(32), "d4".repeat(32));
+    let (mut fx, _) = settled_degraded("probe-streak", &bad, &good).await;
+    let now = Instant::now();
+    fx.actor.degraded_do.clear();
+    for (want_streak, want_secs) in [
+        (1u32, 120u64),
+        (2, 240),
+        (3, 480),
+        (4, 960),
+        (5, 1800),
+        (6, 1800),
+    ] {
+        fx.actor.degrade_probe.note_recovered();
+        assert!(fx.actor.degrade_probe.note_redegrade(now));
+        assert_eq!(fx.actor.degrade_probe.re_degrade_streak, want_streak);
+        assert_eq!(
+            fx.actor.degrade_probe.backoff,
+            Duration::from_secs(want_secs)
+        );
+        assert!(!fx.actor.degrade_probe.recovering);
+    }
+
+    // A full generation installed after recovery starts the clock.
+    fx.actor.degrade_probe.note_recovered();
+    fx.actor.degrade_probe.note_full_install(now, true);
+    assert_eq!(fx.actor.degrade_probe.stable_since, Some(now));
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(now + WINDOW),
+        "the stable-window reset is scheduled"
+    );
+    // Re-degrade before the window still escalates.
+    assert!(fx
+        .actor
+        .degrade_probe
+        .note_redegrade(now + WINDOW - Duration::from_secs(1)));
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 7);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(1800));
+
+    // Ticking before the window keeps the backoff; at the window it resets.
+    fx.actor.degrade_probe.note_recovered();
+    fx.actor.degrade_probe.note_full_install(now, true);
+    fx.actor
+        .service_degrade_probe(now + WINDOW - Duration::from_secs(1));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(1800));
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 7);
+    fx.actor.service_degrade_probe(now + WINDOW);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::ZERO);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
+    assert!(!fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.stable_since, None);
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        None,
+        "no wake remains after the reset"
+    );
+
+    // Without an intervening tick, a re-degrade after the window still
+    // starts fresh at the base delay.
+    fx.actor.degrade_probe.note_recovered();
+    fx.actor.degrade_probe.note_full_install(now, true);
+    assert!(!fx.actor.degrade_probe.note_redegrade(now + WINDOW));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::ZERO);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
+    assert!(!fx.actor.degrade_probe.recovering);
+
+    // A reduced generation is not a stable full generation.
+    fx.actor.degrade_probe.note_recovered();
+    fx.actor.degrade_probe.note_full_install(now, false);
+    assert_eq!(fx.actor.degrade_probe.stable_since, None);
+
+    // A new desired resets the escalation completely.
+    fx.actor.degrade_probe.note_recovered();
+    fx.actor.degrade_probe.note_full_install(now, true);
+    assert!(fx.actor.degrade_probe.note_redegrade(now));
+    assert!(fx.actor.degrade_probe.backoff > Duration::ZERO);
+    fx.actor.reset_degrade_probe();
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::ZERO);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
+    assert!(!fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.stable_since, None);
+    assert_eq!(fx.actor.degrade_probe.next_at, None);
+}
+
+/// A full generation installed after a probe recovery arms the
+/// stability window in the actor's real install path and resets the
+/// earned backoff only when that window elapses.
+#[tokio::test]
+async fn full_install_after_probe_recovery_starts_stable_window() {
+    let (bad, good) = ("d5".repeat(32), "d6".repeat(32));
+    let (mut fx, _) = settled_degraded("probe-stable-install", &bad, &good).await;
+    let seq = fx.actor.degrade_probe.seq;
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_err(&fx, &bad)]);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_ok(&fx, &bad, 7)]);
+    assert!(fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+    assert_eq!(fx.actor.draining.len(), 1);
+    fx.actor.draining.clear();
+    fx.actor.start_pending_launch(false);
+    let launch_seq = fx.actor.pending.as_ref().expect("full launch").seq;
+    let gen_dir = tmpdir("probe-stable-gen");
+    fx.actor.on_ev(Ev::Launched {
+        seq: launch_seq,
+        result: Ok(fake_pending_gen(&gen_dir).await),
+    });
+
+    assert_eq!(fx.actor.state, TenantState::Ready);
+    assert!(fx.actor.degraded_do.is_empty());
+    let since = fx
+        .actor
+        .degrade_probe
+        .stable_since
+        .expect("full install starts the stability clock");
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(since + Duration::from_secs(300))
+    );
+    fx.actor
+        .service_degrade_probe(since + Duration::from_secs(299));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+    fx.actor
+        .service_degrade_probe(since + Duration::from_secs(300));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::ZERO);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
+    assert!(!fx.actor.degrade_probe.recovering);
+    assert_eq!(fx.actor.degrade_probe.stable_since, None);
+    assert_eq!(fx.actor.degrade_probe_wake(), None);
 }

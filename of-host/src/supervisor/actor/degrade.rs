@@ -64,6 +64,22 @@ impl Actor {
             left_out,
             self.do_pipeline.concurrency,
         );
+        let was_recovering = self.degrade_probe.recovering;
+        if self.degrade_probe.note_redegrade(Instant::now()) {
+            let streak = self.degrade_probe.re_degrade_streak;
+            let backoff_secs = self.degrade_probe.backoff.as_secs();
+            self.publish_degrade_streak();
+            tracing::warn!(
+                tenant = %self.tenant_id,
+                streak,
+                backoff_secs,
+                "do classes left out again after probe recovery; escalating probe backoff"
+            );
+        } else if was_recovering {
+            // The previous full generation had been stable long
+            // enough: this re-degrade starts a fresh episode.
+            self.publish_degrade_streak();
+        }
         self.degraded_do = degraded.clone();
     }
 
