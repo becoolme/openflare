@@ -1025,17 +1025,26 @@ pub(crate) mod fsync_faults;
 /// resurrect the marker after the class launches and writes new state.
 pub fn clear_replay_pending(scope: &PlacementScope) -> std::io::Result<()> {
     let file = sibling_replay_pending_file(scope);
+    let parent = file.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "replay-pending marker has no parent directory",
+        )
+    })?;
     match std::fs::remove_file(&file) {
-        Ok(()) => {
-            let parent = file.parent().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "replay-pending marker has no parent directory",
-                )
-            })?;
-            fsync_dir(parent)
+        Ok(()) => fsync_dir(parent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // An earlier attempt may have unlinked the marker and then
+            // failed its parent fsync, failing the launch closed. The
+            // retry must not treat the missing directory entry as durable
+            // without syncing the parent; a missing parent means there is
+            // no directory entry to make durable.
+            match fsync_dir(parent) {
+                Ok(()) => Ok(()),
+                Err(f) if f.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(f) => Err(f),
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -1474,9 +1483,15 @@ mod tests {
         );
         drop(guard);
         assert!(!marker.exists(), "the marker file itself was unlinked");
+        let guard = fsync_faults::block(scope.class_dir.parent().unwrap());
+        assert!(
+            clear_replay_pending(&scope).is_err(),
+            "a retry after a failed fsync must still sync the parent"
+        );
+        drop(guard);
         assert!(
             clear_replay_pending(&scope).is_ok(),
-            "clearing an absent marker is idempotent"
+            "clearing an absent marker is idempotent once the parent syncs"
         );
     }
 
