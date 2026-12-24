@@ -3862,19 +3862,7 @@ impl EngineRegistry {
         };
         let outcome = p.claim(database_id).map_err(|e| {
             crate::metrics::persistence_failure("claim");
-            match e {
-                crate::persist::PersistError::Tombstoned => EngineError::Dropped,
-                crate::persist::PersistError::HeldByOther => {
-                    EngineError::Unavailable("database lease held by another writer")
-                }
-                crate::persist::PersistError::Store(se) => match se {
-                    of_objstore::StoreError::Unavailable { .. } => {
-                        EngineError::Unavailable("persistence unavailable")
-                    }
-                    _ => EngineError::Message(format!("claim: {se}")),
-                },
-                other => EngineError::Message(format!("claim: {other}")),
-            }
+            crate::open_errors::claim_error(database_id, kind, e)
         })?;
         let (mut handle, restore) = match outcome {
             crate::persist::ClaimOutcome::Ready { handle, restore } => (handle, restore),
@@ -4064,12 +4052,7 @@ impl EngineRegistry {
         if let Some(p) = self.persist.as_ref().map(|pp| pp.for_kind(kind)) {
             p.tombstone(database_id).map_err(|e| {
                 crate::metrics::persistence_failure("tombstone");
-                match e {
-                    crate::persist::PersistError::Store(of_objstore::StoreError::Unavailable {
-                        ..
-                    }) => EngineError::Unavailable("manifest tombstone failed"),
-                    other => EngineError::Message(format!("manifest tombstone: {other}")),
-                }
+                crate::open_errors::tombstone_error(database_id, kind, e)
             })?;
         }
 

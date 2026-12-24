@@ -12,6 +12,7 @@ pub mod engine;
 pub mod follower;
 pub mod k2;
 pub mod metrics;
+mod open_errors;
 pub mod paths;
 pub mod persist;
 pub mod promote_http;
