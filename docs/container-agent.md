@@ -685,6 +685,12 @@ The enforced create policy is fail closed:
   decoder does not treat differently-cased keys as distinct safe fields;
 - `NetworkMode=container:<target>` is accepted only when `<target>` is the
   paired `<name>-proxy` sidecar implied by the create name;
+- tenant-image containers that do not join their paired sidecar namespace
+  (an explicit `NetworkMode="bridge"` or an absent `NetworkMode`) are
+  rewritten to `NetworkMode="none"`, so a tenant container never sits directly
+  on the Docker default bridge; unnamed platform helpers on the default bridge
+  are moved to the session's agent-owned network when one is provisioned,
+  like the sidecar;
 - `NanoCpus` and `Memory` values above the configured clamp are rejected;
   absent/zero values are rewritten to that strict clamp because the pinned
   client cannot distinguish tenant intent from codec-default zero;
