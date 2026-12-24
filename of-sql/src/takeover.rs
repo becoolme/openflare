@@ -12,6 +12,7 @@
 use crate::follower::{Follower, FollowerError, FollowerPhase};
 use crate::persist::{PersistError, Persister, PromotedWriter};
 use serde::Serialize;
+use sha2::Digest;
 use std::path::{Path, PathBuf};
 
 /// Takeover failure. Every variant is fail-closed: a partially materialized
@@ -102,9 +103,10 @@ pub fn preflight(
 /// and promote it to writer epoch `expected_epoch + 1` in this persister's
 /// local writer root.
 ///
-/// `work_parent` holds one private scratch directory per database. It is
-/// reset under the writer lock at the start of each attempt and removed on
-/// every return path, so crash leftovers are reclaimed instead of stacking up.
+/// `work_parent` holds one private scratch directory per writer root and
+/// database. It is reset under the writer lock at the start of each attempt
+/// and removed on every return path, so crash leftovers are reclaimed instead
+/// of stacking up.
 ///
 /// Resumability matches `of-sql promote`: if the process dies after the CAS
 /// but before local adoption, rerunning with the same `expected_epoch` rebuilds
@@ -129,7 +131,22 @@ pub fn takeover_from_store(
     }
     let _lock = DbLock::acquire(&db_file)?;
 
-    let work = WorkDir::create(work_parent, database_id)?;
+    // Several writer roots can share the same sibling scratch parent (for
+    // example sibling dbRoot values under one data directory). Scope the
+    // fixed per-database directory by the canonical writer root so those
+    // independent takeovers cannot delete each other's in-progress image.
+    // Different spellings of the same root canonicalize to one scope and remain
+    // serialized by the writer flock above.
+    let canonical_root = db_file
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| TakeoverError::LocalIo("writer db root shape missing".into()))?;
+    let root_hash = hex::encode(sha2::Sha256::digest(
+        canonical_root.as_os_str().as_encoded_bytes(),
+    ));
+    let scoped_parent = work_parent.join(&root_hash[..16]);
+    let work = WorkDir::create(&scoped_parent, database_id)?;
     let follower = Follower::new(
         persister.store().clone(),
         persister.kind(),
@@ -195,6 +212,11 @@ impl Drop for WorkDir {
         if let Err(e) = std::fs::remove_dir_all(&self.path) {
             tracing::warn!(path = %self.path.display(), error = %e,
                 "takeover work directory cleanup failed");
+        }
+        // Best-effort: remove the empty writer-root scope too. `remove_dir`
+        // (not recursive) never touches another concurrent takeover's files.
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
         }
     }
 }

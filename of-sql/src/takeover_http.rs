@@ -307,7 +307,7 @@ fn run_gated_job(
     let outcome = takeover_from_store(persister, db, expected_epoch, &work_parent)
         .map_err(|e| e.to_string())?;
     // Unlike the offline CLI, this endpoint is already inside the serving
-    // writer process. Keep the lease held: the cold open below uses the same
+    // writer process. Keep the lease held: a later cold open uses the same
     // persister holder, while a restarted old writer remains fenced for the
     // whole lease instead of getting a release window before the new writer
     // has opened.

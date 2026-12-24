@@ -4,6 +4,7 @@
 use of_objstore::{MemoryStore, ObjectStore};
 use of_sql::clock::{Clock, TestClock};
 use of_sql::engine::{EngineError, EngineRegistry, PersisterPair, ResultsFormat, SqlStmt, TxnCtx};
+use of_sql::follower::FollowerError;
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::D1;
 use of_sql::persist::{PersistConfig, Persister};
@@ -263,7 +264,7 @@ fn takeover_with_a_stale_expected_epoch_is_refused_without_changes() {
         .unwrap()
         .body;
     assert_eq!(after_manifest, before_manifest);
-    assert!(!tmp.path().join("writer-b").join("db.sqlite").exists());
+    assert!(!tmp.path().join("writer-b").exists());
 }
 
 #[test]
@@ -371,7 +372,10 @@ fn takeover_refuses_a_corrupt_object_without_touching_the_writer_root() {
         &of_sql::takeover::default_work_parent(&new_root),
     )
     .expect_err("corrupt committed object must fail closed");
-    assert!(matches!(err, TakeoverError::Materialize(_)), "{err:?}");
+    assert!(
+        matches!(err, TakeoverError::Materialize(FollowerError::Corrupt(_))),
+        "{err:?}"
+    );
     let db_file = of_sql::paths::derive_db_file(&new_root, DB).unwrap();
     assert!(!db_file.exists());
     assert!(!db_file.parent().unwrap().join(".of-lsn").exists());

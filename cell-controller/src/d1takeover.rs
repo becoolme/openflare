@@ -118,7 +118,7 @@ pub async fn takeover_db(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
-            let remaining = (secs - now).max(0) as u64;
+            let remaining = (secs.saturating_sub(now).max(0) as u64).min(POLL_CAP.as_secs());
             std::time::Instant::now() + Duration::from_secs(remaining)
         })
         .map(|d| d.min(cap))
@@ -245,7 +245,9 @@ mod tests {
                 "writerAddr": "http://of-sql-writer-1:8082",
                 "reason": "node lost"
             }),
-            None,
+            // A far-future control-plane deadline must clamp to the polling
+            // cap instead of overflowing Instant arithmetic.
+            Some(i64::MAX),
         )
         .await
         .unwrap();
