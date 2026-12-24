@@ -265,6 +265,7 @@ async fn installing_a_generation_rearms_prewarm() {
         prewarm_swap: false,
         cold_workers: BTreeSet::new(),
         child_pid: Arc::new(AtomicU32::new(0)),
+        integrity_rechecks: Vec::new(),
     });
     let gen = fake_pending_gen(&dir).await;
     r.actor.on_ev(Ev::Launched {

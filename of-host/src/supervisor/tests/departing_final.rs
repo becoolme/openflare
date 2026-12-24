@@ -839,7 +839,7 @@ async fn departing_final_stands_down_for_still_desired_class_after_restart() {
     let mut gen = fake_pending_gen(&dir).await;
     gen.leases = vec![entry];
     gen.spec = Box::new(desired);
-    actor.install_gen(gen, "d", &BTreeSet::new());
+    actor.install_gen(gen, "d", &BTreeSet::new(), &[]);
     assert!(actor.active.is_some(), "new generation installed");
 
     actor.service_departing_snapshots();

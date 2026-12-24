@@ -90,6 +90,7 @@ fn due_lease_is_renewed_before_claim_or_fails_closed() {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Ok(()),
         }]
     };
@@ -172,6 +173,7 @@ fn transient_renew_failure_blocks_only_inside_the_kill_margin() {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Ok(()),
         }]
     };

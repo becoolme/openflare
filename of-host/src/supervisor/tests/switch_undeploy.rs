@@ -214,6 +214,7 @@ async fn switch_launch_then_command(tag: &str, undeploy: bool) {
         prewarm_swap: false,
         cold_workers: Default::default(),
         child_pid: Arc::new(AtomicU32::new(pid)),
+        integrity_rechecks: Vec::new(),
     });
     // The undeploy / tenant stop lands in the launch window.
     actor.on_cmd(if undeploy {

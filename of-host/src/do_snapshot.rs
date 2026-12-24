@@ -33,6 +33,7 @@ mod pre_deploy;
 use local_check::classify_local;
 #[cfg(test)]
 pub(crate) use local_check::local_restore_state;
+pub(crate) use local_check::spawn_recheck as spawn_integrity_recheck;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 
 #[derive(Debug)]
@@ -260,6 +261,17 @@ pub fn restore_snapshot(
     restore_snapshot_with_deadline(store, snap, scope, allow_replace, false, pre_place, None)
 }
 
+/// Result of a snapshot restore attempt. `restored` matches the bool
+/// the public wrapper returns: whether this attempt replaced or placed
+/// the local dir from the snapshot. `unfinished_integrity` lists local
+/// databases kept on `quick_check` alone (the dir was kept unchanged);
+/// the caller schedules the full check after launch (#1355).
+#[derive(Debug, Default)]
+pub(crate) struct RestoreOutcome {
+    pub(crate) restored: bool,
+    pub(crate) unfinished_integrity: Vec<String>,
+}
+
 /// [`restore_snapshot`] with a total deadline for the download
 /// stage: checked between files and again before verify/place, so
 /// a store degraded to a slow trickle aborts the restore at the
@@ -284,6 +296,27 @@ pub fn restore_snapshot_with_deadline(
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
     deadline: Option<std::time::Instant>,
 ) -> Result<bool, DoSnapOp> {
+    restore_snapshot_with_deadline_reporting(
+        store,
+        snap,
+        scope,
+        allow_replace,
+        clean_handoff,
+        pre_place,
+        deadline,
+    )
+    .map(|o| o.restored)
+}
+
+pub(crate) fn restore_snapshot_with_deadline_reporting(
+    store: &Arc<dyn ObjectStore>,
+    snap: &SnapRef,
+    scope: &PlacementScope,
+    allow_replace: bool,
+    clean_handoff: bool,
+    pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
+    deadline: Option<std::time::Instant>,
+) -> Result<RestoreOutcome, DoSnapOp> {
     let local_nonempty = scope.class_dir.exists()
         && std::fs::read_dir(&scope.class_dir)
             .map(|mut d| d.next().is_some())
@@ -307,7 +340,7 @@ pub fn restore_snapshot_with_deadline(
                 &[("tenant", &scope.tenant)],
                 1.0,
             );
-            return Ok(false);
+            return Ok(RestoreOutcome::default());
         }
         tracing::warn!(
             tenant = %scope.tenant,
@@ -321,14 +354,14 @@ pub fn restore_snapshot_with_deadline(
         match state {
             LocalDirState::Intact => {
                 if !allow_replace {
-                    return Ok(false); // already the snapshot product — nothing to restore
+                    return Ok(RestoreOutcome::default()); // already the snapshot product — nothing to restore
                 }
                 // Byte-identical replacement is harmless and preserves the
                 // restore-product/replay contract for a genuinely stale dir.
             }
             LocalDirState::Live => {
                 if !allow_replace {
-                    return Ok(false); // local data wins — nothing to restore
+                    return Ok(RestoreOutcome::default()); // local data wins — nothing to restore
                 }
                 tracing::error!(
                     tenant = %scope.tenant,
@@ -357,7 +390,10 @@ pub fn restore_snapshot_with_deadline(
                         changed = %changed.join(","),
                         "do local dir is newer than the committed snapshot; keeping local data"
                     );
-                    return Ok(false);
+                    return Ok(RestoreOutcome {
+                        restored: false,
+                        unfinished_integrity: unfinished,
+                    });
                 }
                 // A stale epoch marker is only a hint about provenance,
                 // never proof that the bytes on disk are the stale copy.
@@ -413,7 +449,10 @@ pub fn restore_snapshot_with_deadline(
     // The stage is a scratch copy — `place_verified` copies out of it
     // — so it never outlives the attempt, success or failure.
     let _ = std::fs::remove_dir_all(&stage);
-    res
+    res.map(|restored| RestoreOutcome {
+        restored,
+        unfinished_integrity: Vec::new(),
+    })
 }
 
 /// Backup rotation policy per class. Count is the primary bound; the

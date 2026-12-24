@@ -237,6 +237,7 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         degrade_probe: Default::default(),
         degrade_probe_deferred_launch: false,
         probed: Vec::new(),
+        probed_integrity: Default::default(),
         do_pipeline: params.do_pipeline,
         do_snap_due: Default::default(),
         do_snap_ok_at: Default::default(),
