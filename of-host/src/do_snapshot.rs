@@ -53,6 +53,12 @@ pub enum DoSnapOp {
     /// untouched (the deadline is checked before `pre_place` and
     /// before any placement), so the caller can retry cleanly.
     Timeout,
+    /// A local class-dir scan (whole-file sha256 comparison or
+    /// `PRAGMA quick_check`) did not finish within the local scan
+    /// budget. The local dir is untouched and the class is not
+    /// launched on an unverified verdict; a degradable class is left
+    /// out of the generation.
+    LocalScanTimeout(&'static str),
 }
 
 impl std::fmt::Display for DoSnapOp {
@@ -66,6 +72,9 @@ impl std::fmt::Display for DoSnapOp {
             Self::Damaged(e) => write!(f, "local database damaged, snapshot not committed: {e}"),
             Self::AmbiguousLocal(e) => write!(f, "ambiguous local data: {e}"),
             Self::Timeout => write!(f, "restore deadline exceeded"),
+            Self::LocalScanTimeout(what) => {
+                write!(f, "local scan deadline exceeded during {what}")
+            }
         }
     }
 }
@@ -225,6 +234,13 @@ pub(crate) fn upload_staged_files(
 ///
 /// A sha256 mismatch alone is never evidence of damage.
 ///
+/// All content scans (whole-file sha256 comparisons, `PRAGMA quick_check`
+/// and `PRAGMA integrity_check`) share one 5-second budget; a sha scan
+/// or `quick_check` that exceeds it returns [`DoSnapOp::LocalScanTimeout`]
+/// with the local dir untouched so a degradable class is left out of the
+/// launch instead of holding it. Only an `integrity_check` cutoff after
+/// a finished quick check keeps the local data.
+///
 /// Stages into `<class_dir>.restore-tmp`, verifies sha256 + size +
 /// `PRAGMA integrity_check`, then atomically places it. The stage is
 /// removed after every attempt. Any failure before the backup rename
@@ -315,8 +331,29 @@ pub fn restore_snapshot_with_deadline(
             "do local dir failed the quick check after a clean switch; verifying its content"
         );
     }
+    // Scanning the databases' content is bounded: a cold multi-GB class
+    // must not hold the switch open on the success path either. A
+    // timed-out scan leaves the dir untouched and fails the restore so
+    // the class stays out of the launch.
     if local_nonempty {
-        let (state, unfinished) = classify_local(&scope.class_dir, &meta);
+        let (state, unfinished) = match classify_local(&scope.class_dir, &meta) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_restore_scan_timeout_total",
+                    &[("tenant", &scope.tenant)],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %scope.tenant,
+                    class_key = %scope.class_key,
+                    budget_ms = local_check::LOCAL_INTEGRITY_BUDGET.as_millis() as u64,
+                    %e,
+                    "do local dir scan exceeded its budget; local dir kept unverified and class not launched"
+                );
+                return Err(e);
+            }
+        };
         local_check::note_unfinished(scope, &unfinished);
         match state {
             LocalDirState::Intact => {

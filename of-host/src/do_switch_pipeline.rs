@@ -34,9 +34,10 @@
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
 //!   `Budget` instead of pinning the switch hold. Restore units are not
-//!   charged to the wall budget (a large class's local scan has no
-//!   useful upper bound); leases that fell due meanwhile are renewed
-//!   before the claim, and a lost lease fails the launch closed.
+//!   charged to the wall budget (they carry `restore_timeout`, and the
+//!   local dir scan has its own 5 s budget); leases that fell due
+//!   meanwhile are renewed before the claim, and a lost lease fails
+//!   the launch closed.
 //!
 //! MIG-17 lease carry: classes the just-exited generation still held
 //! under the SAME worker arrive as [`Carry::Lease`] and are
@@ -82,10 +83,10 @@ pub struct PipeCfg {
     /// Whole-pipeline wall budget measured from `PipeDeps::t0` —
     /// checked before every op; past it, unstarted ops fail `Budget`.
     /// Wall time during which any class's restore unit was running is
-    /// not charged: that work has its own bound (`restore_timeout`, or
-    /// none for a local dir that wins), and charging it here refused
-    /// every claim after a long local scan, so a large class could never
-    /// launch on a cold page cache.
+    /// not charged: that work has its own bounds (the shared
+    /// `restore_timeout` and the local dir scan budget), and charging
+    /// it here refused every claim after a long local scan, so a large
+    /// class could never launch on a cold page cache.
     pub total_budget: Duration,
     /// MIG-17-r2 (B1): bound on the WHOLE restore unit (snapshot
     /// download + epoch mark + WAL replay). The download stage

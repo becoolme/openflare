@@ -211,12 +211,16 @@ still drain normally up to the cap.
 
 **Checking the local data.** When a class has a committed snapshot, its local
 directory is checked against that snapshot before the new generation launches.
-The full check reads the databases listed in the snapshot from end to end, so
-its cost grows with the stored data. Each database gets `PRAGMA quick_check`,
-which always runs to the end and catches damage to the page structure, and
-then `PRAGMA integrity_check`, which also looks up every row in every index.
-All databases of a class share 5 seconds of `integrity_check`. When that runs
-out, the local data is kept on the quick check alone and
+The full check reads the snapshot files and databases from end to end, so its
+cost grows with the stored data. The whole-file sha256 comparisons and each
+database's `PRAGMA quick_check` (which catches damage to the page structure)
+and `PRAGMA integrity_check` (which also looks up every row in every index) all
+share a 5-second budget per class. When a sha256 comparison or `quick_check`
+runs out of time, the local data is left untouched and the class does not
+launch on an unverified dir; a user Durable Object class is left out of the
+degraded generation and `of_host_do_restore_scan_timeout_total` goes up. When
+`quick_check` finished and only `integrity_check` runs out, the local data is
+kept on the quick check alone and
 `of_host_do_restore_integrity_unfinished_total` goes up. The time a class spends
 in this check or in a restore does not count against the launch's total budget,
 so one large class cannot make the whole tenant fail to start. `of-host` skips that scan only when the
@@ -466,14 +470,15 @@ serving, but its backup stops advancing until the database is repaired or
 restored, so alert on this counter. A class that is moving to another host
 stays on its source host.
 
-The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. The quick
-check always runs to the end; it takes under a second for a 1 GB database. The
-full check is limited to 60 seconds per snapshot, or 5 seconds for the final
-snapshot of a class that is leaving the host, because the class is down then.
-If the full check runs out of time, the snapshot is committed after the quick
-check alone and `of_host_do_snapshot_check_unfinished_total` goes up. Such a
-snapshot can still hold an index that disagrees with its table, which a restore
-rejects. Periodic checks read a private copy and do not block the class.
+The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. Both run to
+the end here and are a warm, freshly copied file; the quick check takes under a
+second for a 1 GB database. The full check is limited to 60 seconds per
+snapshot, or 5 seconds for the final snapshot of a class that is leaving the
+host, because the class is down then. If the full check runs out of time, the
+snapshot is committed after the quick check alone and
+`of_host_do_snapshot_check_unfinished_total` goes up. Such a snapshot can still
+hold an index that disagrees with its table, which a restore rejects. Periodic
+checks read a private copy and do not block the class.
 
 The durable boundary for a class in the object store is the last
 **committed snapshot**, plus — when `[doWal]` replication is enabled — the
