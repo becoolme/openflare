@@ -183,7 +183,7 @@ impl Actor {
     }
 
     /// Next instant `on_tick` must run for the probe.
-    pub(super) fn degrade_probe_wake(&self) -> Option<Instant> {
+    pub(in crate::supervisor) fn degrade_probe_wake(&self) -> Option<Instant> {
         if self.degrade_probe.in_flight.is_some() {
             return None;
         }

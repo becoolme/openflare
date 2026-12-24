@@ -30,8 +30,8 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   the full generation once it passes. If the class is left out again by the
   real launch, the backoff is kept and escalated; it resets only after the full
   generation has served without left-out classes for 5 minutes. Check the host
-  log for `do degrade probe failed` and `do classes left out again after probe
-  recovery` (stage and error), `/readyz` `degradedDo`,
+  log for `do degrade probe failed` (stage and error) and `do classes left out
+  again after probe recovery` (streak and backoff), `/readyz` `degradedDo`,
   `of_host_do_degrade_probe_total`, and
   `of_host_do_degrade_redegrade_streak`. A new deploy of the tenant retries at
   once.

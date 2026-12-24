@@ -606,10 +606,13 @@ async fn redegrade_after_recovery_keeps_and_escalates_backoff() {
     });
     let mut fx = settled_degraded_with("probe-redegrade", &bad, &good, placement).await;
     let seq = fx.actor.degrade_probe.seq;
-    fx.actor.degrade_probe.in_flight = Some(seq);
-    fx.actor
-        .on_degrade_probe_done(seq, vec![probe_err(&fx, &bad)]);
-    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(60));
+    // Two failed probes earn a 120 s backoff before the class recovers.
+    for want in [60u64, 120] {
+        fx.actor.degrade_probe.in_flight = Some(seq);
+        fx.actor
+            .on_degrade_probe_done(seq, vec![probe_err(&fx, &bad)]);
+        assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(want));
+    }
 
     fx.actor.degrade_probe.in_flight = Some(seq);
     fx.actor
@@ -617,8 +620,8 @@ async fn redegrade_after_recovery_keeps_and_escalates_backoff() {
     assert!(fx.actor.degraded_do.is_empty(), "the class rejoined");
     assert_eq!(
         fx.actor.degrade_probe.backoff,
-        Duration::from_secs(60),
-        "a passing probe does not reset the backoff"
+        Duration::from_secs(120),
+        "a passing probe does not reset the earned backoff"
     );
     assert!(fx.actor.degrade_probe.recovering);
 
@@ -629,15 +632,19 @@ async fn redegrade_after_recovery_keeps_and_escalates_backoff() {
     fx.actor.draining.clear();
     fx.actor.start_pending_launch(false);
     assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
-    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(120));
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(240));
     assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 1);
     assert!(!fx.actor.degrade_probe.recovering);
     let now = Instant::now();
     fx.actor.service_degrade_probe(now);
     assert_eq!(
         fx.actor.degrade_probe.next_at,
-        Some(now + Duration::from_secs(120)),
+        Some(now + Duration::from_secs(240)),
         "the next probe waits the escalated backoff"
+    );
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(now + Duration::from_secs(240))
     );
     abort_pending(&mut fx);
 }
@@ -673,6 +680,11 @@ async fn redegrade_streak_escalates_to_cap_and_resets_after_stable_window() {
     fx.actor.degrade_probe.note_recovered();
     fx.actor.degrade_probe.note_full_install(now, true);
     assert_eq!(fx.actor.degrade_probe.stable_since, Some(now));
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        Some(now + WINDOW),
+        "the stable-window reset is scheduled"
+    );
     // Re-degrade before the window still escalates.
     assert!(fx
         .actor
@@ -693,6 +705,11 @@ async fn redegrade_streak_escalates_to_cap_and_resets_after_stable_window() {
     assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 0);
     assert!(!fx.actor.degrade_probe.recovering);
     assert_eq!(fx.actor.degrade_probe.stable_since, None);
+    assert_eq!(
+        fx.actor.degrade_probe_wake(),
+        None,
+        "no wake remains after the reset"
+    );
 
     // Without an intervening tick, a re-degrade after the window still
     // starts fresh at the base delay.
