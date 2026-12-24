@@ -478,3 +478,56 @@ async fn probe_is_armed_one_backoff_after_the_degraded_launch() {
         .service_degrade_probe(now + Duration::from_secs(61));
     assert_eq!(fx.actor.degrade_probe.next_at, None, "nothing to probe");
 }
+
+/// #1351: a deploy that lands while a degrade probe is still running
+/// must not drain the old generation and then fail the switch with
+/// `ScopeBusy`. It keeps the old generation serving until the probe
+/// result lands, then re-drives the launch.
+#[tokio::test]
+async fn new_digest_during_probe_keeps_the_old_generation_serving() {
+    let (bad, good) = ("c11".repeat(32), "c12".repeat(32));
+    let (mut fx, _) = settled_degraded("probe-deploy", &bad, &good).await;
+    fx.actor.active.as_mut().unwrap().pid = DEAD_PID;
+    let old_id = fx.actor.active.as_ref().unwrap().id;
+    let seq = fx.actor.degrade_probe.seq;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor.degrade_probe.cancel = Some(cancel.clone());
+
+    let mut next = (**fx.actor.desired_spec.as_ref().unwrap()).clone();
+    next.config_digest = "d2".into();
+    fx.actor.preflight_ok_digest = Some("d2".into());
+    fx.actor.on_apply(next);
+
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::SeqCst),
+        "the superseded probe is asked to stop"
+    );
+    assert!(
+        fx.actor.degrade_probe_deferred_launch,
+        "the launch waits for the probe's locks"
+    );
+    assert_eq!(
+        fx.actor.active.as_ref().map(|g| g.id),
+        Some(old_id),
+        "the old generation keeps serving"
+    );
+    assert!(fx.actor.draining.is_empty(), "nothing drained");
+    assert!(fx.actor.pending.is_none(), "no switch attempted yet");
+    assert!(
+        !fx.actor.runtime.switch_gate.active(),
+        "the switch gate never opened"
+    );
+
+    fx.actor.on_degrade_probe_done(seq, Vec::new());
+
+    assert_eq!(fx.actor.degrade_probe.in_flight, None);
+    assert!(fx.actor.degrade_probe.cancel.is_none());
+    assert!(!fx.actor.degrade_probe_deferred_launch);
+    assert!(
+        fx.actor.active.is_none(),
+        "the deferred launch now takes the old generation"
+    );
+    assert_eq!(fx.actor.draining.len(), 1, "old generation drains now");
+    assert!(fx.actor.draining.iter().any(|g| g.id == old_id));
+}

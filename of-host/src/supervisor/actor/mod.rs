@@ -291,6 +291,9 @@ pub(super) struct Actor {
     pub(super) carried_clean: std::collections::BTreeSet<(String, String)>,
     /// Background probe for the classes in `degraded_do`.
     pub(super) degrade_probe: degrade_probe::DegradeProbe,
+    /// A launch was deferred because a probe still held the scope
+    /// locks; re-drive it when the probe's result lands.
+    pub(super) degrade_probe_deferred_launch: bool,
     /// Leases a passing probe holds for classes about to rejoin.
     /// Renewed like `carried_leases` (no writer runs on them) until
     /// the next launch's pipeline consumes them as `Carry::Probed`;
