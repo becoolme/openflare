@@ -2,6 +2,7 @@
 //! out of the generation; every other class and worker still launches.
 
 use super::*;
+use crate::supervisor::actor::degrade::{DegradeFallback, DEGRADE_FALLBACK_ATTEMPTS};
 use std::collections::BTreeSet;
 
 /// Refuses `acquire` for one class key, grants every other.
@@ -788,4 +789,251 @@ async fn full_install_after_probe_recovery_starts_stable_window() {
     assert!(!fx.actor.degrade_probe.recovering);
     assert_eq!(fx.actor.degrade_probe.stable_since, None);
     assert_eq!(fx.actor.degrade_probe_wake(), None);
+}
+
+/// A healthy placement for the probe task itself: grants every
+/// acquire and counts fences (leases released).
+struct ProbeLeasePlacement {
+    fences: AtomicUsize,
+}
+impl DoPlacement for ProbeLeasePlacement {
+    fn authoritative(&self) -> bool {
+        true
+    }
+    fn acquire(
+        &self,
+        _s: &crate::do_placement::PlacementScope,
+    ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+        Ok(crate::do_placement::PlacementLease {
+            epoch: PlacementEpoch(4),
+            expires_at_ms: u64::MAX / 2,
+        })
+    }
+    fn fence(
+        &self,
+        _s: &crate::do_placement::PlacementScope,
+        _e: PlacementEpoch,
+    ) -> Result<(), PlacementError> {
+        self.fences.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn claim_writer(
+        &self,
+        _s: &crate::do_placement::PlacementScope,
+        _e: PlacementEpoch,
+    ) -> Result<(), PlacementError> {
+        Ok(())
+    }
+}
+
+/// Simulate a spawned launch failing its ready/spawn step.
+async fn fail_pending(fx: &mut Fx, reason: &'static str) {
+    let seq = {
+        let pending = fx.actor.pending.as_mut().expect("pending launch");
+        pending.task.abort();
+        pending.seq
+    };
+    fx.actor.on_ev(Ev::Launched {
+        seq,
+        result: Err(SpawnFailure {
+            reason,
+            detail: Some("boom".into()),
+        }),
+    });
+}
+
+/// A probe result that cannot reach a stopped actor releases the
+/// leases the probe already took instead of leaving them to TTL.
+#[tokio::test]
+async fn probe_leases_release_when_the_actor_stopped_before_result() {
+    let (bad, good) = ("e1".repeat(32), "e2".repeat(32));
+    let p = Arc::new(ProbeLeasePlacement {
+        fences: AtomicUsize::new(0),
+    });
+    let mut fx = fixture_with(
+        "probe-dead-actor",
+        &bad,
+        &good,
+        &[&bad, &good],
+        true,
+        p.clone(),
+    );
+    fx.actor.degraded_do = BTreeSet::from([bad.clone()]);
+    fx.actor.state = TenantState::Ready;
+    let gen_dir = tmpdir("probe-dead-actor-active");
+    fx.actor.active = Some(fake_live_gen(&gen_dir, wall_now_ms() + 120_000).await);
+    // Replace the event channel with one whose receiver is already
+    // gone, as it is once the actor task has stopped.
+    let (dead_tx, dead_rx) = mpsc::channel(1);
+    drop(dead_rx);
+    fx.actor.ev_tx = dead_tx;
+    fx.actor.degrade_probe.next_at = Some(Instant::now() - Duration::from_secs(1));
+    fx.actor.service_degrade_probe(Instant::now());
+    assert!(fx.actor.degrade_probe.in_flight.is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p.fences.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "probe lease was never released");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(p.fences.load(Ordering::SeqCst), 1);
+}
+
+/// A probe result already queued when the actor drops also has its
+/// leases released.
+#[tokio::test]
+async fn queued_probe_result_releases_leases_on_actor_drop() {
+    let (bad, good) = ("e3".repeat(32), "e4".repeat(32));
+    let p = Arc::new(ProbeLeasePlacement {
+        fences: AtomicUsize::new(0),
+    });
+    let fx = fixture_with("probe-drop", &bad, &good, &[&bad, &good], true, p.clone());
+    let ok = probe_ok(&fx, &bad, 7);
+    fx.actor
+        .ev_tx
+        .try_send(Ev::DegradeProbeDone {
+            seq: 1,
+            outcomes: vec![ok],
+        })
+        .expect("event queued");
+    let actor = fx.actor;
+    drop(actor);
+    assert_eq!(p.fences.load(Ordering::SeqCst), 1);
+}
+
+/// A probe recovery whose full generation fails to spawn or become
+/// ready restores the last good degraded set and retries it.
+#[tokio::test]
+async fn full_launch_failure_falls_back_to_the_last_degraded_set() {
+    let (bad, good) = ("e5".repeat(32), "e6".repeat(32));
+    let (mut fx, p) = settled_degraded("fallback-retry", &bad, &good).await;
+    let seq = fx.actor.degrade_probe.seq;
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_ok(&fx, &bad, 7)]);
+    assert!(fx.actor.degraded_do.is_empty());
+    assert!(fx.actor.degrade_fallback.is_some());
+    assert_eq!(fx.actor.draining.len(), 1);
+    fx.actor.draining.clear();
+    fx.actor.start_pending_launch(false);
+    assert!(fx.actor.pending.is_some(), "full launch dispatched");
+    let fences_before = p.fences.load(Ordering::SeqCst);
+    fail_pending(&mut fx, "ready").await;
+    assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
+    let fb = fx
+        .actor
+        .degrade_fallback
+        .as_ref()
+        .expect("fallback kept for its bounded retries");
+    assert_eq!(fb.classes, BTreeSet::from([bad.clone()]));
+    assert_eq!(fb.remaining, DEGRADE_FALLBACK_ATTEMPTS - 1);
+    assert!(fx.actor.pending.is_none());
+    assert!(fx.actor.probed.is_empty());
+    assert!(
+        fx.actor.retry_at.is_some(),
+        "immediate degraded retry armed"
+    );
+    assert!(p.fences.load(Ordering::SeqCst) > fences_before);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 1);
+    assert_eq!(fx.actor.degrade_probe.backoff, Duration::from_secs(120));
+    assert!(!fx.actor.degrade_probe.recovering);
+
+    fx.actor.start_pending_launch(false);
+    let pend = fx
+        .actor
+        .pending
+        .as_ref()
+        .expect("degraded retry dispatched");
+    assert_eq!(
+        *fx.degraded.lock().unwrap().last().unwrap(),
+        BTreeSet::from([bad.clone()]),
+        "the retry is assembled without the failed class"
+    );
+    assert!(
+        pend.leases.iter().all(|l| l.scope.class_key == good),
+        "only the healthy class is leased"
+    );
+    let launch_seq = pend.seq;
+    let gen_dir = tmpdir("fallback-retry-gen");
+    let gen = fake_pending_gen(&gen_dir).await;
+    fx.actor.on_ev(Ev::Launched {
+        seq: launch_seq,
+        result: Ok(gen),
+    });
+    assert!(fx.actor.degrade_fallback.is_none());
+    assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
+}
+
+/// The degraded fallback is bounded: after its attempts the tenant
+/// goes back to the normal crash backoff instead of retrying forever.
+#[tokio::test]
+async fn degrade_fallback_retries_are_bounded() {
+    let (bad, good) = ("e7".repeat(32), "e8".repeat(32));
+    let (mut fx, _) = settled_degraded("fallback-bounded", &bad, &good).await;
+    let seq = fx.actor.degrade_probe.seq;
+    fx.actor.degrade_probe.in_flight = Some(seq);
+    fx.actor
+        .on_degrade_probe_done(seq, vec![probe_ok(&fx, &bad, 7)]);
+    fx.actor.draining.clear();
+    fx.actor.start_pending_launch(false);
+    fail_pending(&mut fx, "ready").await;
+    for _ in 0..DEGRADE_FALLBACK_ATTEMPTS {
+        fx.actor.start_pending_launch(false);
+        assert!(fx.actor.pending.is_some(), "degraded fallback retry");
+        fail_pending(&mut fx, "ready").await;
+    }
+    assert!(fx.actor.degrade_fallback.is_none());
+    assert!(fx.actor.pending.is_none());
+    assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
+    assert!(
+        matches!(
+            fx.actor.state,
+            TenantState::Crashed | TenantState::CircuitOpen
+        ),
+        "falls through to crash backoff, got {:?}",
+        fx.actor.state
+    );
+    assert!(fx.actor.retry_at.is_some());
+}
+
+/// A full launch failure before the old degraded generation drained
+/// keeps that generation serving and restores its degraded set.
+#[tokio::test]
+async fn full_launch_failure_keeps_serving_degraded_generation() {
+    let (bad, good) = ("e9".repeat(32), "ea".repeat(32));
+    let (mut fx, p) = settled_degraded("fallback-serving", &bad, &good).await;
+    fx.actor.degraded_do.clear();
+    fx.actor.degrade_probe.note_recovered();
+    let ok = probe_ok(&fx, &bad, 7);
+    let scope = ok.scope.clone();
+    if let Ok(Some((lease, proof))) = ok.result {
+        fx.actor.probed.push((
+            DoLeaseEntry {
+                scope,
+                epoch: lease.epoch,
+                expires_at_ms: lease.expires_at_ms,
+            },
+            proof,
+        ));
+    } else {
+        panic!("probe outcome");
+    }
+    fx.actor.degrade_fallback = Some(DegradeFallback {
+        classes: BTreeSet::from([bad.clone()]),
+        remaining: DEGRADE_FALLBACK_ATTEMPTS,
+    });
+    let active_id = fx.actor.active.as_ref().expect("active degraded gen").id;
+    let fences_before = p.fences.load(Ordering::SeqCst);
+    fx.actor.on_launch_failed(SpawnFailure {
+        reason: "ready",
+        detail: Some("boom".into()),
+    });
+    assert_eq!(fx.actor.active.as_ref().map(|g| g.id), Some(active_id));
+    assert_eq!(fx.actor.degraded_do, BTreeSet::from([bad.clone()]));
+    assert!(fx.actor.degrade_fallback.is_none());
+    assert!(fx.actor.probed.is_empty());
+    assert!(fx.actor.retry_at.is_none());
+    assert_eq!(fx.actor.state, TenantState::Ready);
+    assert_eq!(fx.actor.degrade_probe.re_degrade_streak, 1);
+    assert!(!fx.actor.degrade_probe.recovering);
+    assert_eq!(p.fences.load(Ordering::SeqCst), fences_before + 1);
 }

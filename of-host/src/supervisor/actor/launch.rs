@@ -202,6 +202,7 @@ impl Actor {
         self.publish_degraded_do();
         self.degrade_probe
             .note_full_install(Instant::now(), self.degraded_do.is_empty());
+        self.clear_degrade_fallback();
         self.attributed.clear();
         self.runtime.set_attributed_workers(Vec::new());
         // #433 test seam: the new maps are live and the gate is closed,
@@ -436,6 +437,9 @@ impl Actor {
                 .stats
                 .ready_timeouts
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if self.try_degrade_fallback(now) {
+            return;
         }
         if self.state == TenantState::Waking {
             // Scale-to-zero: a failed WAKE launch never trips into the

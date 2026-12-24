@@ -24,8 +24,10 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   Check the pod control listener, the `WakeSourceKind::Alarm` wake metric and
   the class `_cf_ALARM` scan.
 - **DoClassDegraded**: a DO class failed to launch (lease, restore or
-  integrity check) and the tenant now serves without it; requests to that class
-  fail while the rest of the tenant serves. A background probe retries the
+  integrity check) and the tenant now serves without it; calls to that class
+  fail with retryable `do_class_unavailable` (an uncaught call in a fetch
+  handler returns `503` with `Retry-After: 1`) while the rest of the tenant
+  serves. A background probe retries the
   class with backoff (1 min doubling to 30 min) and switches the tenant back to
   the full generation once it passes. If the class is left out again by the
   real launch, the backoff is kept and escalated; it resets only after the full
