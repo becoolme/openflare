@@ -77,7 +77,9 @@ jobs:
               *.md) ;;
               *) code=true ;;
             esac
-            # Inputs read by scripts/release/generate-third-party-notices.py.
+            # Inputs that affect THIRD_PARTY_NOTICES: dependency manifests
+            # and lockfiles, generator config/template/policy, the generator
+            # itself, and the vendored license texts.
             case "$f" in
               Cargo.lock | */Cargo.lock | Cargo.toml | */Cargo.toml | \
               about.toml | about.hbs | deny.toml | \
