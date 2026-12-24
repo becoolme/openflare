@@ -168,8 +168,12 @@ pub fn takeover_from_store(
         .current_db_path()?
         .ok_or_else(|| TakeoverError::LocalIo("materialized generation missing".into()))?;
 
-    let writer =
-        persister.promote_from_generation(database_id, expected_epoch, sync.to_lsn, &generation)?;
+    let writer = persister.promote_takeover_generation(
+        database_id,
+        expected_epoch,
+        sync.to_lsn,
+        &generation,
+    )?;
     Ok(TakeoverOutcome {
         writer,
         segments_replayed: sync.segments_applied,

@@ -72,6 +72,24 @@ fn response_error(value: &Value, fallback: &str) -> String {
     }
 }
 
+/// Writer-generated job ids are lowercase hex. The id becomes part of the
+/// signed poll path, so never interpolate slashes, control characters or
+/// query text returned over the wire.
+fn valid_takeover_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// A takeover that reports success must have advanced exactly the epoch the
+/// control plane attested and must carry the committed lsn it will publish.
+fn valid_outcome(outcome: &Value, expected_epoch: u64) -> bool {
+    outcome.get("epoch").and_then(|v| v.as_u64()) == Some(expected_epoch + 1)
+        && outcome.get("lsn").and_then(|v| v.as_u64()).is_some()
+}
+
 /// Start `/internal/dbs/<id>/takeover` on the local writer endpoint and poll
 /// it to a terminal state. The op deadline bounds the whole operation; if the
 /// poll times out, of-sql may still finish writer-side and a retry resumes by
@@ -116,6 +134,9 @@ pub async fn takeover_db(
         .get("takeoverId")
         .and_then(|v| v.as_str())
         .ok_or("takeover response missing takeoverId")?;
+    if !valid_takeover_id(takeover_id) {
+        return Err("takeover response invalid takeoverId".into());
+    }
 
     let cap = std::time::Instant::now() + POLL_CAP;
     let deadline = expires_at
@@ -171,10 +192,8 @@ pub async fn takeover_db(
         match value.get("status").and_then(|v| v.as_str()) {
             Some("done") => {
                 let outcome = value.get("outcome").cloned().unwrap_or(value);
-                if outcome.get("epoch").and_then(|v| v.as_u64()).is_none()
-                    || outcome.get("lsn").and_then(|v| v.as_u64()).is_none()
-                {
-                    return Err("takeover outcome missing epoch/lsn".into());
+                if !valid_outcome(&outcome, expected_epoch) {
+                    return Err("takeover outcome has wrong or missing epoch/lsn".into());
                 }
                 return Ok(outcome);
             }
@@ -193,6 +212,32 @@ pub async fn takeover_db(
 #[cfg(test)]
 mod tests {
     use super::takeover_payload;
+
+    #[test]
+    fn takeover_id_validation_rejects_path_text() {
+        assert!(super::valid_takeover_id("abc123"));
+        assert!(!super::valid_takeover_id("../status"));
+        assert!(!super::valid_takeover_id("abc?x=1"));
+        assert!(!super::valid_takeover_id("ABC123"));
+        assert!(!super::valid_takeover_id(""));
+    }
+
+    #[test]
+    fn outcome_must_advance_the_expected_epoch_and_carry_lsn() {
+        assert!(super::valid_outcome(
+            &serde_json::json!({"epoch": 8, "lsn": 42}),
+            7
+        ));
+        assert!(!super::valid_outcome(
+            &serde_json::json!({"epoch": 7, "lsn": 42}),
+            7
+        ));
+        assert!(!super::valid_outcome(
+            &serde_json::json!({"epoch": 9, "lsn": 42}),
+            7
+        ));
+        assert!(!super::valid_outcome(&serde_json::json!({"epoch": 8}), 7));
+    }
 
     #[test]
     fn payload_is_strict() {

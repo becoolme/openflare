@@ -59,7 +59,8 @@ to the new writer.
      tail from `[persistence]`, verifies object hashes, chain continuity and
      SQLite integrity, publishes that image as the epoch `N+1` baseline, CASes
      the manifest and adopts it as the local writer image.
-   - The takeover fails closed if the manifest epoch is not `N`. If a
+   - The takeover fails closed if the manifest epoch is not `N` (or the exact
+     unfinished `N` to `N+1` promotion shape used by crash resume). If a
      concurrent commit moves the object-store head while the image is being
      rebuilt, the final CAS fails instead of rolling acknowledged state back.
      A stale `--expect-epoch` is refused before any object-store or local

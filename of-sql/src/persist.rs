@@ -1643,6 +1643,45 @@ impl Persister {
         expected_lsn: u64,
         generation: &Path,
     ) -> Result<PromotedWriter, PersistError> {
+        self.promote_from_generation_impl(
+            database_id,
+            expected_epoch,
+            expected_lsn,
+            generation,
+            true,
+        )
+    }
+
+    /// Object-store takeover carries the operator's original expected epoch
+    /// across a retry, so an already-promoted current epoch is a fresh input
+    /// epoch rather than proof that this same operation CASed it. Unlike the
+    /// follower path it must not treat `prompted_epoch == expected_epoch` as a
+    /// resume: doing so would reuse an epoch that another writer may already
+    /// have adopted instead of fencing it with `expected_epoch + 1`.
+    pub(crate) fn promote_takeover_generation(
+        &self,
+        database_id: &str,
+        expected_epoch: u64,
+        expected_lsn: u64,
+        generation: &Path,
+    ) -> Result<PromotedWriter, PersistError> {
+        self.promote_from_generation_impl(
+            database_id,
+            expected_epoch,
+            expected_lsn,
+            generation,
+            false,
+        )
+    }
+
+    fn promote_from_generation_impl(
+        &self,
+        database_id: &str,
+        expected_epoch: u64,
+        expected_lsn: u64,
+        generation: &Path,
+        allow_current_epoch_resume: bool,
+    ) -> Result<PromotedWriter, PersistError> {
         let meta = std::fs::metadata(generation).map_err(|e| {
             PersistError::InvalidGeneration(format!(
                 "generation stat {}: {e}",
@@ -1688,10 +1727,11 @@ impl Persister {
             // between CAS and local adoption). The promotion marker is the
             // only unambiguous signal: a normal writer takeover clears it.
             let prompted_epoch = m.epoch;
+            let resume_epoch_matches = prompted_epoch == expected_epoch.saturating_add(1)
+                || (allow_current_epoch_resume && prompted_epoch == expected_epoch);
             let same_promotion = m.lsn == expected_lsn
                 && m.promotion.as_deref() == Some(generation_sha.as_str())
-                && (prompted_epoch == expected_epoch
-                    || prompted_epoch == expected_epoch.saturating_add(1))
+                && resume_epoch_matches
                 && m.snapshot
                     .as_ref()
                     .is_some_and(|s| s.lsn == expected_lsn && s.sha256 == generation_sha)
@@ -1723,12 +1763,17 @@ impl Persister {
                     expected_lsn,
                 });
             }
-            let owner = (m.lsn == 0
-                && m.chain
-                    .last()
-                    .is_some_and(|s| s.epoch == m.epoch && s.first_lsn == 1))
-            .then_some(m.epoch)
-            .or_else(|| epoch_for_lsn(&m.chain, m.lsn));
+            // An epoch that has not committed yet owns no committed lsn, so
+            // `epoch_for_lsn` still resolves the head bytes to the previous
+            // epoch. That empty head span is nevertheless the epoch being
+            // promoted (lsn 0 is only the initial case of the same shape).
+            let empty_head_span = m
+                .chain
+                .last()
+                .is_some_and(|s| s.epoch == m.epoch && s.first_lsn == m.lsn.saturating_add(1));
+            let owner = empty_head_span
+                .then_some(m.epoch)
+                .or_else(|| epoch_for_lsn(&m.chain, m.lsn));
             if owner != Some(m.epoch) {
                 return Err(PersistError::InvalidGeneration(format!(
                     "manifest chain owner {owner:?} != epoch {}",

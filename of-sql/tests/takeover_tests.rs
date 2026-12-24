@@ -511,6 +511,36 @@ fn takeover_resumes_local_adoption_after_a_crash_between_cas_and_install() {
     assert_eq!(count, 1);
 }
 
+#[test]
+fn takeover_of_an_empty_promoted_epoch_still_advances_the_epoch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let promoter = persister(store, clock, tmp.path().join("writer-b"), "takeover-b");
+    let first = takeover_from_store(&promoter, DB, 1, &tmp.path().join("work-a")).unwrap();
+    assert_eq!((first.writer.epoch, first.writer.lsn), (2, 2));
+
+    // Epoch 2 has not committed yet, but it is still the current writer epoch.
+    // A fresh takeover that names it must fence it with epoch 3; it must not be
+    // mistaken for a resume of the earlier takeover merely because the baseline
+    // bytes are unchanged.
+    let second = takeover_from_store(&promoter, DB, 2, &tmp.path().join("work-b")).unwrap();
+    assert!(!second.writer.resumed);
+    assert_eq!((second.writer.epoch, second.writer.lsn), (3, 2));
+    let manifest = promoter.read_manifest_doc(DB).unwrap().unwrap();
+    assert_eq!((manifest.epoch, manifest.lsn), (3, 2));
+}
+
 async fn response_json(res: axum::response::Response) -> serde_json::Value {
     let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
         .await
