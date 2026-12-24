@@ -476,3 +476,47 @@ fn advisory_acquire_failure_still_consumes_the_clean_exit_proof() {
         out[0].result
     );
 }
+
+/// A failed parent-directory fsync when clearing the replay-pending
+/// marker must fail the launch closed. The unlink already happened, so
+/// the retry must sync the parent before launching and keep local data.
+#[test]
+fn replay_marker_clear_fsync_failure_fails_closed_until_retry() {
+    let fx = b1_fixture_mode("rd-marker-clear-fsync", B1End::Live);
+    let want = crate::do_snapshot::ReplayPending {
+        snap_epoch: fx.epoch.0,
+        snap_seq: 42,
+        writer_epoch: fx.epoch.0,
+    };
+    crate::do_snapshot::mark_replay_pending(&fx.scope, want).unwrap();
+    let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+    assert!(marker.exists(), "marker planted");
+    let parent = fx.scope.class_dir.parent().unwrap().to_path_buf();
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::Lease(fx.epoch),
+        transfer_src: None,
+    }];
+    {
+        let _guard = crate::do_snapshot::fsync_faults::block(&parent);
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("replay marker clear"),
+                "must fail at the marker clear: {detail}"
+            ),
+            other => panic!("failed marker-clear fsync must fail closed: {other:?}"),
+        }
+        assert!(!marker.exists(), "the marker itself was unlinked");
+    }
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(out[0].result.is_ok(), "retry: {:?}", out[0].result);
+    assert!(!marker.exists());
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    assert_eq!(get_val(&db, "b").as_deref(), Some("2"), "chain kept");
+    assert_eq!(
+        get_val(&db, "live").as_deref(),
+        Some("3"),
+        "live commit kept"
+    );
+}

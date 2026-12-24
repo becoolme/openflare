@@ -1004,7 +1004,7 @@ pub fn replay_pending(scope: &PlacementScope) -> Option<ReplayPending> {
 /// already observed the operation succeed.
 pub(crate) fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(test)]
-    if fsync_faults::is_blocked(dir) {
+    if fsync_faults::should_fail(dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "injected directory fsync failure",

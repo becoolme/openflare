@@ -486,6 +486,10 @@ fn apply_frames_to_image(
             "integrity_check failed for {stem}"
         )));
     }
+    // Flush the staged image's data before the caller renames it into
+    // place: the parent-directory fsync persists the new name, but a
+    // power loss could still drop unsynced data pages of the file.
+    f.sync_all().map_err(WalErr::Io)?;
     Ok(())
 }
 

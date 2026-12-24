@@ -745,6 +745,43 @@ mod tests {
             .exists());
     }
 
+    #[test]
+    fn move_class_dir_final_fsync_failure_rolls_back_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("do");
+        let key = "a".repeat(64);
+        let src_worker = tenant.join("w1");
+        let src = src_worker.join(&key);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("obj1.sqlite"), b"db").unwrap();
+        let src_marker = src_worker.join(format!("{key}.wal-replay-pending"));
+        std::fs::write(&src_marker, b"pending").unwrap();
+        let dst_worker = tenant.join("w2");
+        let dst = dst_worker.join(&key);
+        let dst_marker = dst_worker.join(format!("{key}.wal-replay-pending"));
+
+        {
+            // First fsync (sibling phase) passes, final fsync after the
+            // class-dir rename fails.
+            let _guard = crate::do_snapshot::fsync_faults::fail_after(&src_worker, 1);
+            let err = move_class_dir(&tenant, "w1", &key, &dst).unwrap_err();
+            assert!(matches!(err, HandoffError::Io(_)));
+        }
+        assert!(
+            src.join("obj1.sqlite").exists(),
+            "class dir rolled back to source on failed final fsync"
+        );
+        assert!(src_marker.exists(), "sibling marker rolled back to source");
+        assert!(!dst.exists(), "no class dir left at destination");
+        assert!(!dst_marker.exists(), "no marker left at destination");
+
+        let moved = move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+        assert_eq!(moved, HandoffMove::Moved);
+        assert!(dst.join("obj1.sqlite").exists());
+        assert!(dst_marker.exists());
+        assert!(!src_marker.exists());
+    }
+
     /// The next name is the base until it is taken, then the smallest
     /// free generation above every existing one. Marker and sibling
     /// entries never make a generation look occupied.
