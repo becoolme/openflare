@@ -44,7 +44,7 @@ impl Actor {
         ) && self.pending.is_none()
             && self.retry_at.is_some_and(|t| now >= t)
         {
-            self.retry_at = None;
+            self.set_retry_at(None);
             self.transit(Transition::RetryBegin);
             self.start_pending_launch(true);
         }
@@ -142,7 +142,7 @@ impl Actor {
                 "prewarm expired; falling back to serialized switch"
             );
             // Same-turn retry — the serialized path owns the switch.
-            self.retry_at = Some(now);
+            self.set_retry_at(Some(now));
         }
         self.service_do_leases(now);
         self.service_pre_deploy();

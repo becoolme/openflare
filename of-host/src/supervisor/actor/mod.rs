@@ -778,6 +778,14 @@ impl Actor {
         }
     }
 
+    /// Arm or clear the retry timer and publish its due instant, so a
+    /// cold-start hold can tell a retry due before its deadline from
+    /// one due after it.
+    pub(super) fn set_retry_at(&mut self, retry_at: Option<Instant>) {
+        self.retry_at = retry_at;
+        self.runtime.set_retry_at(retry_at);
+    }
+
     fn transit(&mut self, event: Transition) {
         match self.state.transition(event) {
             Ok(next) => self.set_state(next),

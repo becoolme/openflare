@@ -88,6 +88,10 @@ pub type InstallSwapHook = dyn Fn(&TenantRuntime) + Send + Sync;
 pub struct TenantRuntime {
     pub(super) tenant_id: String,
     state: AtomicU8,
+    /// Instant the actor's armed launch retry is due (`None` while a
+    /// launch is in flight or no retry is scheduled). Cold-start holds
+    /// compare it with their deadline.
+    retry_at: arc_swap::ArcSwapOption<Instant>,
     pub(super) routing: ArcSwap<BTreeMap<String, Arc<EndpointSlot>>>,
     /// T37b: `workerId → sock-qconsumer-<id>` slot map (empty for
     /// workers without `queueConsumers`).
@@ -215,6 +219,10 @@ pub struct TenantRuntime {
     /// instead of on the next reload tick. Unset in unit tests / any
     /// host that does not publish routes.
     route_wake: std::sync::OnceLock<Arc<Notify>>,
+    /// Cold-start holds watch this to wake when the tenant's launch
+    /// state or failure diagnostics change, so a request held during a
+    /// healthy launch fails fast if that launch starts failing.
+    state_changed: Notify,
 }
 
 impl TenantRuntime {
@@ -223,6 +231,7 @@ impl TenantRuntime {
         Arc::new(Self {
             tenant_id: tenant_id.into(),
             state: AtomicU8::new(TenantState::Starting.as_u8()),
+            retry_at: arc_swap::ArcSwapOption::from(None),
             routing: ArcSwap::from_pointee(BTreeMap::new()),
             qconsumer_routing: ArcSwap::from_pointee(BTreeMap::new()),
             wfops_routing: ArcSwap::from_pointee(BTreeMap::new()),
@@ -258,6 +267,7 @@ impl TenantRuntime {
             gate_notify: Notify::new(),
             install_swap_hook: std::sync::Mutex::new(None),
             route_wake: std::sync::OnceLock::new(),
+            state_changed: Notify::new(),
         })
     }
 
@@ -536,7 +546,12 @@ impl TenantRuntime {
 
     /// Record/clear the assemble-failure reason (converger write side).
     pub fn set_assemble_error(&self, reason: Option<String>) {
-        self.assemble_error.store(reason.map(std::sync::Arc::new));
+        let prev = self
+            .assemble_error
+            .swap(reason.clone().map(std::sync::Arc::new));
+        if prev.as_deref().map(String::as_str) != reason.as_deref() {
+            self.notify_state_changed();
+        }
     }
 
     /// Sanitized stderr tail of the last launch failure, if any
@@ -548,7 +563,60 @@ impl TenantRuntime {
     /// Record/clear the launch-failure diagnostic (actor write side).
     /// Input is ALREADY sanitized + secret-redacted at capture.
     pub fn set_last_error(&self, detail: Option<String>) {
-        self.last_error.store(detail.map(std::sync::Arc::new));
+        let prev = self
+            .last_error
+            .swap(detail.clone().map(std::sync::Arc::new));
+        if prev.as_deref().map(String::as_str) != detail.as_deref() {
+            self.notify_state_changed();
+        }
+    }
+
+    /// Whether a cold-start request for this tenant should fail fast
+    /// instead of waiting in the ingress hold until `hold_deadline`.
+    ///
+    /// True only when the tenant cannot plausibly serve before the
+    /// deadline: it is down for good or for a cooldown (`CircuitOpen`,
+    /// `Draining`, `Stopped`), or, while `Starting`/`Crashed`, an
+    /// assembly failure or a non-retryable launch failure is recorded,
+    /// or the armed retry is due after the deadline. A launch waiting
+    /// out a DO lease or handoff (`do-placement-unavailable`,
+    /// `do-transfer-handoff`), a degraded listener bind, or a crash
+    /// with a retry due before the deadline is still progressing: the
+    /// request keeps holding and the retry's state change wakes it.
+    pub fn cold_start_failing(&self, hold_deadline: Instant) -> bool {
+        match self.state() {
+            TenantState::CircuitOpen | TenantState::Draining | TenantState::Stopped => true,
+            TenantState::Starting | TenantState::Crashed => {
+                if self.assemble_error.load().is_some() {
+                    return true;
+                }
+                if self
+                    .last_error
+                    .load()
+                    .as_deref()
+                    .is_some_and(|detail| launch_error_is_fatal(detail.as_str()))
+                {
+                    return true;
+                }
+                self.retry_at
+                    .load()
+                    .as_deref()
+                    .is_some_and(|due| *due > hold_deadline)
+            }
+            _ => false,
+        }
+    }
+
+    /// Wake cold-start holds re-evaluating this tenant's state.
+    pub(crate) fn notify_state_changed(&self) {
+        self.state_changed.notify_waiters();
+    }
+
+    /// Register a cold-start-hold wake for this tenant's state changes.
+    /// As with `switch_gate.cleared`, the caller MUST enable the future
+    /// before re-checking [`Self::cold_start_failing`].
+    pub(crate) fn state_changed_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.state_changed.notified()
     }
 
     /// Publish the serving fingerprint (actor write side, on install).
@@ -810,6 +878,12 @@ impl TenantRuntime {
         self.set_state(state);
     }
 
+    /// Test hook: stage the actor's armed launch-retry instant.
+    #[doc(hidden)]
+    pub fn test_set_retry_at(&self, retry_at: Option<Instant>) {
+        self.set_retry_at(retry_at);
+    }
+
     /// Hibernation commit: empty every route map (the actor already
     /// dropped `serving`). Actor write side.
     pub(crate) fn clear_routes(&self) {
@@ -846,6 +920,35 @@ impl TenantRuntime {
     }
 
     pub(super) fn set_state(&self, state: TenantState) {
-        self.state.store(state.as_u8(), Ordering::SeqCst);
+        let prev = TenantState::from_u8(self.state.swap(state.as_u8(), Ordering::SeqCst));
+        if prev != state {
+            self.notify_state_changed();
+        }
     }
+
+    /// Actor-side: publish when the armed launch retry is due
+    /// (`None`: no retry armed).
+    pub(crate) fn set_retry_at(&self, retry_at: Option<Instant>) {
+        let prev = self.retry_at.swap(retry_at.map(Arc::new));
+        if prev.as_deref().copied() != retry_at {
+            self.notify_state_changed();
+        }
+    }
+}
+
+/// `last_error` labels of a launch waiting out a DO lease or handoff
+/// (the previous process's lease TTL, or a concurrent pipeline run
+/// holding the scope). The pipeline arms a short retry that normally
+/// succeeds within seconds, so a cold-start hold keeps waiting.
+const RETRYABLE_LAUNCH_ERRORS: [&str; 2] = ["do-placement-unavailable", "do-transfer-handoff"];
+
+/// Whether a recorded launch failure means the tenant will not reach
+/// `Ready` without outside help (a cold-start hold should fail fast).
+fn launch_error_is_fatal(detail: &str) -> bool {
+    // Listener bind failures degrade the launch but do not stop it
+    // from reaching Ready.
+    if detail.starts_with("cache-bind:") || detail.starts_with("ae-bind:") {
+        return false;
+    }
+    !RETRYABLE_LAUNCH_ERRORS.contains(&detail)
 }

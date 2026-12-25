@@ -33,6 +33,12 @@ route table exists, or while a configured hostname is still waiting for its
 initial generation; once the table is installed an unconfigured hostname remains
 404 `unknown_host`. Such a request is first held for up to
 `ingress.coldStartHoldMs` (default 60 s) and only gets `host_starting` if
-its route is still not live when that runs out. At most one record per
+its route is still not live when that runs out, or fails fast with
+`host_starting` when the owning tenant cannot plausibly serve before the
+request's deadline (assembly or non-retryable launch failure recorded,
+next retry due after the deadline, circuit open, draining or stopped; a
+DO lease/handoff wait or a crash with a near retry keeps holding).
+Requests before the first route table share one unattributed bucket and
+wait at most 1/12 of that budget (5 s by default). At most one record per
 `(worker, code)` per second is emitted; the number of coalesced events is
 attached to the next record.

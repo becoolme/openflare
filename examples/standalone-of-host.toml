@@ -173,7 +173,8 @@ maxBodyBytes = 1048576
 # switchHoldMs = 10000
 # switchHoldMaxMs = 60000
 # Wait for a hostname whose tenant is still launching after a restart
-# (0 = immediate 503 host_starting).
+# (0 = immediate 503 host_starting). Requests before the first route
+# table use a shorter, unattributed hold (1/12 of this budget).
 # coldStartHoldMs = 60000
 # switchHoldMaxReqs = 256
 # switchHoldMaxBytes = 33554432

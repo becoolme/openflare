@@ -306,7 +306,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_cold_start_hold_rejects_total",
-        "Requests refused during a cold-start hold (capacity|timeout).",
+        "Requests refused during a cold-start hold (capacity|timeout|tenant_failing).",
     );
     r.declare_gauge(
         "of_host_cold_start_held_inflight",

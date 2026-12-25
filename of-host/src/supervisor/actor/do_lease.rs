@@ -415,7 +415,7 @@ impl Actor {
             self.runtime
                 .set_last_error(Some("do-placement-unavailable".into()));
             self.abort_pending();
-            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            self.set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
         }
         if let Some(at) = self.renew_probed(now, now_ms, renew_margin) {
             wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
@@ -498,7 +498,7 @@ impl Actor {
             self.runtime.set_active_pid(0);
             self.runtime.stats.crashes.fetch_add(1, Ordering::Relaxed);
             self.transit(Transition::Crash);
-            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            self.set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
         }
     }
 

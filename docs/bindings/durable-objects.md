@@ -180,11 +180,23 @@ held at ingress for up to `ingress.coldStartHoldMs` (default 60 s) and
 continue as soon as the route goes live. A hostname that turns out not to
 be configured once the table is installed gets the usual `404`
 `unknown_host`; a request still waiting when the budget runs out gets the
-retryable `503` `host_starting` with `Retry-After: 1`. Held requests are
-bounded per tenant by `switchHoldMaxReqs` and `switchHoldMaxBytes`; requests
-that arrive before any table names their hostname share one extra bucket
-with the same caps. Rejects increment
-`of_host_cold_start_hold_rejects_total{reason="timeout"|"capacity"}`.
+retryable `503` `host_starting` with `Retry-After: 1`. When the owning
+tenant cannot plausibly serve before the request's deadline (an assembly
+failure or a non-retryable launch failure is recorded, its next launch
+retry is due after the deadline, or it is circuit open, draining or
+stopped), the hold fails fast with that same `503` `host_starting` and
+`Retry-After: 1` instead of waiting out the budget; a request already held
+is woken whenever the tenant's launch state changes and re-checked. A
+launch that is waiting out a DO lease or handoff (`do-placement-unavailable`
+/ `do-transfer-handoff`, e.g. the previous process's lease still has a few
+seconds of TTL after a host restart), or a crash whose retry is due before
+the deadline, is still progressing: the request keeps holding and is
+served once the retry launches. Held requests
+are bounded per tenant by `switchHoldMaxReqs` and `switchHoldMaxBytes`;
+requests that arrive before any table names their hostname share one extra
+bucket with the same caps and wait at most 1/12 of the configured budget
+(5 s at the 60 s default). Rejects increment
+`of_host_cold_start_hold_rejects_total{reason="timeout"|"capacity"|"tenant_failing"}`.
 
 **What the hold does not cover.** It does not hold requests when
 `switchHoldMs = 0` (holding disabled: immediate `503` with reason
@@ -271,7 +283,7 @@ doStandbySwitch = false         # activate a waiting process instead of reloadin
 | --- | --- | --- | --- |
 | `ingress.switchHoldMs` | `10000` | `0`-`300000` | Base serialized-switch budget. Caps the old generation's drain at `switchHoldMs - doSwitchWaitUntilGraceMs`. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
 | `ingress.switchHoldMaxMs` | `60000`, or `switchHoldMs` if that is larger | `1`-`600000` | Ceiling on the extended wait of requests held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when both are set and holding is on. |
-| `ingress.coldStartHoldMs` | `60000` | `0`-`300000` | Longest wait for a hostname while the host is starting (no route table yet, or the tenant's first generation not ready). `0` disables it: an immediate `503` `host_starting`. |
+| `ingress.coldStartHoldMs` | `60000` | `0`-`300000` | Longest wait for a hostname while the host is starting (no route table yet, or the tenant's first generation not ready). `0` disables it: an immediate `503` `host_starting`. Failing tenant launches fail fast instead of waiting; unattributed requests (before the first route table) wait at most 1/12 of this budget. |
 | `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
 | `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
 | `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
@@ -645,6 +657,17 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-23: The cold-start hold now fails fast with the retryable `503`
+  `host_starting` (and `Retry-After: 1`) when the owning tenant cannot
+  plausibly serve before the request's deadline (assembly or non-retryable
+  launch failure recorded, next retry due after the deadline, circuit open,
+  draining or stopped), including waking requests already held when that
+  happens. DO lease/handoff waits (`do-placement-unavailable`,
+  `do-transfer-handoff`) and crashes with a retry due before the deadline
+  keep holding. Requests before the first route table still share the
+  unattributed bucket, but now wait at most 1/12 of
+  `ingress.coldStartHoldMs`. New reject reason `tenant_failing` on
+  `of_host_cold_start_hold_rejects_total`.
 - 2026-12-23: Requests for a hostname whose tenant is still launching after
   a host restart are now held at ingress (new `ingress.coldStartHoldMs`,
   default 60000; `0` restores the immediate `503` `host_starting`) instead of

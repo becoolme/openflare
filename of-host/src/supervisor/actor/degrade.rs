@@ -45,7 +45,7 @@ impl Actor {
             self.release_probed();
             self.note_redegrade(now);
             self.publish_degraded_do();
-            self.retry_at = None;
+            self.set_retry_at(None);
             tracing::warn!(
                 tenant = %self.tenant_id,
                 classes = ?self.degraded_do,
@@ -68,7 +68,7 @@ impl Actor {
         self.release_probed();
         self.note_redegrade(now);
         self.publish_degraded_do();
-        self.retry_at = Some(now);
+        self.set_retry_at(Some(now));
         tracing::warn!(
             tenant = %self.tenant_id,
             classes = ?self.degraded_do,

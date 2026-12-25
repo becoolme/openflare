@@ -279,7 +279,7 @@ impl Actor {
         self.latched_digest = None;
         self.half_open = false;
         self.cooldown_until = None;
-        self.retry_at = None;
+        self.set_retry_at(None);
         self.runtime.set_last_error(None);
         self.sweep_gen_dirs();
         if self.state != TenantState::Ready {
@@ -488,7 +488,7 @@ impl Actor {
             );
             self.switch_fail_streak += 1;
             if self.switch_fail_streak >= self.max_switch_failures {
-                self.retry_at = None;
+                self.set_retry_at(None);
                 self.runtime
                     .stats
                     .switch_latched
@@ -519,7 +519,8 @@ impl Actor {
                 }
                 return;
             }
-            self.retry_at = Some(now + self.next_backoff_delay());
+            let delay = self.next_backoff_delay();
+            self.set_retry_at(Some(now + delay));
             self.transit(Transition::LaunchFailed);
             match &failure.detail {
                 Some(detail) => tracing::warn!(
@@ -571,10 +572,12 @@ impl Actor {
             // land in Crashed with the same backoff retry, which
             // `on_tick` relaunches from.
             self.transit(Transition::Crash);
-            self.retry_at = Some(now + self.next_backoff_delay());
+            let delay = self.next_backoff_delay();
+            self.set_retry_at(Some(now + delay));
         } else {
             self.transit(Transition::LaunchFailed);
-            self.retry_at = Some(now + self.next_backoff_delay());
+            let delay = self.next_backoff_delay();
+            self.set_retry_at(Some(now + delay));
         }
     }
 
@@ -649,11 +652,13 @@ impl Actor {
                 self.transit(Transition::Crash);
                 // PT1: watchdog-ordered exits skip backoff — a spin
                 // tenant's replacement must take over immediately.
-                self.retry_at = Some(if runaway_exit {
+                let retry_at = if runaway_exit {
                     now
                 } else {
-                    now + self.next_backoff_delay()
-                });
+                    let delay = self.next_backoff_delay();
+                    now + delay
+                };
+                self.set_retry_at(Some(retry_at));
                 tracing::warn!(tenant = %self.tenant_id, gen = id, runaway = runaway_exit, "serving generation crashed");
             }
             for slot in gen.slots.values() {
