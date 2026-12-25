@@ -18,6 +18,7 @@ fn register_pending_launch(actor: &mut Actor, dir: &Path) {
         prewarm_swap: false,
         cold_workers: Default::default(),
         child_pid: Arc::new(AtomicU32::new(0)),
+        integrity_rechecks: Vec::new(),
     });
 }
 

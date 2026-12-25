@@ -109,6 +109,29 @@ fn fingerprint(metadata: &std::fs::Metadata) -> TokenFileFingerprint {
 
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
+#[cfg(unix)]
+fn validate_token_file_access(
+    path: &std::path::Path,
+    mode: u32,
+    owner: u32,
+    expected_owner: u32,
+) -> Result<(), String> {
+    let permissions = mode & 0o777;
+    if permissions != 0o600 {
+        return Err(format!(
+            "token file {} must be mode 0600 (got {permissions:03o})",
+            path.display()
+        ));
+    }
+    if owner != expected_owner {
+        return Err(format!(
+            "token file {} is owned by another user",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn validate_token_file_metadata(
     path: &std::path::Path,
     metadata: &std::fs::Metadata,
@@ -124,6 +147,13 @@ fn validate_token_file_metadata(
             "token file {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        let expected_owner = unsafe { libc::geteuid() };
+        validate_token_file_access(path, metadata.mode(), metadata.uid(), expected_owner)?;
     }
     Ok(())
 }
@@ -305,9 +335,18 @@ impl TokenProvider for FileTokenProvider {
 mod tests {
     use super::*;
 
+    fn write_token(path: &std::path::Path, contents: &str) {
+        std::fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     fn rewrite_atomic(path: &std::path::Path, contents: &str) {
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, contents).unwrap();
+        write_token(&tmp, contents);
         std::fs::rename(&tmp, path).unwrap();
     }
 
@@ -315,7 +354,7 @@ mod tests {
     fn file_provider_reloads_atomically_rewritten_token() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        std::fs::write(&path, "old-token\n").unwrap();
+        write_token(&path, "old-token\n");
         let provider = FileTokenProvider::open(&path).unwrap();
         assert_eq!(provider.token(), "old-token");
 
@@ -328,7 +367,7 @@ mod tests {
     fn file_provider_keeps_last_good_token_while_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        std::fs::write(&path, "good-token").unwrap();
+        write_token(&path, "good-token");
         let provider = FileTokenProvider::open(&path).unwrap();
         let backup = dir.path().join("token-away");
         std::fs::rename(&path, &backup).unwrap();
@@ -343,7 +382,7 @@ mod tests {
     fn file_provider_keeps_last_good_token_for_an_invalid_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        std::fs::write(&path, "good-token").unwrap();
+        write_token(&path, "good-token");
         let provider = FileTokenProvider::open(&path).unwrap();
 
         rewrite_atomic(&path, "bad\ntoken");
@@ -358,7 +397,7 @@ mod tests {
     fn provider_debug_never_contains_the_token() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
-        std::fs::write(&path, "secret-token").unwrap();
+        write_token(&path, "secret-token");
         let provider = FileTokenProvider::open(&path).unwrap();
         let debug = format!("{provider:?}");
         assert!(debug.contains("FileTokenProvider"));
@@ -372,7 +411,7 @@ mod tests {
         assert!(FileTokenProvider::open(&missing).is_err());
 
         let oversized = dir.path().join("oversized");
-        std::fs::write(&oversized, "a".repeat(4097)).unwrap();
+        write_token(&oversized, &"a".repeat(4097));
         assert!(FileTokenProvider::open(&oversized).is_err());
 
         #[cfg(unix)]
@@ -385,11 +424,69 @@ mod tests {
             ("non-ascii", "\u{4e2d}"),
         ] {
             let path = dir.path().join(name);
-            std::fs::write(&path, contents).unwrap();
+            write_token(&path, contents);
             assert!(
                 FileTokenProvider::open(&path).is_err(),
                 "{name} must be rejected"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_provider_rejects_bad_mode_and_foreign_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "secret-token").unwrap();
+        for mode in [0o644, 0o640, 0o666, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = FileTokenProvider::open(&path).unwrap_err();
+            assert!(
+                err.contains("must be mode 0600"),
+                "mode {mode:o} must be rejected: {err}"
+            );
+            assert!(!err.contains("secret-token"));
+        }
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(FileTokenProvider::open(&path).is_ok());
+        assert!(validate_token_file_access(&path, 0o600, 1000, 1000).is_ok());
+        assert!(validate_token_file_access(&path, 0o644, 1000, 1000).is_err());
+        assert!(validate_token_file_access(&path, 0o600, 1001, 1000).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_provider_keeps_last_good_token_after_mode_drift() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        write_token(&path, "good-token");
+        let provider = FileTokenProvider::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Direct rewrite keeps the loose mode; the new value must be ignored.
+        std::fs::write(&path, "insecure-token").unwrap();
+        assert_eq!(provider.token(), "good-token");
+        rewrite_atomic(&path, "rotated-token");
+        assert_eq!(provider.token(), "rotated-token");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_provider_follows_rotated_symlink_to_0600_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("token");
+        let target_a = dir.path().join("token-a");
+        let target_b = dir.path().join("token-b");
+        write_token(&target_a, "token-a");
+        write_token(&target_b, "token-b");
+        std::os::unix::fs::symlink(&target_a, &link).unwrap();
+        let provider = FileTokenProvider::open(&link).unwrap();
+        assert_eq!(provider.token(), "token-a");
+        let tmp_link = dir.path().join("token-next");
+        std::os::unix::fs::symlink(&target_b, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &link).unwrap();
+        assert_eq!(provider.token(), "token-b");
     }
 }

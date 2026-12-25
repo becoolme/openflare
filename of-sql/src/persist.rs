@@ -16,6 +16,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod gc;
+mod promote;
+
 /// Persistence config (the runtime form of `[persistence]`).
 #[derive(Debug, Clone)]
 pub struct PersistConfig {
@@ -309,6 +312,13 @@ pub const GC_PASS_PAUSE: std::time::Duration = std::time::Duration::from_millis(
 /// This is bounded retention, not PITR: GC still deletes everything older than the window.
 pub const SNAP_RETENTION: usize = 2;
 
+/// Issue #1392: default per-database byte budget for retained baseline snapshots
+/// (Time Travel included). GC drops the oldest eligible baselines first when the
+/// retained set exceeds this bound; 0 disables the budget. The current manifest
+/// baseline (and, with Time Travel enabled, the oldest retained baseline that
+/// anchors the window) is never dropped, so one oversized database can exceed it.
+pub const DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// RV-R66: result of one GC pass (observable, errors not swallowed).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GcReport {
@@ -425,6 +435,8 @@ pub struct Persister {
     kind: crate::paths::ResourceKind,
     /// Time Travel retention window (ms). 0 = disabled (bounded two-snapshot GC only).
     time_travel_retention_ms: u64,
+    /// Issue #1392: per-database byte budget for retained baselines (0 = unlimited).
+    retained_snapshot_max_bytes: u64,
     /// Published segment cap in bytes (<= [`seg::SEG_MAX_BYTES`]). A commit whose page images
     /// do not fit in one segment is split into a contiguous lsn chain.
     max_segment_bytes: usize,
@@ -432,6 +444,8 @@ pub struct Persister {
     /// periodic sweeper. Checkpoints run under the writer lock, so they only
     /// record the id here; listing/deleting happens off that lock.
     pending_orphan_gc: Mutex<PendingOrphanGc>,
+    /// Issue #1392: round-robin cursor for timer discovery of idle databases.
+    discovery_cursor: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Persister {
@@ -487,8 +501,10 @@ impl Persister {
             db_root,
             kind,
             time_travel_retention_ms: 0,
+            retained_snapshot_max_bytes: DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES,
             max_segment_bytes: seg::SEG_MAX_BYTES,
             pending_orphan_gc: Mutex::new(PendingOrphanGc::default()),
+            discovery_cursor: Mutex::new(None),
         }
     }
 
@@ -497,6 +513,19 @@ impl Persister {
     pub fn with_time_travel_retention(mut self, ms: u64) -> Self {
         self.time_travel_retention_ms = ms;
         self
+    }
+
+    /// Issue #1392: set the per-database byte budget for retained baseline
+    /// snapshots (Time Travel included). 0 disables the budget. GC drops the
+    /// oldest eligible baselines first when the retained set exceeds it.
+    pub fn with_retained_snapshot_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.retained_snapshot_max_bytes = max_bytes;
+        self
+    }
+
+    /// Current per-database retained-baseline byte budget (0 = unlimited).
+    pub fn retained_snapshot_max_bytes(&self) -> u64 {
+        self.retained_snapshot_max_bytes
     }
 
     /// Lower the published segment cap (bytes). Producing several smaller segments per commit
@@ -750,6 +779,40 @@ impl Persister {
         )
     }
 
+    /// Whether the local image can be trusted as exactly the manifest-acked
+    /// `lsn` before it is folded or rewritten. This is the same triple evidence
+    /// cold-open claim requires: final marker, parseable WAL, and the recorded
+    /// physical frame count.
+    pub(crate) fn local_file_trusted(&self, database_id: &str, lsn: u64) -> bool {
+        let dir = self.db_dir(database_id);
+        dir.join("db.sqlite").exists()
+            && match self.read_sidecar(&dir) {
+                Some(sc) if sc.trusted(lsn) => self.local_wal_frames(&dir) == Some(sc.file_frames),
+                _ => false,
+            }
+    }
+
+    /// Record that the committed WAL was folded into `db.sqlite` and truncated.
+    /// The lsn is already manifest-acked; only the local physical-frame evidence
+    /// changes. Engine shutdown uses this before closing the last SQLite handle,
+    /// because that close otherwise removes the WAL while the marker still
+    /// describes its pre-close frame count.
+    pub(crate) fn mark_wal_truncated(
+        &self,
+        database_id: &str,
+        lsn: u64,
+    ) -> Result<(), PersistError> {
+        self.write_sidecar(
+            &self.db_dir(database_id),
+            &Sidecar {
+                v: 1,
+                lsn,
+                file_frames: 0,
+                intent: false,
+            },
+        )
+    }
+
     /// RV-R31 #2: full parse of the local `-wal` (header + salt + cumulative
     /// checksum over the whole chain, **consumed through end of file**) -> return the physical frame count;
     /// any torn / other-generation / broken-chain / non-frame-aligned tail -> None (local not trusted).
@@ -967,13 +1030,7 @@ impl Persister {
                         // `-wal` is fully parseable from header to end of file;
                         // the parsed frame count equals the physical frame count recorded in the marker. Missing any one means
                         // the local copy is incomplete -> go through restore (fail closed).
-                        let sidecar_ok = local_exists
-                            && match self.read_sidecar(&dir) {
-                                Some(sc) if sc.trusted(m.lsn) => {
-                                    self.local_wal_frames(&dir) == Some(sc.file_frames)
-                                }
-                                _ => false,
-                            };
+                        let sidecar_ok = self.local_file_trusted(database_id, m.lsn);
                         if sidecar_ok {
                             // A crash can interrupt adoption between the durable sidecar
                             // write and backup cleanup. The trusted local image is the
@@ -1482,7 +1539,7 @@ impl Persister {
         {
             // Read page_size from the snapshot (offset 16, 2 bytes BE; 1 means 65536).
             use std::io::{Read, Seek, SeekFrom};
-            if plan.snapshot.is_some() {
+            if plan.snapshot.as_ref().is_some_and(|s| s.size > 0) {
                 let mut f = std::fs::File::open(&tmp)
                     .map_err(|e| PersistError::LocalIo(format!("snap open: {e}")))?;
                 let mut hdr = [0u8; 2];
@@ -1620,178 +1677,6 @@ impl Persister {
         Ok(())
     }
 
-    /// Promote a verified follower generation to writer.
-    ///
-    /// Stages (all fail closed, in this order):
-    /// 1. verify the generation file (shape, size cap, integrity, sha256) and
-    ///    that its `(epoch, lsn)` is the manifest head;
-    /// 2. upload the generation as the new epoch's baseline snapshot (an
-    ///    object-store put, idempotent by content);
-    /// 3. CAS the manifest to `epoch + 1` with a fresh lease, the promoted
-    ///    snapshot and a new epoch span starting at `lsn + 1`;
-    /// 4. adopt the generation as this writer's local `db.sqlite` plus the
-    ///    `.of-lsn` sidecar, so a later claim needs no restore.
-    ///
-    /// A crash after step 3 is resumable: a rerun observes the promoted
-    /// manifest (same lsn, same snapshot sha256, same epoch span) and only
-    /// completes step 4. A writer still holding the old epoch cannot commit
-    /// after step 3 because its manifest CAS carries the old etag.
-    pub fn promote_from_generation(
-        &self,
-        database_id: &str,
-        expected_epoch: u64,
-        expected_lsn: u64,
-        generation: &Path,
-    ) -> Result<PromotedWriter, PersistError> {
-        if expected_lsn == 0 {
-            return Err(PersistError::InvalidGeneration(
-                "an empty database cannot be promoted".into(),
-            ));
-        }
-        let meta = std::fs::metadata(generation).map_err(|e| {
-            PersistError::InvalidGeneration(format!(
-                "generation stat {}: {e}",
-                generation.display()
-            ))
-        })?;
-        if !meta.is_file() || meta.len() == 0 {
-            return Err(PersistError::InvalidGeneration(
-                "generation is not a non-empty regular file".into(),
-            ));
-        }
-        if meta.len() > self.cfg.snapshot_max_bytes {
-            return Err(PersistError::SnapshotTooLarge(meta.len()));
-        }
-        match crate::wal::integrity_ok(generation) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(PersistError::InvalidGeneration(
-                    "generation failed integrity_check".into(),
-                ))
-            }
-            Err(e) => {
-                return Err(PersistError::InvalidGeneration(format!(
-                    "generation integrity_check: {e}"
-                )))
-            }
-        }
-        let generation_sha = sha256_file(generation)?;
-
-        for _ in 0..3 {
-            let Some((m, etag)) = self.read_manifest(database_id)? else {
-                return Err(PersistError::InvalidGeneration(
-                    "manifest does not exist".into(),
-                ));
-            };
-            if m.tombstone {
-                return Err(PersistError::Tombstoned);
-            }
-
-            // A rerun may observe the manifest BEFORE the promotion (the
-            // caller's expected epoch) or AFTER it (the manifest already
-            // carries the promoted epoch because the first attempt crashed
-            // between CAS and local adoption). The promotion marker is the
-            // only unambiguous signal: a normal writer takeover clears it.
-            let prompted_epoch = m.epoch;
-            let same_promotion = m.lsn == expected_lsn
-                && m.promotion.as_deref() == Some(generation_sha.as_str())
-                && (prompted_epoch == expected_epoch
-                    || prompted_epoch == expected_epoch.saturating_add(1))
-                && m.snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.lsn == expected_lsn && s.sha256 == generation_sha)
-                && m.chain.iter().any(|span| {
-                    span.epoch == prompted_epoch && span.first_lsn == expected_lsn.saturating_add(1)
-                });
-            if same_promotion {
-                let snapshot = m
-                    .snapshot
-                    .clone()
-                    .ok_or_else(|| PersistError::InvalidGeneration("missing snapshot".into()))?;
-                let db_file = self.adopt_generation(database_id, generation, expected_lsn)?;
-                let handle = ManifestHandle::from_manifest(&m, etag);
-                return Ok(PromotedWriter {
-                    previous_epoch: prompted_epoch.saturating_sub(1),
-                    previous_lsn: expected_lsn,
-                    epoch: prompted_epoch,
-                    lsn: m.lsn,
-                    holder: m.holder,
-                    snapshot,
-                    db_file,
-                    resumed: true,
-                    handle,
-                });
-            }
-            if m.epoch != expected_epoch || m.lsn != expected_lsn {
-                return Err(PersistError::ManifestChanged {
-                    expected_epoch,
-                    expected_lsn,
-                });
-            }
-            let owner = epoch_for_lsn(&m.chain, m.lsn);
-            if owner != Some(m.epoch) {
-                return Err(PersistError::InvalidGeneration(format!(
-                    "manifest chain owner {owner:?} != epoch {}",
-                    m.epoch
-                )));
-            }
-            if m.chain
-                .last()
-                .is_some_and(|s| s.first_lsn > expected_lsn + 1)
-            {
-                return Err(PersistError::InvalidGeneration(
-                    "manifest epoch chain already covers the next lsn".into(),
-                ));
-            }
-
-            let next_epoch = m.epoch.saturating_add(1);
-            let snapshot =
-                self.upload_snapshot(database_id, next_epoch, expected_lsn, generation)?;
-            if snapshot.sha256 != generation_sha {
-                return Err(PersistError::Corrupt(
-                    "uploaded snapshot sha256 differs from the generation".into(),
-                ));
-            }
-            let now = self.clock.now_ms();
-            let mut next = m.clone();
-            next.epoch = next_epoch;
-            next.lsn = expected_lsn;
-            next.holder = self.cfg.holder.clone();
-            next.expires_at_ms = now + self.cfg.lease_ms;
-            next.tombstone = false;
-            next.snapshot = Some(snapshot.clone());
-            next.promotion = Some(generation_sha.clone());
-            next.chain.push(EpochSpan {
-                epoch: next_epoch,
-                first_lsn: expected_lsn + 1,
-            });
-
-            match self.write_manifest_im(database_id, &etag, &next) {
-                Ok(new_etag) => {
-                    let db_file = self.adopt_generation(database_id, generation, expected_lsn)?;
-                    let handle = ManifestHandle::from_manifest(&next, new_etag);
-                    return Ok(PromotedWriter {
-                        previous_epoch: expected_epoch,
-                        previous_lsn: expected_lsn,
-                        epoch: next_epoch,
-                        lsn: expected_lsn,
-                        holder: self.cfg.holder.clone(),
-                        snapshot,
-                        db_file,
-                        resumed: false,
-                        handle,
-                    });
-                }
-                Err(PersistError::Store(StoreError::PreconditionFailed)) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(PersistError::Store(StoreError::unavailable(
-            true,
-            "promotion CAS races exhausted",
-        )))
-    }
-
     /// Install a verified generation as this writer's local image.
     ///
     /// The generation is copied to a temp file in the writer's own db dir,
@@ -1877,321 +1762,6 @@ impl Persister {
         // promotion, and the next adoption retries it.
         prune_promote_backups(&dir);
         Ok(db_file)
-    }
-
-    /// Issue #394: queue this database for a bounded background orphan-GC sweep.
-    ///
-    /// Called after a successful checkpoint manifest CAS (and safe to call
-    /// repeatedly): the set coalesces requests, and the sweeper re-reads the
-    /// current manifest before each round, so a queued request never pins a
-    /// stale committed head.
-    pub fn schedule_orphan_gc(&self, database_id: &str) {
-        let mut pending = self
-            .pending_orphan_gc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        pending.schedule(database_id);
-    }
-
-    /// Drain up to `max_databases` of this Persister's queued orphan-GC work
-    /// (issues #394 and #848).
-    ///
-    /// Runs off the writer lock. Each database is GC'd against a freshly read
-    /// manifest; passes loop until the per-database round bound or until no
-    /// deleteable object remains. Ids beyond `max_databases` stay queued, and
-    /// work left over is queued again behind them for the next sweep.
-    pub fn gc_pending_orphans(&self, max_databases: usize) -> OrphanGcRoundReport {
-        let (pending, deferred) = {
-            let mut queued = self
-                .pending_orphan_gc
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut pending = Vec::new();
-            for _ in 0..max_databases {
-                let Some(database_id) = queued.pop_front() else {
-                    break;
-                };
-                pending.push(database_id);
-            }
-            (pending, queued.len())
-        };
-        let mut out = OrphanGcRoundReport {
-            requeued: deferred,
-            ..OrphanGcRoundReport::default()
-        };
-        for database_id in pending {
-            // Reading the manifest is billable work even when the database has
-            // since vanished or been tombstoned, so every popped id consumes
-            // part of the round's database budget.
-            out.databases += 1;
-            let manifest = match self.read_manifest_doc(&database_id) {
-                Ok(Some(m)) => m,
-                // No manifest left (dropped/reclaimed): nothing to collect.
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(
-                        db = %database_id,
-                        error = %e,
-                        "orphan gc manifest read failed; retry next round"
-                    );
-                    self.schedule_orphan_gc(&database_id);
-                    out.requeued += 1;
-                    continue;
-                }
-            };
-            if manifest.tombstone {
-                continue;
-            }
-            let baseline_lsn = manifest.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0);
-            let rep = self.gc_orphans_until_clean(
-                &database_id,
-                manifest.lsn,
-                &manifest.chain,
-                baseline_lsn,
-                true,
-            );
-            out.deleted += rep.deleted;
-            out.failed += rep.failed;
-            if rep.has_more_work() {
-                self.schedule_orphan_gc(&database_id);
-                out.requeued += 1;
-            }
-        }
-        out
-    }
-
-    fn gc_orphans_until_clean(
-        &self,
-        database_id: &str,
-        committed_lsn: u64,
-        chain: &[EpochSpan],
-        baseline_lsn: u64,
-        live: bool,
-    ) -> GcReport {
-        let mut total = GcReport::default();
-        for pass in 0..MAX_GC_PASSES_PER_ROUND {
-            let this_pass =
-                self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, live);
-            // Decide from this pass alone: a truncated listing is only worth
-            // re-listing when this pass deleted something.
-            let keep_going = this_pass.continues_passes();
-            total.merge_pass(this_pass);
-            crate::metrics::orphan_objects(
-                self.kind.object_prefix(),
-                database_id,
-                total.orphan_objects,
-                total.orphan_bytes,
-            );
-            if !keep_going {
-                break;
-            }
-            if pass + 1 < MAX_GC_PASSES_PER_ROUND {
-                std::thread::sleep(GC_PASS_PAUSE);
-            }
-        }
-        total
-    }
-
-    /// Orphan object GC: list `db/{id}/`.
-    /// - `.seg`: not on the chain / beyond committed / already covered by the baseline snapshot (`lsn <=
-    ///   baseline_lsn`, snapshot semantics equivalent) -> delete.
-    /// - `.snap`: only delete old baseline snapshots with `lsn < baseline_lsn` -- the baseline itself
-    ///   and an in-flight snapshot (lsn >= baseline) are never touched (an in-flight uploader is finalized by the manifest CAS;
-    ///   deleting it would leave restore without a baseline).
-    /// RV-R66: per-pass deletion cap (bounded); the remainder is left for the next pass (deletion is idempotent).
-    /// Deletion failures are no longer silent -- counted in `GcReport.failed` with a warn, retried next round.
-    /// Note: this GC keeps only a bounded window (the newest [`SNAP_RETENTION`] snapshots and the
-    /// segments above the older one). It is not a time-window PITR and does not retain history for
-    /// an arbitrarily lagging follower; beyond the window recovery is a fresh bootstrap.
-    ///
-    /// This is the single-pass, offline form used by tests and callers that already
-    /// stopped the writer; it treats segments beyond `committed_lsn` as orphans.
-    pub fn gc_orphans(
-        &self,
-        database_id: &str,
-        committed_lsn: u64,
-        chain: &[EpochSpan],
-        baseline_lsn: u64,
-    ) -> GcReport {
-        self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, false)
-    }
-
-    /// Live orphan GC: like [`Self::gc_orphans`], but a segment newer than
-    /// `committed_lsn` is kept. A writer that stays up uploads a segment before
-    /// its manifest CAS, so deleting above the committed head would race that
-    /// publish and leave an acknowledged commit without its segment.
-    pub fn gc_orphans_live(
-        &self,
-        database_id: &str,
-        committed_lsn: u64,
-        chain: &[EpochSpan],
-        baseline_lsn: u64,
-    ) -> GcReport {
-        self.gc_orphans_pass(database_id, committed_lsn, chain, baseline_lsn, true)
-    }
-
-    fn gc_orphans_pass(
-        &self,
-        database_id: &str,
-        committed_lsn: u64,
-        chain: &[EpochSpan],
-        baseline_lsn: u64,
-        live: bool,
-    ) -> GcReport {
-        let mut rep = GcReport {
-            passes: 1,
-            ..GcReport::default()
-        };
-        let prefix = format!("{}/{database_id}/", self.kind.object_prefix());
-        // best-effort GC: work with whatever page was obtained, a truncated page is used as normal too
-        // (unlisted objects are collected next round; deleting a missing key is idempotent anyway).
-        let page = match self.store_list(&prefix) {
-            Ok(p) => p,
-            Err(e) => {
-                rep.list_failed = true;
-                tracing::warn!(db = %database_id, error = %e, "gc_orphans list failed; retry next pass");
-                return rep;
-            }
-        };
-        rep.list_truncated = page.truncated;
-        // Keep the newest SNAP_RETENTION snapshots and every segment above the oldest kept
-        // snapshot. A follower that is one checkpoint behind can then continue with the segment
-        // chain instead of re-downloading the whole database. `baseline_lsn` remains the upper
-        // bound (never delete a segment the current snapshot still needs).
-        let mut snapshots: Vec<(u64, String)> = page
-            .entries
-            .iter()
-            .filter_map(|e| parse_snap_name(&e.key).map(|lsn| (lsn, e.key.clone())))
-            .collect();
-        snapshots.sort_by_key(|s| std::cmp::Reverse(s.0));
-        let kept_snapshots: HashSet<&str> = snapshots
-            .iter()
-            .take(SNAP_RETENTION)
-            .map(|(_, key)| key.as_str())
-            .collect();
-        let mut protected_lsn = snapshots
-            .iter()
-            .take(SNAP_RETENTION)
-            .map(|(lsn, _)| *lsn)
-            .min()
-            .unwrap_or(baseline_lsn)
-            .min(baseline_lsn);
-        // Time Travel retention: keep every snapshot inside the window, plus one baseline before
-        // it so the oldest retained point remains restorable. Without metadata (older databases)
-        // fall back to the bounded two-snapshot policy above.
-        let mut time_travel_keep: Option<HashSet<u64>> = None;
-        if self.time_travel_retention_ms > 0 {
-            match self.snapshot_metas(database_id) {
-                Ok(metas) if !metas.is_empty() => {
-                    let cutoff = self
-                        .clock
-                        .now_ms()
-                        .saturating_sub(self.time_travel_retention_ms);
-                    let mut kept: Vec<&(String, SnapshotMeta)> = metas
-                        .iter()
-                        .filter(|(_, m)| m.committed_at_ms >= cutoff)
-                        .collect();
-                    if kept.is_empty() {
-                        if let Some(newest) = metas.first() {
-                            kept.push(newest);
-                        }
-                    }
-                    let oldest_kept = kept.iter().map(|(_, m)| m.lsn).min().unwrap();
-                    let baseline = metas.iter().find(|(_, m)| m.lsn < oldest_kept);
-                    let mut keep: HashSet<u64> = kept.iter().map(|(_, m)| m.lsn).collect();
-                    if let Some((_, m)) = baseline {
-                        keep.insert(m.lsn);
-                        protected_lsn = m.lsn.min(baseline_lsn);
-                    } else {
-                        protected_lsn = oldest_kept.saturating_sub(1).min(baseline_lsn);
-                    }
-                    // The manifest snapshot is always live even if its sidecar is missing/late.
-                    keep.insert(baseline_lsn);
-                    time_travel_keep = Some(keep);
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(db = %database_id, error = %e,
-                    "time-travel GC could not read snapshot metadata; using bounded retention"),
-            }
-        }
-        // Timeline chunks (issue #990): entries at or below `protected_lsn`
-        // are covered by the retained snapshot/segment window, so chunks
-        // ending there are collectable -- except the newest such chunk
-        // (the straddler), whose entries bridge the gap between the last
-        // collected point and the retained window. Without this the chunk
-        // count grows forever (one per 16 commits) until the whole-prefix
-        // listing bound truncates and every restore fails closed.
-        let timeline_straddler: Option<u64> = page
-            .entries
-            .iter()
-            .filter_map(|e| timeline::parse_chunk_lsn(&e.key))
-            .filter(|last| *last <= protected_lsn)
-            .max();
-        for e in page.entries {
-            let doomed = if e.key.ends_with(".seg") {
-                match parse_seg_name(&e.key) {
-                    Some((ep, lsn)) => {
-                        let covered = epoch_for_lsn(chain, lsn) == Some(ep) && lsn <= committed_lsn;
-                        // A live writer uploads a segment before its manifest CAS. Above the
-                        // committed head the object may be that in-flight publish, so live GC
-                        // never deletes it (the next round sees the advanced manifest).
-                        let beyond_committed = live && lsn > committed_lsn;
-                        !beyond_committed && (!covered || lsn <= protected_lsn)
-                    }
-                    None => false,
-                }
-            } else if e.key.ends_with(".snap") {
-                match parse_snap_name(&e.key) {
-                    Some(lsn) => match &time_travel_keep {
-                        // Never touch a snapshot beyond the current manifest baseline (in-flight upload).
-                        Some(keep) => lsn <= baseline_lsn && !keep.contains(&lsn),
-                        None => lsn < baseline_lsn && !kept_snapshots.contains(e.key.as_str()),
-                    },
-                    None => false,
-                }
-            } else if e.key.contains("/snap-") && e.key.ends_with(".json") {
-                match (parse_snap_meta_lsn(&e.key), &time_travel_keep) {
-                    (Some(lsn), Some(keep)) => lsn <= baseline_lsn && !keep.contains(&lsn),
-                    // Without Time Travel metadata is not managed by the legacy policy: it is
-                    // tiny, and keeping it lets a later retention change use the history.
-                    _ => false,
-                }
-            } else if timeline::is_chunk_key(&e.key) {
-                match timeline::parse_chunk_lsn(&e.key) {
-                    Some(last) => {
-                        // A live writer uploads a chunk before its commits are
-                        // covered by the manifest; never delete above the
-                        // committed head in live mode (mirrors segments).
-                        let beyond_committed = live && last > committed_lsn;
-                        !beyond_committed
-                            && last <= protected_lsn
-                            && Some(last) != timeline_straddler
-                    }
-                    None => false,
-                }
-            } else {
-                false
-            };
-            if !doomed {
-                continue;
-            }
-            if rep.deleted + rep.failed >= MAX_GC_DELETES_PER_PASS {
-                rep.deferred += 1;
-                rep.orphan_objects += 1;
-                rep.orphan_bytes += e.size;
-                continue;
-            }
-            match self.store_delete(&e.key) {
-                Ok(_) => rep.deleted += 1,
-                Err(err) => {
-                    rep.failed += 1;
-                    rep.orphan_objects += 1;
-                    rep.orphan_bytes += e.size;
-                    tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next round");
-                }
-            }
-        }
-        rep
     }
 
     /// Append a Time Travel timeline chunk (`last_lsn` derives the key). Safe to re-upload.

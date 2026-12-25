@@ -22,6 +22,9 @@ pub struct ProbeProof {
 #[derive(Debug)]
 pub struct ProbeOutcome {
     pub scope: PlacementScope,
+    /// #1355: local databases kept on `quick_check` alone because
+    /// `integrity_check` ran out of budget during the probe.
+    pub unfinished_integrity: Vec<String>,
     /// `Ok(Some(..))`: phase 1 passed under the returned lease, which
     /// the caller now owns. `Ok(None)`: passed with no lease (advisory
     /// placement). `Err`: failed; any lease it took is already
@@ -33,6 +36,17 @@ pub struct ProbeOutcome {
 /// failure never stops its siblings. Refused wholesale, with no store
 /// or dir work, when a concurrent run holds any of the scopes.
 pub fn probe(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<ProbeOutcome> {
+    probe_with_cancel(deps, inputs, None)
+}
+
+/// [`probe`], additionally stopping at the next gate check when
+/// `cancel` is set. A cancelled probe releases every lease it took so
+/// a superseding launch can acquire the scopes once it returns.
+pub fn probe_with_cancel(
+    deps: &PipeDeps<'_>,
+    inputs: &[PipeIn],
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Vec<ProbeOutcome> {
     let n = inputs.len();
     if n == 0 {
         return Vec::new();
@@ -44,12 +58,13 @@ pub fn probe(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<ProbeOutcome> {
             .iter()
             .map(|input| ProbeOutcome {
                 scope: input.scope.clone(),
+                unfinished_integrity: Vec::new(),
                 result: Err(PipeFail::ScopeBusy),
             })
             .collect();
     };
     let k = deps.cfg.concurrency.clamp(1, MAX_CONCURRENCY).min(n);
-    let abort = Abort::new();
+    let abort = Abort::new_cancellable(cancel);
     let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| {
         phase_one_guard(deps, &inputs[i], &abort.contained())
     });
@@ -83,6 +98,7 @@ pub fn probe(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<ProbeOutcome> {
             };
             ProbeOutcome {
                 scope: input.scope.clone(),
+                unfinished_integrity: o.unfinished_integrity,
                 result,
             }
         })

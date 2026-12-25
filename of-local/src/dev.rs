@@ -529,8 +529,9 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     // capture (human lines would corrupt the ready-line contract).
     let log_guard = if opts.print_logs || opts.test_mode {
         local.resolve_worker_id(&worker_name).ok().map(|wid| {
-            start_log_tail(
+            crate::logtail::start_log_tail(
                 ports.control.clone(),
+                crate::cli::control_auth::token_path(&root),
                 wid,
                 !opts.no_color && !opts.test_mode,
                 opts.test_mode,
@@ -585,46 +586,6 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     })
 }
 
-/// Owns the stdout log-tail thread — dropping the guard (end of
-/// `run_loop`, early failure, or session shutdown) sets the flag and
-/// joins the thread, so the tail never outlives the session.
-struct LogTailGuard {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for LogTailGuard {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-/// Stream the deployed worker's hub records (console.log, exceptions,
-/// platform codes) to stdout — read-only `/v1/logs/tail` polling, so
-/// the cell-controller drain keeps its own cursor.
-fn start_log_tail(base: String, worker_id: String, color: bool, json: bool) -> LogTailGuard {
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop2 = stop.clone();
-    let handle = std::thread::spawn(move || {
-        let opts = crate::logtail::LogsOpts {
-            follow: true,
-            color,
-            json,
-            poll: Duration::from_millis(500),
-            stop: Some(stop2),
-            ..Default::default()
-        };
-        let _ = crate::logtail::logs_run(&mut std::io::stdout(), &base, &worker_id, &opts);
-    });
-    LogTailGuard {
-        stop,
-        handle: Some(handle),
-    }
-}
-
 /// Session body after startup: forward serve's exit, honor the stop
 /// channel, and redeploy on stable file changes.
 /// Build-orchestrated projects (vite-plugin output, or a framework
@@ -676,7 +637,7 @@ async fn run_loop(
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     no_watch: bool,
     env_name: Option<String>,
-    _log_guard: Option<LogTailGuard>,
+    _log_guard: Option<crate::logtail::LogTailGuard>,
     verbose: bool,
     extra_vars: &BTreeMap<String, String>,
 ) -> Result<(), LocalError> {

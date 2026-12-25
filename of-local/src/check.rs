@@ -226,6 +226,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         tail_consumers: pkg.tail_consumers.clone(),
         quotas: pkg.quotas.clone(),
         traffic_split: Vec::new(),
+        placement_generation: 0,
     }];
     let mut used_names = std::collections::BTreeSet::from([pkg.name.clone()]);
     for reference_id in reference_worker_ids {
@@ -262,6 +263,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
             tail_consumers: Vec::new(),
             quotas: pkg.quotas.clone(),
             traffic_split: Vec::new(),
+            placement_generation: 0,
         });
     }
     let desired = ComputeDesired {

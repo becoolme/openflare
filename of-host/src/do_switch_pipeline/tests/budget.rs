@@ -3,10 +3,10 @@
 use super::*;
 use crate::do_switch_pipeline::budget::wall_now_ms;
 
-/// opencounter outage (2026-12-23): a cold local scan of a large
-/// class outlived the 30 s total budget and the claim gate refused
-/// the whole tenant. Restore-unit wall time is not charged to the
-/// budget; everything else still is.
+/// A production tenant with a large DO class can have a cold local
+/// scan outlive the total budget. Restore-unit wall time is not charged
+/// to the budget, so the claim gate does not refuse the tenant for that
+/// time; everything else still is.
 #[test]
 fn total_budget_excludes_restore_unit_wall_time() {
     let p = SpyPlacement::new(Duration::ZERO);
@@ -90,6 +90,7 @@ fn due_lease_is_renewed_before_claim_or_fails_closed() {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Ok(()),
         }]
     };
@@ -172,6 +173,7 @@ fn transient_renew_failure_blocks_only_inside_the_kill_margin() {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Ok(()),
         }]
     };
@@ -190,4 +192,26 @@ fn transient_renew_failure_blocks_only_inside_the_kill_margin() {
     refresh_due_leases(&deps, &ins, &mut p1, 1, &abort);
     assert!(matches!(p1[0].result, Err(PipeFail::Acquire(_))));
     assert!(abort.load(AOrd::SeqCst));
+}
+
+/// An externally cancelled run fails the next gate with `Aborted` and
+/// still runs the budget checks independently.
+#[test]
+fn external_cancel_fails_the_gate() {
+    let p = SpyPlacement::new(Duration::ZERO);
+    let dir = pipe_dir("tb-cancel");
+    let deps = mk_deps(&p, &dir, cfg(1));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort = Abort::new_cancellable(Some(cancel.clone()));
+    assert!(gate(&deps, &abort, "acquire").is_ok());
+    cancel.store(true, AOrd::SeqCst);
+    assert!(matches!(
+        gate(&deps, &abort, "acquire"),
+        Err(PipeFail::Aborted("acquire"))
+    ));
+    // Contained views (degrade-mode classes) see the same cancellation.
+    assert!(matches!(
+        gate(&deps, &abort.contained(), "restore_read"),
+        Err(PipeFail::Aborted("restore_read"))
+    ));
 }

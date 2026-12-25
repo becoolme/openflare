@@ -605,6 +605,7 @@ impl Actor {
             && self.dying_pending.is_empty()
             && self.preflight.is_none()
             && self.prewarm.is_none()
+            && self.prepared_launch.is_none()
         {
             self.transit(Transition::Drained);
         }

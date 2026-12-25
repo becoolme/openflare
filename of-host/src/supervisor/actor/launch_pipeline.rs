@@ -97,6 +97,10 @@ impl Actor {
         // Set when DO classes are left out of this launch: the
         // generation rebuilt without them.
         let mut degraded_spec: Option<Box<TenantLaunchSpec>> = None;
+        // #1355: local databases kept on quick_check alone that this
+        // launch should re-check in the background after install.
+        let mut integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)> =
+            Vec::new();
         {
             let new_has_do = desired.do_storage.is_some();
             let old_has_do = self
@@ -105,6 +109,24 @@ impl Actor {
                 .is_some_and(|g| g.spec.do_storage.is_some())
                 || self.draining.iter().any(|g| g.had_do_storage);
             if new_has_do || old_has_do {
+                // #1351: a background degrade probe holds the
+                // per-scope pipeline locks for its whole restore.
+                // Draining the old generation first and then running
+                // the switch would fail the whole launch with
+                // `ScopeBusy` until the probe finished — the tenant
+                // (already degraded) would stay down for minutes.
+                // Ask the probe to stop, keep the old generation
+                // serving, and re-drive this launch when the probe's
+                // result lands and its locks are released.
+                if self.degrade_probe.in_flight.is_some() {
+                    self.cancel_degrade_probe();
+                    self.degrade_probe_deferred_launch = true;
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        "do switch deferred: background degrade probe still holds scope locks"
+                    );
+                    return;
+                }
                 // Serialized: a live generation must be fully dead
                 // before the new one opens the shared class dirs —
                 // even when only ONE side carries DO (a non-DO old gen
@@ -235,6 +257,14 @@ impl Actor {
                 self.release_probed();
             }
             if let Some(do_spec) = &desired.do_storage {
+                // Issue #1356: DO placement/restore can take
+                // arbitrarily long (a large local scan or snapshot
+                // pull). Do not hold the host-wide launch permit
+                // through it: other tenants' launches would queue
+                // behind this restore. The permit is re-acquired
+                // before the process spawn below; if the cap is busy
+                // the attempt parks as `prepared_launch`.
+                self.release_launch_permit();
                 // A departing `Final` upload for a class this
                 // generation re-declares is still reading its class
                 // dir off-actor. Launching now would let the new
@@ -273,6 +303,8 @@ impl Actor {
                     .into_iter()
                     .map(|p| ((p.0.scope.worker.clone(), p.0.scope.class_key.clone()), p))
                     .collect();
+                let mut probed_integrity = std::mem::take(&mut self.probed_integrity);
+                let mut probed_rechecks: Vec<(usize, Vec<String>)> = Vec::new();
                 let mut forced_release: Vec<DoLeaseEntry> = Vec::new();
                 let mut inputs: Vec<crate::do_switch_pipeline::PipeIn> = Vec::new();
                 let user_classes = self.degradable_do_classes(&desired);
@@ -330,6 +362,13 @@ impl Actor {
                             }
                             (carry, None) => carry,
                         };
+                        if matches!(&carry, crate::do_switch_pipeline::Carry::Probed(_)) {
+                            if let Some(dbs) = probed_integrity.remove(&pair) {
+                                if !dbs.is_empty() {
+                                    probed_rechecks.push((inputs.len(), dbs));
+                                }
+                            }
+                        }
                         degradable.push(user_classes.contains(class_key));
                         inputs.push(crate::do_switch_pipeline::PipeIn {
                             scope,
@@ -577,6 +616,19 @@ impl Actor {
                 if let Some((_, set)) = &degraded {
                     self.leave_out_do_classes(&outcomes, set, &left_out);
                 }
+                for o in &outcomes {
+                    if o.result.is_ok() && !o.unfinished_integrity.is_empty() {
+                        integrity_rechecks.push((o.scope.clone(), o.unfinished_integrity.clone()));
+                    }
+                }
+                for (i, dbs) in probed_rechecks {
+                    if let Some(o) = outcomes
+                        .get(i)
+                        .filter(|o| o.result.is_ok() && o.unfinished_integrity.is_empty())
+                    {
+                        integrity_rechecks.push((o.scope.clone(), dbs));
+                    }
+                }
                 // All leases held — next fenced episode logs fresh.
                 self.fenced_log = (None, Duration::from_secs(5));
                 // WAL1: start tailing only AFTER claims succeed —
@@ -650,6 +702,48 @@ impl Actor {
                 self.pending_do_leases = leases;
                 degraded_spec = degraded.map(|(spec, _)| spec);
             }
+        }
+        self.finish_launch_after_placement(desired, degraded_spec, integrity_rechecks);
+    }
+
+    /// Issue #1356: abandon a parked post-restore attempt. Its DO
+    /// leases and carried/probed holds go back the same way as any
+    /// other aborted launch; a no-op when nothing is parked or held.
+    pub(super) fn clear_prepared_launch(&mut self) {
+        let had_prepared = self.prepared_launch.take().is_some();
+        let had_pending = !self.pending_do_leases.is_empty();
+        if had_pending {
+            Self::release_leases(
+                &*self.deps.placement,
+                &self.tenant_id,
+                &self.pending_do_leases,
+            );
+            self.pending_do_leases.clear();
+        }
+        if had_prepared || had_pending {
+            self.drain_carried();
+            self.release_probed();
+        }
+    }
+
+    /// Issue #1356: second half of `launch_after_predeploy`, after
+    /// the DO placement/restore work. Re-acquires the host-wide
+    /// launch permit before any process spawn (a warm swap included);
+    /// when the cap is busy the attempt parks in `prepared_launch`
+    /// and is re-driven when a permit frees.
+    pub(super) fn finish_launch_after_placement(
+        &mut self,
+        desired: Box<TenantLaunchSpec>,
+        degraded_spec: Option<Box<TenantLaunchSpec>>,
+        mut integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
+    ) {
+        if !self.admit_launch() {
+            self.prepared_launch = Some(PreparedLaunch {
+                desired,
+                degraded_spec,
+                integrity_rechecks,
+            });
+            return;
         }
         // MIG-13: a warm generation swaps its live config instead of
         // spawning a fresh process — and no retry reassembly either:
@@ -752,6 +846,7 @@ impl Actor {
                     prewarm_swap: true,
                     cold_workers: ctx.cold_workers,
                     child_pid,
+                    integrity_rechecks: std::mem::take(&mut integrity_rechecks),
                 });
                 return;
             }
@@ -835,6 +930,7 @@ impl Actor {
             prewarm_swap: false,
             cold_workers,
             child_pid,
+            integrity_rechecks: std::mem::take(&mut integrity_rechecks),
         });
     }
 }

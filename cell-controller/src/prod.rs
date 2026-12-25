@@ -285,14 +285,16 @@ pub struct QueueDispatchToml {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CronLeaseConfig {
-    /// Only `"kubernetes"` today — a namespaced
-    /// `coordination.k8s.io/v1 Lease` object.
+    /// `"kubernetes"` (namespaced `coordination.k8s.io/v1 Lease`) or
+    /// `"objstore"` (per-worker-schedule conditional writes in the shared
+    /// `[objstore]` backend).
     #[serde(rename = "type")]
     pub kind: String,
     /// API base URL (default in-cluster). Must be https.
     #[serde(default = "default_k8s_api")]
     pub api_url: String,
-    /// Lease namespace (required — no silent default).
+    /// Lease namespace (required for kubernetes — no silent default).
+    #[serde(default)]
     pub namespace: String,
     /// Lease object name.
     #[serde(default = "default_lease_name")]
@@ -385,6 +387,31 @@ fn default_holder_from(
 /// unique) instead of letting every replica renew as "leader"; the
 /// lease store's renewTime ownership check is the second line of
 /// defence for any other shared literal an operator may copy.
+/// `[cron_lease] type = "objstore"` needs a usable shared `[objstore]`
+/// backend. Shape is validated at load; credentials are read at startup by
+/// `build_objstore_sections` (fail closed).
+fn validate_objstore_lease(config: &ProdConfig) -> Result<(), String> {
+    let Some(objstore) = &config.objstore else {
+        return Err("cron_lease type \"objstore\" requires an [objstore] section".into());
+    };
+    match objstore.backend.as_deref() {
+        Some("fs") if objstore.fs.is_some() => Ok(()),
+        Some("s3") if objstore.s3.is_some() => {
+            if !objstore.s3.as_ref().is_some_and(|s3| s3.conditional_writes) {
+                return Err(
+                    "cron_lease type \"objstore\" requires [objstore.s3] conditional_writes = true"
+                        .into(),
+                );
+            }
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unsupported objstore backend {other:?} for cron_lease"
+        )),
+        None => Err("cron_lease type \"objstore\" requires [objstore] backend".into()),
+    }
+}
+
 fn validate_cron_holder(config: &ProdConfig) -> Result<(), String> {
     if config.replicas > 1
         && config.cron_lease.is_some()
@@ -464,11 +491,19 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
             .map_err(|e| format!("invalid netpolicy spec: {e}"))?;
     }
     if let Some(lease) = &config.cron_lease {
-        if lease.kind != "kubernetes" {
-            return Err(format!("unsupported cron_lease type {:?}", lease.kind));
-        }
-        if !lease.api_url.starts_with("https://") {
-            return Err("cron_lease api_url must be https".into());
+        match lease.kind.as_str() {
+            "kubernetes" => {
+                if lease.namespace.trim().is_empty() {
+                    return Err("cron_lease namespace is required for kubernetes".into());
+                }
+                if !lease.api_url.starts_with("https://") {
+                    return Err("cron_lease api_url must be https".into());
+                }
+            }
+            "objstore" => {
+                validate_objstore_lease(&config)?;
+            }
+            _ => return Err(format!("unsupported cron_lease type {:?}", lease.kind)),
         }
     }
     validate_cron_holder(&config)?;
@@ -686,7 +721,7 @@ pub fn cron_deps(
         chrono::Duration,
         bool,
     ) = match &config.cron_lease {
-        Some(l) => {
+        Some(l) if l.kind == "kubernetes" => {
             let store =
                 crate::lease_k8s::KubernetesLeaseStore::new(&crate::lease_k8s::K8sLeaseConfig {
                     api_url: l.api_url.clone(),
@@ -703,6 +738,19 @@ pub fn cron_deps(
                 true,
             )
         }
+        Some(l) if l.kind == "objstore" => {
+            validate_objstore_lease(config)?;
+            let store = build_objstore_sections(config.objstore.as_ref())?
+                .ok_or("cron_lease type \"objstore\" requires an [objstore] section")?;
+            let store =
+                crate::lease_objstore::ObjstoreLeaseStore::new(store, config.cell_id.clone());
+            (
+                std::sync::Arc::new(store),
+                chrono::Duration::seconds(l.lease_seconds.max(5) as i64),
+                true,
+            )
+        }
+        Some(l) => return Err(format!("unsupported cron_lease type {:?}", l.kind)),
         None => {
             let store = crate::lease::FileEpochLeaseStore::open(&dir)
                 .map_err(|e| format!("cron lease: {e}"))?;

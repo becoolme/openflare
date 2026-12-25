@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 fn write_config(dir: &Path, extra: &str) -> std::path::PathBuf {
     let token = dir.join("cell-token");
     std::fs::write(&token, "test-cell-token-32bytes-000000000000").expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))
+            .expect("token mode");
+    }
     let state = dir.join("state");
     let text = format!(
         concat!(

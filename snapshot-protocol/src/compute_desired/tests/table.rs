@@ -3,6 +3,30 @@
 use super::*;
 
 #[test]
+fn placement_generation_wire_shape() {
+    // Absent stays absent: snapshots without placement generations remain
+    // byte-identical, and the default falls back to expiry-based lease
+    // handover.
+    let mut p = valid_payload();
+    assert!(p["tenants"][0]["workers"][0]
+        .get("placementGeneration")
+        .is_none());
+    let d = desired(&p).unwrap();
+    assert_eq!(d.tenants[0].workers[0].placement_generation, 0);
+    let back = serde_json::to_value(&d).unwrap();
+    assert!(back["tenants"][0]["workers"][0]
+        .get("placementGeneration")
+        .is_none());
+
+    // A present generation round-trips under its camelCase wire name.
+    p["tenants"][0]["workers"][0]["placementGeneration"] = json!(42);
+    let d = desired(&p).unwrap();
+    assert_eq!(d.tenants[0].workers[0].placement_generation, 42);
+    let back = serde_json::to_value(&d).unwrap();
+    assert_eq!(back["tenants"][0]["workers"][0]["placementGeneration"], 42);
+}
+
+#[test]
 fn cache_wire_shape() {
     // Absent stays absent: cache-off snapshots remain byte-identical
     // (skip_serializing_if), so a control plane not yet emitting the
@@ -106,6 +130,22 @@ fn validate_table_driven() {
             "bad-worker-name-dash",
             Box::new(|v| v["tenants"][0]["workers"][0]["name"] = json!("-api")),
             "DESIRED_INVALID_WORKER_NAME",
+        ),
+        (
+            "placement-generation-max",
+            Box::new(|v| {
+                v["tenants"][0]["workers"][0]["placementGeneration"] =
+                    json!(9_007_199_254_740_991u64)
+            }),
+            "",
+        ),
+        (
+            "placement-generation-over-safe-integer",
+            Box::new(|v| {
+                v["tenants"][0]["workers"][0]["placementGeneration"] =
+                    json!(9_007_199_254_740_992u64)
+            }),
+            "DESIRED_INVALID_PLACEMENT_GENERATION",
         ),
         (
             "bad-digest-short",

@@ -334,6 +334,89 @@ impl Actor {
                 }
             }
         }
+        // Issue #1356: leases acquired before spawn (a prepared launch
+        // waiting for a launch permit) are renewed like carried ones;
+        // losing one before the spawn fails the attempt closed.
+        let mut pending_lost = false;
+        let mut i = 0;
+        while i < self.pending_do_leases.len() {
+            let l = &mut self.pending_do_leases[i];
+            if l.expires_at_ms >= u64::MAX / 4 {
+                i += 1;
+                continue;
+            }
+            let renew_due = l.expires_at_ms.saturating_sub(renew_margin);
+            let kill_due = l.expires_at_ms.saturating_sub(kill_margin);
+            min_remaining_ms = min_remaining_ms.min(l.expires_at_ms.saturating_sub(now_ms));
+            let mut wake_in = |ms: u64| {
+                let cand = now + Duration::from_millis(ms.min(60_000));
+                wake_at = Some(wake_at.map_or(cand, |w: Instant| w.min(cand)));
+            };
+            if now_ms < renew_due {
+                wake_in(renew_due - now_ms);
+                i += 1;
+                continue;
+            }
+            let t_renew = Instant::now();
+            let renew_res = self.deps.placement.renew(&l.scope, l.epoch);
+            crate::metrics::registry().observe(
+                "of_host_do_placement_op_seconds",
+                &[("tenant", &self.tenant_id), ("op", "renew")],
+                t_renew.elapsed().as_secs_f64(),
+            );
+            match renew_res {
+                Ok(new_expiry) => {
+                    l.expires_at_ms = new_expiry;
+                    crate::metrics::registry().inc(
+                        "of_host_do_lease_renewed_total",
+                        &[("tenant", &self.tenant_id), ("kind", "pending")],
+                        1.0,
+                    );
+                    wake_in(
+                        new_expiry
+                            .saturating_sub(renew_margin)
+                            .saturating_sub(now_ms),
+                    );
+                    i += 1;
+                }
+                Err(e) => {
+                    let terminal = matches!(
+                        e,
+                        crate::do_placement::PlacementError::Fenced { .. }
+                            | crate::do_placement::PlacementError::Precondition(_)
+                    );
+                    if terminal || now_ms >= kill_due {
+                        tracing::error!(
+                            tenant = %self.tenant_id,
+                            class = %l.scope.class_key,
+                            %e,
+                            "pending do lease lost before launch; aborting attempt (fail closed)"
+                        );
+                        pending_lost = true;
+                        break;
+                    }
+                    tracing::warn!(
+                        tenant = %self.tenant_id,
+                        class = %l.scope.class_key,
+                        %e,
+                        "pending do lease renew failed"
+                    );
+                    wake_in(kill_due - now_ms);
+                    i += 1;
+                }
+            }
+        }
+        if pending_lost {
+            crate::metrics::registry().inc(
+                "of_host_do_lease_lost_total",
+                &[("tenant", &self.tenant_id), ("gen", "pending")],
+                1.0,
+            );
+            self.runtime
+                .set_last_error(Some("do-placement-unavailable".into()));
+            self.abort_pending();
+            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+        }
         if let Some(at) = self.renew_probed(now, now_ms, renew_margin) {
             wake_at = Some(wake_at.map_or(at, |w| w.min(at)));
         }

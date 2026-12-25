@@ -14,6 +14,11 @@ use crate::do_switch_pipeline::{ProbeOutcome, ProbeProof};
 pub(super) const PROBE_BASE: Duration = Duration::from_secs(60);
 /// Backoff ceiling between failed probes.
 pub(super) const PROBE_CAP: Duration = Duration::from_secs(30 * 60);
+/// How long a full generation must serve without any class left out
+/// before the probe backoff is reset. Re-degrades inside this window
+/// keep escalating: a passing probe followed by a failed real launch
+/// must not turn into a fixed-delay serialized-switch loop.
+pub(super) const PROBE_STABLE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Default)]
 pub(crate) struct DegradeProbe {
@@ -25,14 +30,111 @@ pub(crate) struct DegradeProbe {
     pub(in crate::supervisor) in_flight: Option<u64>,
     /// When the next probe may start. `None` arms it at `now + backoff`.
     pub(in crate::supervisor) next_at: Option<Instant>,
-    /// Current backoff; zero until the first failure.
+    /// Current backoff; zero until the first failure or re-degrade.
     pub(in crate::supervisor) backoff: Duration,
+    /// Cancellation flag of the running probe task, flipped when a
+    /// new desired or a needed launch supersedes the probe.
+    pub(in crate::supervisor) cancel: Option<Arc<AtomicBool>>,
+    /// Consecutive recover-to-re-degrade cycles since the last stable
+    /// full generation (or new desired).
+    pub(in crate::supervisor) re_degrade_streak: u32,
+    /// A passing probe rejoined its classes and launched a generation;
+    /// a class left out again before the stable window escalates.
+    pub(in crate::supervisor) recovering: bool,
+    /// When the full generation installed after a recovery began
+    /// serving without left-out classes.
+    pub(in crate::supervisor) stable_since: Option<Instant>,
+}
+
+/// Leases the probe holds in `outcomes` (the Ok results the caller
+/// would otherwise have adopted). Failed probes already release their
+/// own leases inside the pipeline.
+pub(super) fn outcome_leases(outcomes: Vec<ProbeOutcome>) -> Vec<DoLeaseEntry> {
+    outcomes
+        .into_iter()
+        .filter_map(|o| match o.result {
+            Ok(Some((lease, _))) => Some(DoLeaseEntry {
+                scope: o.scope,
+                epoch: lease.epoch,
+                expires_at_ms: lease.expires_at_ms,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 impl DegradeProbe {
     fn failed(&mut self, now: Instant) {
         self.backoff = (self.backoff * 2).clamp(PROBE_BASE, PROBE_CAP);
         self.next_at = Some(now + self.backoff);
+    }
+
+    /// A probe passed and removed its classes from `degraded_do`.
+    /// Keep `backoff` intact: only a stable full generation resets it.
+    pub(in crate::supervisor) fn note_recovered(&mut self) {
+        self.recovering = true;
+        self.stable_since = None;
+        self.next_at = None;
+    }
+
+    /// A generation installed: a full one (no class left out) starts
+    /// the stability window; a reduced one has no stable full state.
+    pub(in crate::supervisor) fn note_full_install(&mut self, now: Instant, full: bool) {
+        if !full {
+            self.stable_since = None;
+            return;
+        }
+        if self.recovering || !self.backoff.is_zero() || self.re_degrade_streak > 0 {
+            self.stable_since = Some(now);
+        }
+    }
+
+    /// Classes were left out of a launch again. If this follows a
+    /// passing probe and the full generation did not stay stable for
+    /// the window, escalate the backoff (and count the streak).
+    /// Returns true when the backoff escalated.
+    pub(in crate::supervisor) fn note_redegrade(&mut self, now: Instant) -> bool {
+        if !self.recovering {
+            return false;
+        }
+        let stable = self
+            .stable_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= PROBE_STABLE_WINDOW);
+        if stable {
+            // The full generation really was stable; this is a fresh
+            // degrade episode and starts at the base delay.
+            self.reset_backoff_state();
+            return false;
+        }
+        self.re_degrade_streak = self.re_degrade_streak.saturating_add(1);
+        let step = self.backoff.max(PROBE_BASE);
+        self.backoff = (step * 2).clamp(PROBE_BASE, PROBE_CAP);
+        self.recovering = false;
+        self.stable_since = None;
+        self.next_at = None;
+        true
+    }
+
+    /// Clear the backoff escalation and stability tracking.
+    pub(in crate::supervisor) fn reset_backoff_state(&mut self) {
+        self.backoff = Duration::ZERO;
+        self.re_degrade_streak = 0;
+        self.recovering = false;
+        self.stable_since = None;
+        self.next_at = None;
+    }
+
+    /// Reset after the full generation has stayed stable long enough;
+    /// returns true when the reset ran.
+    fn reset_after_stable(&mut self, now: Instant) -> bool {
+        let Some(since) = self.stable_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) < PROBE_STABLE_WINDOW {
+            return false;
+        }
+        self.reset_backoff_state();
+        true
     }
 }
 
@@ -48,25 +150,48 @@ impl Actor {
             && self.pre_deploy.is_none()
             && self.draining.is_empty()
             && self.dying_pending.is_empty()
+            && self.prepared_launch.is_none()
             && match (&self.active, &self.desired_spec) {
                 (Some(g), Some(d)) => g.spec.config_digest == d.config_digest,
                 _ => false,
             }
     }
 
+    /// Ask the running probe to stop at its next gate check. Its
+    /// result still lands through `DegradeProbeDone`; the task returns
+    /// only after dropping its per-scope locks.
+    pub(in crate::supervisor) fn cancel_degrade_probe(&mut self) {
+        if let Some(cancel) = &self.degrade_probe.cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// A new desired re-derives the degraded set from scratch: drop
     /// the backoff, invalidate any running probe, and hand back the
     /// leases a passing probe still holds.
     pub(in crate::supervisor) fn reset_degrade_probe(&mut self) {
+        self.cancel_degrade_probe();
         self.degrade_probe.seq += 1;
         self.degrade_probe.next_at = None;
-        self.degrade_probe.backoff = Duration::ZERO;
+        self.degrade_probe.reset_backoff_state();
+        self.publish_degrade_streak();
+        self.degrade_fallback = None;
         self.release_probed();
+    }
+
+    /// Publish the current recover-to-re-degrade streak gauge.
+    pub(super) fn publish_degrade_streak(&self) {
+        crate::metrics::registry().set(
+            "of_host_do_degrade_redegrade_streak",
+            &[("tenant", &self.tenant_id)],
+            self.degrade_probe.re_degrade_streak as f64,
+        );
     }
 
     /// Release the leases a passing probe holds; the next launch then
     /// acquires those classes afresh.
     pub(super) fn release_probed(&mut self) {
+        self.probed_integrity.clear();
         if self.probed.is_empty() {
             return;
         }
@@ -78,9 +203,15 @@ impl Actor {
     }
 
     /// Next instant `on_tick` must run for the probe.
-    pub(super) fn degrade_probe_wake(&self) -> Option<Instant> {
-        if self.degraded_do.is_empty() || self.degrade_probe.in_flight.is_some() {
+    pub(in crate::supervisor) fn degrade_probe_wake(&self) -> Option<Instant> {
+        if self.degrade_probe.in_flight.is_some() {
             return None;
+        }
+        if self.degraded_do.is_empty() {
+            return self
+                .degrade_probe
+                .stable_since
+                .map(|since| since + PROBE_STABLE_WINDOW);
         }
         self.degrade_probe.next_at
     }
@@ -89,9 +220,14 @@ impl Actor {
     pub(in crate::supervisor) fn service_degrade_probe(&mut self, now: Instant) {
         if self.degraded_do.is_empty() {
             self.degrade_probe.next_at = None;
-            self.degrade_probe.backoff = Duration::ZERO;
+            if self.degrade_probe.reset_after_stable(now) {
+                self.publish_degrade_streak();
+            }
             return;
         }
+        // A reduced generation is serving; any previous full-generation
+        // stability clock no longer applies.
+        self.degrade_probe.stable_since = None;
         if self.degrade_probe.in_flight.is_some() || !self.probed.is_empty() {
             return;
         }
@@ -132,7 +268,9 @@ impl Actor {
             return;
         }
         let seq = self.degrade_probe.seq;
+        let cancel = Arc::new(AtomicBool::new(false));
         self.degrade_probe.in_flight = Some(seq);
+        self.degrade_probe.cancel = Some(cancel.clone());
         self.degrade_probe.next_at = None;
         tracing::info!(
             tenant = %self.tenant_id,
@@ -145,6 +283,9 @@ impl Actor {
         let snap = self.deps.do_snap.clone();
         let cfg = self.do_pipeline;
         let ev_tx = self.ev_tx.clone();
+        let release_tenant = tenant.clone();
+        let release_placement = placement.clone();
+        let release_concurrency = cfg.concurrency;
         // Never aborted: a result that lands after a reset is dropped
         // by seq and its leases released, instead of lapsing by TTL.
         tokio::spawn(async move {
@@ -164,7 +305,7 @@ impl Actor {
                     cfg,
                     t0: Instant::now(),
                 };
-                crate::do_switch_pipeline::probe(&deps, &inputs)
+                crate::do_switch_pipeline::probe_with_cancel(&deps, &inputs, Some(cancel))
             })
             .await;
             let outcomes = joined.unwrap_or_else(|e| {
@@ -173,13 +314,34 @@ impl Actor {
                     .into_iter()
                     .map(|scope| ProbeOutcome {
                         scope,
+                        unfinished_integrity: Vec::new(),
                         result: Err(crate::do_switch_pipeline::PipeFail::Restore(
                             "probe task panic".into(),
                         )),
                     })
                     .collect()
             });
-            let _ = ev_tx.send(Ev::DegradeProbeDone { seq, outcomes }).await;
+            let sent = ev_tx.send(Ev::DegradeProbeDone { seq, outcomes }).await;
+            if let Err(tokio::sync::mpsc::error::SendError(Ev::DegradeProbeDone {
+                outcomes, ..
+            })) = sent
+            {
+                // The actor stopped before the result landed: release
+                // the leases the probe took instead of letting a
+                // successor wait out their TTL.
+                let leases = outcome_leases(outcomes);
+                if !leases.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::do_switch_pipeline::release_all(
+                            &*release_placement,
+                            &release_tenant,
+                            &leases,
+                            release_concurrency,
+                        );
+                    })
+                    .await;
+                }
+            }
         });
     }
 
@@ -191,9 +353,16 @@ impl Actor {
         seq: u64,
         outcomes: Vec<ProbeOutcome>,
     ) {
-        if self.degrade_probe.in_flight == Some(seq) {
+        let landed = self.degrade_probe.in_flight == Some(seq);
+        if landed {
             self.degrade_probe.in_flight = None;
+            self.degrade_probe.cancel = None;
         }
+        let deferred = if landed {
+            std::mem::take(&mut self.degrade_probe_deferred_launch)
+        } else {
+            false
+        };
         let current = seq == self.degrade_probe.seq;
         let live = current && self.degrade_probe_settled();
         let mut passed: BTreeMap<String, bool> = BTreeMap::new();
@@ -217,20 +386,30 @@ impl Actor {
                         expires_at_ms: lease.expires_at_ms,
                     };
                     if recovered.contains(&entry.scope.class_key) {
+                        if !o.unfinished_integrity.is_empty() {
+                            self.probed_integrity.insert(
+                                (entry.scope.worker.clone(), entry.scope.class_key.clone()),
+                                o.unfinished_integrity,
+                            );
+                        }
                         keep.push((entry, proof));
                     } else {
                         release.push(entry);
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    tenant = %self.tenant_id,
-                    worker = %o.scope.worker,
-                    class = %o.scope.class_key,
-                    stage = ?e.stage(),
-                    err = %e.detail(),
-                    "do degrade probe failed; class stays left out"
-                ),
+                Err(e) => {
+                    if current {
+                        tracing::warn!(
+                            tenant = %self.tenant_id,
+                            worker = %o.scope.worker,
+                            class = %o.scope.class_key,
+                            stage = ?e.stage(),
+                            err = %e.detail(),
+                            "do degrade probe failed; class stays left out"
+                        );
+                    }
+                }
             }
         }
         crate::do_switch_pipeline::release_all(
@@ -260,8 +439,12 @@ impl Actor {
                 // A launch or drain got in the way; probe again soon.
                 self.degrade_probe.next_at = Some(now + PROBE_BASE);
             }
+            if deferred {
+                self.redrive_deferred_launch();
+            }
             return;
         }
+        let fallback_classes = self.degraded_do.clone();
         for k in &recovered {
             self.degraded_do.remove(k);
         }
@@ -271,9 +454,40 @@ impl Actor {
             "left-out do classes passed the probe; switching to the full generation"
         );
         self.probed.extend(keep);
-        self.degrade_probe.backoff = Duration::ZERO;
-        self.degrade_probe.next_at = None;
+        // Keep the backoff across the recovery: a real launch that
+        // leaves the class out again escalates from here, and only a
+        // full generation stable for the window resets it.
+        self.degrade_probe.note_recovered();
+        self.degrade_fallback = Some(degrade::DegradeFallback {
+            classes: fallback_classes,
+            remaining: degrade::DEGRADE_FALLBACK_ATTEMPTS,
+        });
         self.start_pending_launch(false);
+    }
+
+    /// Re-drive a launch that deferred because a probe still held the
+    /// per-scope locks. Skips when the desired is already serving or a
+    /// launch attempt is already in flight.
+    fn redrive_deferred_launch(&mut self) {
+        let Some(desired) = &self.desired_spec else {
+            return;
+        };
+        let serving = self
+            .active
+            .as_ref()
+            .is_some_and(|g| g.spec.config_digest == desired.config_digest);
+        if serving || self.pending.is_some() || self.preflight.is_some() {
+            return;
+        }
+        if matches!(
+            self.state,
+            TenantState::Ready
+                | TenantState::SwitchFailed
+                | TenantState::Starting
+                | TenantState::Crashed
+        ) {
+            self.start_pending_launch(false);
+        }
     }
 
     /// Renew the probed leases (no writer runs on them). A failed renew

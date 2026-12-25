@@ -31,7 +31,7 @@ impl Actor {
                 // expired at TTL under a still-writing gen (dual-write
                 // window), and restarts fenced the full leaseMs.
                 gen.leases = p.leases;
-                self.install_gen(gen, &launched_for, &p.cold_workers);
+                self.install_gen(gen, &launched_for, &p.cold_workers, &p.integrity_rechecks);
                 // The episode is over: the next restart may prewarm.
                 self.prewarm_burned = false;
             }
@@ -98,6 +98,7 @@ impl Actor {
         gen: PendingGen,
         launched_for: &str,
         cold_workers: &BTreeSet<String>,
+        integrity_rechecks: &[(crate::do_placement::PlacementScope, Vec<String>)],
     ) {
         // Issue #401: the attempt resolved (installed below, or
         // killed as unwanted) — free its launch slot either way.
@@ -199,6 +200,9 @@ impl Actor {
         self.runtime
             .set_excluded_workers(self.excluded.iter().cloned().collect());
         self.publish_degraded_do();
+        self.degrade_probe
+            .note_full_install(Instant::now(), self.degraded_do.is_empty());
+        self.clear_degrade_fallback();
         self.attributed.clear();
         self.runtime.set_attributed_workers(Vec::new());
         // #433 test seam: the new maps are live and the gate is closed,
@@ -307,6 +311,12 @@ impl Actor {
             self.next_do_usage_poll = Instant::now();
         }
         self.finish_wake_ok();
+        // #1355: the launch is settled and serving — now re-run the
+        // full integrity_check in the background for any local
+        // database the bounded pre-launch scan kept on quick_check.
+        for (scope, databases) in integrity_rechecks {
+            crate::do_snapshot::spawn_integrity_recheck(scope, databases);
+        }
         tracing::info!(
             tenant = %self.tenant_id,
             gen = self.seq,
@@ -349,6 +359,12 @@ impl Actor {
         desired_reuses
             || self.active.as_ref().is_some_and(|g| g.work_dir == dir)
             || self.pending.as_ref().is_some_and(|p| p.work_dir == dir)
+            || self.prepared_launch.as_ref().is_some_and(|p| {
+                p.desired.work_dir == dir
+                    || p.degraded_spec
+                        .as_ref()
+                        .is_some_and(|s| s.work_dir == dir)
+            })
             || self.prewarm.as_ref().is_some_and(|p| p.work_dir == dir)
             // #409: an aborted-but-unreaped child's dir stays put
             // until the reap service retires it.
@@ -359,8 +375,10 @@ impl Actor {
     pub(in crate::supervisor) fn on_launch_failed(&mut self, failure: SpawnFailure) {
         // Issue #401: the attempt resolved — free its launch slot
         // before any retry/cooldown wait so backing-off tenants do
-        // not hog the host launch cap.
+        // not hog the host launch cap. Issue #1356: a parked
+        // post-restore attempt holds leased DO state; release it too.
         self.release_launch_permit();
+        self.clear_prepared_launch();
         let now = Instant::now();
         self.runtime
             .stats
@@ -427,6 +445,9 @@ impl Actor {
                 .stats
                 .ready_timeouts
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if self.try_degrade_fallback(now) {
+            return;
         }
         if self.state == TenantState::Waking {
             // Scale-to-zero: a failed WAKE launch never trips into the
@@ -794,12 +815,30 @@ impl Actor {
         {
             return;
         }
+        // Issue #1356: the attempt already finished DO placement and
+        // restore, released its permit, and is waiting for one to
+        // spawn. Re-admit it now; never repeat the restore.
+        if self.prepared_launch.is_some() {
+            if !self.admit_launch() {
+                return;
+            }
+            if let Some(prepared) = self.prepared_launch.take() {
+                self.finish_launch_after_placement(
+                    prepared.desired,
+                    prepared.degraded_spec,
+                    prepared.integrity_rechecks,
+                );
+            }
+            return;
+        }
         let Some(desired_spec) = self.desired_spec.clone() else {
             return;
         };
         // Issue #401: every launch cause (initial boot, crash
         // restart, switch, half-open retry) passes the host-wide
-        // launch cap here — before preflight, DO placement and spawn.
+        // launch cap here — before preflight and spawn. Issue #1356:
+        // the permit is released around DO placement/restore in
+        // `launch_after_predeploy` and re-acquired before the spawn.
         // Queued attempts re-drive from `on_tick`/`launch_notify`.
         // Wake launches already hold a wake-coordinator permit and
         // are exempt inside `admit_launch`.

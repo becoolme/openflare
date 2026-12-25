@@ -903,6 +903,7 @@ mod tests {
                         quotas: quotas.clone(),
                         preview: None,
                         traffic_split: Vec::new(),
+                        placement_generation: 0,
                     },
                     WorkerDesired {
                         network_id: None,
@@ -926,6 +927,7 @@ mod tests {
                             version_id: "of_preview".into(),
                         }),
                         traffic_split: Vec::new(),
+                        placement_generation: 0,
                     },
                     WorkerDesired {
                         network_id: None,
@@ -952,6 +954,7 @@ mod tests {
                         quotas,
                         preview: None,
                         traffic_split: Vec::new(),
+                        placement_generation: 0,
                     },
                 ],
                 flagship_apps: vec![],
@@ -1086,6 +1089,7 @@ mod tests {
                         quotas: WorkerQuotas::platform_default(),
                         preview: None,
                         traffic_split: Vec::new(),
+                        placement_generation: 0,
                     },
                     WorkerDesired {
                         network_id: None,
@@ -1109,6 +1113,7 @@ mod tests {
                             version_id: "of_preview".into(),
                         }),
                         traffic_split: Vec::new(),
+                        placement_generation: 0,
                     },
                 ],
                 flagship_apps: vec![],
@@ -1170,6 +1175,7 @@ mod tests {
                         outbound_connections: 0,
                     },
                     traffic_split: Vec::new(),
+                    placement_generation: 0,
                 }],
                 flagship_apps: vec![],
             }],

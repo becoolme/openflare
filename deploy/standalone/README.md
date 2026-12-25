@@ -377,6 +377,15 @@ It never consumes the cell-controller drain cursor — `--follow`
 polls the `controlListen` endpoint, `--since`/`--level` filter
 client-side, `--json` prints one record per line.
 
+The `controlListen` endpoint only answers `/healthz`, `/readyz` and
+`/metrics` without credentials. Every other control route (log tail,
+workflow ops, DO snapshot/migrate/fence, cron and queue dispatch)
+requires `Authorization: Bearer <token>`. `of-host` creates the token
+on first start as `desired/control-token` under the data root (mode
+0600) and reuses it afterwards; `of serve`, `of logs`, `of wfop` and
+the `of do-*` commands read it from there, so no setup is needed.
+Deleting the file rotates the token on the next `of-host` restart.
+
 `of-init` is idempotent: rerunning `up` with unchanged settings is
 a no-op. If settings drifted (e.g. you changed `OF_CELL`), `of
 init` exits non-zero and names the differing config fields — apply

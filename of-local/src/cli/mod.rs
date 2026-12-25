@@ -13,6 +13,7 @@ pub mod check;
 pub mod container_build_env;
 pub mod container_builds;
 pub mod containers;
+pub mod control_auth;
 pub mod d1;
 pub mod d1_data;
 pub mod deploy;

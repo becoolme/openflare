@@ -324,7 +324,10 @@ pub fn spawn_supervisor(
         carried_lost: Default::default(),
         carried_clean: Default::default(),
         degrade_probe: Default::default(),
+        degrade_probe_deferred_launch: false,
+        degrade_fallback: None,
         probed: Vec::new(),
+        probed_integrity: Default::default(),
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),
@@ -357,6 +360,7 @@ pub fn spawn_supervisor(
         launch_coordinator: params.launch_coordinator.clone(),
         launch_permit: None,
         launch_waiting: false,
+        prepared_launch: None,
         launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),
@@ -371,6 +375,10 @@ pub fn spawn_supervisor(
             .map(crate::hibernate::AutoState::new),
         sleep_until: None,
     };
+    // Issue #1373: a persisted purge ledger entry for a class the
+    // first-boot spec declares again must be cancelled before any
+    // drain can act on it.
+    actor.cancel_declared_purges();
     // Unlimited until an auto policy says otherwise.
     actor
         .runtime

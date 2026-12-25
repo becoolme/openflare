@@ -271,6 +271,7 @@ mod tests {
                 outbound_connections: 4,
             },
             traffic_split: Vec::new(),
+            placement_generation: 0,
         }
     }
 

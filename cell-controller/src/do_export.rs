@@ -8,6 +8,7 @@
 //! existing transfer-artifact channel, and only then acks the op. The live
 //! placement lease and the object process are never touched.
 
+use crate::control_auth::ControlAuth;
 use crate::execset::{truncate_utf16, CellOp, CellOpAck};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -345,11 +346,10 @@ impl DoExportExecutor {
         op_id: &str,
         timeout: Duration,
     ) -> Result<HostArtifact, (String, bool)> {
-        let client = self.http.clone();
         let url = format!("{base}/v1/do/export");
+        let builder = self.http.post(url).control_auth(base);
         let fetch = async move {
-            let resp = client
-                .post(url)
+            let resp = builder
                 .json(&req)
                 .send()
                 .await

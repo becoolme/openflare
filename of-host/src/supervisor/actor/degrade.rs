@@ -9,7 +9,96 @@
 
 use super::*;
 
+/// How many immediate relaunch attempts the last good degraded
+/// generation gets after the probe-recovered full generation fails
+/// to spawn/ready before the normal crash backoff takes over.
+pub(in crate::supervisor) const DEGRADE_FALLBACK_ATTEMPTS: u8 = 3;
+
+/// The last good degraded class set kept while the full generation
+/// switches in; installed only as a fallback if that launch fails.
+#[derive(Debug)]
+pub(in crate::supervisor) struct DegradeFallback {
+    pub(in crate::supervisor) classes: BTreeSet<String>,
+    pub(in crate::supervisor) remaining: u8,
+}
+
 impl Actor {
+    /// A probe-recovered full generation failed to launch. Fall back
+    /// to the last good degraded class set: keep the old degraded
+    /// generation serving when it never drained, otherwise relaunch
+    /// the degraded spec for a few bounded attempts instead of taking
+    /// the tenant down for the crash backoff. Returns true when the
+    /// failure was handled here.
+    pub(super) fn try_degrade_fallback(&mut self, now: Instant) -> bool {
+        let Some(fb) = self.degrade_fallback.as_ref() else {
+            return false;
+        };
+        let serving_degraded = self.active.as_ref().is_some_and(|g| {
+            self.desired_spec
+                .as_ref()
+                .is_some_and(|d| g.spec.config_digest == d.config_digest)
+        });
+        if serving_degraded {
+            let classes = fb.classes.clone();
+            self.degrade_fallback = None;
+            self.degraded_do = classes;
+            self.release_probed();
+            self.note_redegrade(now);
+            self.publish_degraded_do();
+            self.retry_at = None;
+            tracing::warn!(
+                tenant = %self.tenant_id,
+                classes = ?self.degraded_do,
+                "full generation failed before the switch; keeping the last good degraded generation serving"
+            );
+            return true;
+        }
+        let classes = {
+            let Some(fb) = self.degrade_fallback.as_mut() else {
+                return false;
+            };
+            if fb.remaining == 0 {
+                self.degrade_fallback = None;
+                return false;
+            }
+            fb.remaining -= 1;
+            fb.classes.clone()
+        };
+        self.degraded_do = classes;
+        self.release_probed();
+        self.note_redegrade(now);
+        self.publish_degraded_do();
+        self.retry_at = Some(now);
+        tracing::warn!(
+            tenant = %self.tenant_id,
+            classes = ?self.degraded_do,
+            "full generation failed to launch; retrying the last good degraded generation"
+        );
+        true
+    }
+
+    /// Record a recover-to-re-degrade cycle and escalate the probe
+    /// backoff, publishing the streak gauge.
+    fn note_redegrade(&mut self, now: Instant) {
+        if self.degrade_probe.note_redegrade(now) {
+            self.publish_degrade_streak();
+            let streak = self.degrade_probe.re_degrade_streak;
+            let backoff_secs = self.degrade_probe.backoff.as_secs();
+            tracing::warn!(
+                tenant = %self.tenant_id,
+                streak,
+                backoff_secs,
+                "full generation failed after probe recovery; escalating probe backoff"
+            );
+        }
+    }
+
+    /// Drop the fallback context once the installed generation (full or
+    /// degraded) ends the switch-back episode.
+    pub(super) fn clear_degrade_fallback(&mut self) {
+        self.degrade_fallback = None;
+    }
+
     /// User DO classes (unique keys) this launch may leave out. Only a
     /// spec that can be rebuilt qualifies. Workflow Engine classes never
     /// do: a failure there keeps the whole-tenant fail-closed path.
@@ -64,6 +153,25 @@ impl Actor {
             left_out,
             self.do_pipeline.concurrency,
         );
+        if let Some(fb) = self.degrade_fallback.as_mut() {
+            fb.classes = degraded.clone();
+        }
+        let was_recovering = self.degrade_probe.recovering;
+        if self.degrade_probe.note_redegrade(Instant::now()) {
+            let streak = self.degrade_probe.re_degrade_streak;
+            let backoff_secs = self.degrade_probe.backoff.as_secs();
+            self.publish_degrade_streak();
+            tracing::warn!(
+                tenant = %self.tenant_id,
+                streak,
+                backoff_secs,
+                "do classes left out again after probe recovery; escalating probe backoff"
+            );
+        } else if was_recovering {
+            // The previous full generation had been stable long
+            // enough: this re-degrade starts a fresh episode.
+            self.publish_degrade_streak();
+        }
         self.degraded_do = degraded.clone();
     }
 

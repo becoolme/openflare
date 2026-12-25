@@ -63,9 +63,10 @@ Assets:
 
 - `of-linux-x64`, `of-linux-arm64`, `of-macos-x64`, `of-macos-arm64` - CLI binaries.
 - `of-runtime-<platform>.tar.gz` - runtime packs fetched automatically by `of dev`.
+- `THIRD_PARTY_NOTICES` - aggregated third-party license texts and notices for the binaries, runtime packs and images.
 - `manifest.json` - tag, commit, conformance evidence and primary-artifact sha256 digests.
 - `*.sha256` - per-file transport/integrity checksums.
-- `*.sigstore.json` - keyless cosign bundles for the CLI binaries, runtime packs, manifest, SBOM inventory and SPDX SBOMs.
+- `*.sigstore.json` - keyless cosign bundles for the CLI binaries, runtime packs, third-party notices, manifest, SBOM inventory and SPDX SBOMs.
 - `<artifact>.spdx.json` - SPDX SBOM for every primary release artifact; `sboms.manifest.txt` lists the set.
 - GitHub build-provenance attestations - after downloading an asset, verify with `gh attestation verify <asset> --repo {repo} --cert-identity-regex '{identity_re}' --cert-oidc-issuer https://token.actions.githubusercontent.com`.
 

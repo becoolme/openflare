@@ -66,6 +66,9 @@ pub(super) struct Abort {
 #[derive(Default)]
 struct Shared {
     dead: AtomicBool,
+    /// External cancellation (a deploy superseding the caller):
+    /// checked alongside `dead` by every gate, never written here.
+    cancel: Option<Arc<AtomicBool>>,
     restore: Mutex<RestoreWall>,
 }
 
@@ -77,6 +80,18 @@ impl Abort {
         Self::default()
     }
 
+    /// A run that also stops when an external owner flips `cancel`
+    /// (e.g. a background degrade probe superseded by a deploy).
+    pub(super) fn new_cancellable(cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                cancel,
+                ..Shared::default()
+            }),
+            contained: false,
+        }
+    }
+
     /// A view of the same run whose own failures stay with its class.
     pub(super) fn contained(&self) -> Self {
         Self {
@@ -86,7 +101,7 @@ impl Abort {
     }
 
     pub(super) fn load(&self, order: Ordering) -> bool {
-        self.shared.dead.load(order)
+        self.shared.dead.load(order) || self.shared.cancel.as_ref().is_some_and(|c| c.load(order))
     }
 
     pub(super) fn store(&self, v: bool, order: Ordering) {
