@@ -258,7 +258,10 @@ pub(crate) fn spawn_recheck(scope: &PlacementScope, databases: &[String]) {
                             "do local database failed the background integrity_check; class flagged damaged"
                         );
                     }
-                    SqliteHealth::Unfinished | SqliteHealth::Unknown => {
+                    // The re-check runs `quick_check` with no deadline,
+                    // so `TimedOut` cannot occur; it is grouped here so
+                    // the match stays exhaustive.
+                    SqliteHealth::Unfinished | SqliteHealth::TimedOut | SqliteHealth::Unknown => {
                         m.inc(
                             "of_host_do_restore_integrity_recheck_total",
                             &[("tenant", &tenant), ("outcome", "unknown")],
