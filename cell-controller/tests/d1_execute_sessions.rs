@@ -292,6 +292,7 @@ async fn run_d1_cell_ops_tick(
         cell_controller::wfops::StandaloneCellOps::default(),
         None,
         None,
+        None,
         seen,
         executed,
         None,

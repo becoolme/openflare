@@ -78,6 +78,8 @@ struct PodReadyz {
 struct PodCapabilities {
     #[serde(default)]
     edge_security_v2: bool,
+    #[serde(default)]
+    do_placement_store: Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// Raw tenant-failure entry off the wire — sanitized before it can
@@ -470,6 +472,10 @@ impl PodChannel for FileEnvelopePodChannel {
                 reason: sanitize_reason(r.reason),
                 tenant_failures: sanitize_tenant_failures(r.tenant_failures),
                 edge_security_v2: r.capabilities.edge_security_v2,
+                do_placement_store: r
+                    .capabilities
+                    .do_placement_store
+                    .filter(|store| store.valid()),
             }),
             Err(_) => Err(PodError::ProbeFailed),
         }
@@ -486,6 +492,84 @@ pub fn envelope_digest_of(envelope_raw: &[u8]) -> String {
 mod probe_deadline_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn placement_store_probe_is_validated_and_unknown_nested_fields_are_ignored() {
+        use axum::routing::get;
+        use axum::Router;
+
+        async fn server(capability: serde_json::Value) -> String {
+            let app = Router::new().route(
+                "/readyz",
+                get(move || {
+                    let capability = capability.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ready": true,
+                            "capabilities": {
+                                "edgeSecurityV2": true,
+                                "doPlacementStore": capability
+                            }
+                        }))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let valid = serde_json::json!({
+            "fingerprint": "a".repeat(64),
+            "snapshotsEnabled": true,
+            "walEnabled": false,
+            "futureField": "ignored"
+        });
+        let base = server(valid).await;
+        let channel = FileEnvelopePodChannel::new(
+            &[FilePodSpec {
+                id: "pod-0".into(),
+                dir: dir.path().to_string_lossy().into(),
+                readyz: base,
+            }],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let probe = channel.probe("pod-0").await.unwrap();
+        let store = probe.do_placement_store.expect("valid descriptor");
+        assert_eq!(store.fingerprint, "a".repeat(64));
+        assert!(store.snapshots_enabled);
+        assert!(!store.wal_enabled);
+
+        for bad in [
+            serde_json::json!({"fingerprint":"A".repeat(64),"snapshotsEnabled":true,"walEnabled":false}),
+            serde_json::json!({"fingerprint":"a".repeat(15),"snapshotsEnabled":true,"walEnabled":false}),
+        ] {
+            let base = server(bad).await;
+            let channel = FileEnvelopePodChannel::new(
+                &[FilePodSpec {
+                    id: "pod-0".into(),
+                    dir: dir.path().to_string_lossy().into(),
+                    readyz: base,
+                }],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(
+                channel.probe("pod-0").await.unwrap().do_placement_store,
+                None
+            );
+        }
+    }
 
     #[tokio::test]
     async fn trickling_pod_cannot_stall_probe_past_total_timeout() {

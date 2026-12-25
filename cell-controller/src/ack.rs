@@ -468,6 +468,17 @@ pub struct AckCapabilities {
     /// credentials in clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_domain: Option<String>,
+    /// `DO_FAILOVER_FENCE` relay is wired. The controller masks this bit
+    /// off until every live host also proves the same shared placement
+    /// store, so claiming it means an op can actually be delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_failover_fence: bool,
+    /// Shared Durable Object placement store reported uniformly by every
+    /// live host. Omitted for local/fs placement, mixed pod answers, or
+    /// hosts too old to report it; never carries endpoints or credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub do_placement_store:
+        Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

@@ -89,6 +89,10 @@ pub struct PodProbeResult {
     /// The host enforces edge security v2 policy fields. False on hosts that
     /// do not report it.
     pub edge_security_v2: bool,
+    /// Shared placement store the host writes. `None` for local/fs
+    /// placement or hosts too old to report it.
+    pub do_placement_store:
+        Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// Reasons a pod may report that are INFORMATIONAL (ready=true, e.g.
@@ -186,6 +190,9 @@ pub struct MemoryPodChannel {
     probe_reason: Mutex<BTreeMap<String, String>>,
     /// Pods whose probe reports edge security v2 support.
     edge_security_v2: Mutex<BTreeSet<String>>,
+    /// Scripted shared placement-store descriptor per pod.
+    do_placement_store:
+        Mutex<BTreeMap<String, snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>>,
 }
 
 #[derive(Debug)]
@@ -258,6 +265,27 @@ impl MemoryPodChannel {
             pods.insert(pod_id.to_string());
         } else {
             pods.remove(pod_id);
+        }
+    }
+
+    /// Script the shared placement-store descriptor a pod reports. Passing
+    /// `None` models local placement or an older host.
+    pub fn set_do_placement_store(
+        &self,
+        pod_id: &str,
+        store: Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    ) {
+        let mut pods = self
+            .do_placement_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match store {
+            Some(store) => {
+                pods.insert(pod_id.to_string(), store);
+            }
+            None => {
+                pods.remove(pod_id);
+            }
         }
     }
 
@@ -412,6 +440,12 @@ impl PodChannel for MemoryPodChannel {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(pod_id),
+            do_placement_store: self
+                .do_placement_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pod_id)
+                .cloned(),
         })
     }
 }
@@ -464,6 +498,7 @@ mod tests {
             reason: None,
             tenant_failures: failures,
             edge_security_v2: false,
+            do_placement_store: None,
         }
     }
 

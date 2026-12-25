@@ -752,6 +752,8 @@ fn desired_ack_fixture() {
             do_pre_deploy_restore: true,
             do_export: true,
             storage_domain: None,
+            do_failover_fence: false,
+            do_placement_store: None,
         }),
     };
     let mut edge = report.capabilities.clone().unwrap();

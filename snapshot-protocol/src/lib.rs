@@ -24,6 +24,7 @@
 //! Golden-vector equivalence with the gateway is asserted in tests using
 //! `shared/postgres-tenant-gateway-hot-config-protocol-golden.json`.
 
+pub mod cell_capabilities;
 pub mod compute_desired;
 pub(crate) mod container_service_binding;
 pub mod do_export;

@@ -41,6 +41,7 @@ pub mod d1_auto;
 pub mod d1ops;
 pub mod d1takeover;
 pub mod do_export;
+pub mod do_failover;
 pub mod do_predeploy;
 pub mod execset;
 pub mod fence;

@@ -772,6 +772,7 @@ pub async fn wfops_tick(
     standalone: StandaloneCellOps<'_>,
     do_predeploy_exec: Option<&crate::do_predeploy::DoPreDeployExecutor>,
     do_export_exec: Option<&crate::do_export::DoExportExecutor>,
+    do_failover_exec: Option<&crate::do_failover::DoFailoverFenceExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -1073,6 +1074,16 @@ pub async fn wfops_tick(
                     Some(x) => match x.execute(op, desired, desired_expires_at).await {
                         crate::do_export::DoExportExecution::Terminal(a) => a,
                         crate::do_export::DoExportExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
+                // DO_FAILOVER_FENCE: cross-cell placement fence relay. The
+                // operation is idempotent but still journaled after its
+                // terminal outcome like every other mutating op.
+                k if crate::do_failover::is_do_failover_kind(k) => match do_failover_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::do_failover::DoFailoverExecution::Terminal(a) => a,
+                        crate::do_failover::DoFailoverExecution::Defer => continue,
                     },
                     None => continue,
                 },

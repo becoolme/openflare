@@ -1202,6 +1202,7 @@ mod tests {
                 crate::wfops::StandaloneCellOps::default(),
                 Some(exec),
                 None,
+                None,
                 seen,
                 executed,
                 Some(desired),
