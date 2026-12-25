@@ -833,7 +833,8 @@ mod tests {
     #[test]
     fn online_takeover_of_an_empty_live_writer_still_promotes() {
         let tmp = tempfile::tempdir().unwrap();
-        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStore> = mem.clone();
         let clock = Arc::new(TestClock::new(1_000_000));
         let root = tmp.path().join("writer");
         let pair = persister_pair(store, clock, root.clone(), "writer-a");
@@ -846,6 +847,7 @@ mod tests {
             .begin_writer_takeover(ResourceKind::D1, DB)
             .unwrap()
             .expect("serving writer");
+        let puts_before = mem.put_calls();
         let outcome = run_gated_job_with_drain(
             &registry,
             &persister,
@@ -859,6 +861,14 @@ mod tests {
         registry.end_writer_takeover(ResourceKind::D1, DB);
         assert_eq!(outcome["epoch"], 2);
         assert_eq!(outcome["lsn"], 0);
+        // Exactly four object writes: the baseline snapshot, its metadata
+        // sidecar, the old-lease release and the promotion CAS. Releasing the
+        // lease invalidates the manifest etag that was read before it; if the
+        // promotion loop spent a CAS attempt on that stale precondition it
+        // would retry the whole upload (a precondition-failed snapshot put plus
+        // a re-download verification of the full image) and this count would
+        // grow to seven.
+        assert_eq!(mem.put_calls() - puts_before, 4);
     }
 
     #[tokio::test]

@@ -136,7 +136,13 @@ pub fn takeover_from_store(
     expected_epoch: u64,
     work_parent: &Path,
 ) -> Result<TakeoverOutcome, TakeoverError> {
-    takeover_from_store_with_before_cas(persister, database_id, expected_epoch, work_parent, || {})
+    takeover_from_store_impl(
+        persister,
+        database_id,
+        expected_epoch,
+        work_parent,
+        None::<fn()>,
+    )
 }
 
 /// [`takeover_from_store`] with one online-endpoint hook. The hook runs after
@@ -151,6 +157,22 @@ pub(crate) fn takeover_from_store_with_before_cas(
     expected_epoch: u64,
     work_parent: &Path,
     before_cas: impl FnOnce(),
+) -> Result<TakeoverOutcome, TakeoverError> {
+    takeover_from_store_impl(
+        persister,
+        database_id,
+        expected_epoch,
+        work_parent,
+        Some(before_cas),
+    )
+}
+
+fn takeover_from_store_impl(
+    persister: &Persister,
+    database_id: &str,
+    expected_epoch: u64,
+    work_parent: &Path,
+    before_cas: Option<impl FnOnce()>,
 ) -> Result<TakeoverOutcome, TakeoverError> {
     preflight(persister, database_id, expected_epoch)?;
 
@@ -197,13 +219,21 @@ pub(crate) fn takeover_from_store_with_before_cas(
         .current_db_path()?
         .ok_or_else(|| TakeoverError::LocalIo("materialized generation missing".into()))?;
 
-    let writer = persister.promote_takeover_generation_with_before_cas(
-        database_id,
-        expected_epoch,
-        sync.to_lsn,
-        &generation,
-        before_cas,
-    )?;
+    let writer = match before_cas {
+        Some(hook) => persister.promote_takeover_generation_with_before_cas(
+            database_id,
+            expected_epoch,
+            sync.to_lsn,
+            &generation,
+            hook,
+        )?,
+        None => persister.promote_takeover_generation(
+            database_id,
+            expected_epoch,
+            sync.to_lsn,
+            &generation,
+        )?,
+    };
     Ok(TakeoverOutcome {
         writer,
         segments_replayed: sync.segments_applied,
