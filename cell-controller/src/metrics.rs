@@ -31,6 +31,7 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_poll_errors_total", "Pull/fetch errors by source (desired|render_inputs).");
         r.declare_counter("of_cell_container_usage_parse_errors_total", "Standalone usage.json contents that failed to parse (one per failed read).");
         r.declare_counter("of_cell_d1_promote_total", "D1 promotion outcomes (ok|failed).");
+        r.declare_counter("of_cell_d1_takeover_total", "D1 object-store takeover outcomes (ok|failed).");
         r.declare_counter("of_cell_d1_auto_total", "D1 automatic-failover outcomes (probe_failed|promoted|promote_failed|cooling).");
         r.declare_counter("of_cell_do_alarm_due_total", "Durable Object alarms due during a wake tick.");
         r.declare_counter("of_cell_do_alarm_wake_total", "Durable Object alarm wake requests by outcome (ok|failed|unassigned).");
@@ -166,6 +167,11 @@ pub fn container_usage_parse_error() {
 /// D1 manual PROMOTE outcome.
 pub fn d1_promote(outcome: &'static str) {
     reg().inc("of_cell_d1_promote_total", &[("outcome", outcome)], 1.0);
+}
+
+/// D1 writer TAKEOVER outcome.
+pub fn d1_takeover(outcome: &'static str) {
+    reg().inc("of_cell_d1_takeover_total", &[("outcome", outcome)], 1.0);
 }
 
 /// D1 automatic-failover outcome.

@@ -718,9 +718,9 @@ impl Follower {
                 .map_err(|e| FollowerError::LocalIo(format!("bootstrap fsync: {e}")))?;
         }
 
-        if manifest.lsn > 0 {
-            verify_integrity(&tmp.path)?;
-        }
+        // lsn 0 can still carry a migrated baseline snapshot, so even the
+        // baseline-only generation is opened and checked before publication.
+        verify_integrity(&tmp.path)?;
         clear_sidecars(&tmp.path);
 
         let generation = gen_name(head_epoch, manifest.lsn);

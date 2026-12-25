@@ -30,6 +30,9 @@ fn usage() -> ExitCode {
     eprintln!("       of-sql follower --config <path>");
     eprintln!("       of-sql promote --config <follower.toml> [--writer-db-root <dir>] [--json]");
     eprintln!("       of-sql promote --check --config <follower.toml>");
+    eprintln!(
+        "       of-sql takeover --config <writer.toml> --database <id> --expect-epoch <n> [--json]"
+    );
     eprintln!("       of-sql time-travel --config <path> --db <id> (--at <unix-ms> | --bookmark <bm>) [--dry-run] [--json]");
     ExitCode::FAILURE
 }
@@ -47,6 +50,9 @@ async fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("time-travel") {
         return run_time_travel(&args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("takeover") {
+        return run_takeover(&args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("promote") {
         let path = args
@@ -264,7 +270,12 @@ async fn run() -> ExitCode {
         }
     }
 
-    let app = of_sql::wire::app((*state).clone());
+    let takeover_auth = state.auth.clone().expect("service auth configured");
+    let app = of_sql::wire::app((*state).clone()).merge(of_sql::takeover_http::router(
+        (*state).clone(),
+        takeover_auth,
+        config.db_root.clone(),
+    ));
     let drain = std::time::Duration::from_millis(config.drain_timeout_ms);
     let mut sigterm = match signal(SignalKind::terminate()) {
         Ok(s) => s,
@@ -593,6 +604,124 @@ async fn run_promote_check(config_path: PathBuf) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `of-sql takeover`: rebuild the newest committed object-store image on this
+/// writer root and CAS it into epoch `expect_epoch + 1`. The command is offline
+/// maintenance: run it before `of-sql serve` opens the database on this node.
+async fn run_takeover(args: &[String]) -> ExitCode {
+    let config_path = arg_value(args, "--config")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("OF_SQL_CONFIG").map(PathBuf::from));
+    let Some(config_path) = config_path else {
+        eprintln!("usage: of-sql takeover --config <writer.toml> --database <id> --expect-epoch <n> [--json]");
+        return ExitCode::FAILURE;
+    };
+    let Some(database_id) = arg_value(args, "--database").map(str::to_string) else {
+        eprintln!("of-sql takeover: --database <id> is required");
+        return ExitCode::FAILURE;
+    };
+    let Some(raw_epoch) = arg_value(args, "--expect-epoch") else {
+        eprintln!("of-sql takeover: --expect-epoch <n> is required");
+        return ExitCode::FAILURE;
+    };
+    let expected_epoch = match raw_epoch.parse::<u64>() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("of-sql takeover: --expect-epoch must be u64: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let json_out = args.iter().any(|a| a == "--json");
+    let raw = match std::fs::read(&config_path) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %e, path = %config_path.display(), "failed to read writer config");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config: ServiceConfig = match serde_json::from_slice(&raw)
+        .or_else(|_| toml::from_str::<ServiceConfig>(std::str::from_utf8(&raw).unwrap_or("")))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "writer config parse failed (JSON or TOML expected)");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(field) = config.validate() {
+        tracing::error!(field, "invalid writer config");
+        return ExitCode::FAILURE;
+    }
+    let persister = match build_d1_persister(&config) {
+        Ok(Some(persister)) => persister,
+        Ok(None) => {
+            tracing::error!("takeover requires persistence.backend fs|s3");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "persistence init failed (fail closed)");
+            return ExitCode::FAILURE;
+        }
+    };
+    let work_parent = of_sql::takeover::default_work_parent(&config.db_root);
+    let db = database_id.clone();
+    let takeover_persister = persister.clone();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        of_sql::takeover::takeover_from_store(
+            &takeover_persister,
+            &db,
+            expected_epoch,
+            &work_parent,
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(e)) => {
+            tracing::error!(db = %database_id, error = %e, "takeover failed");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            tracing::error!(db = %database_id, error = %e, "takeover task failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut handle = outcome.writer.handle.clone();
+    let released = match persister.release(&database_id, &mut handle, persister.clock().now_ms()) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(db = %database_id, error = %e,
+                "takeover succeeded but the lease release failed; a later claim waits for expiry");
+            false
+        }
+    };
+    if json_out {
+        let body = serde_json::json!({
+            "takeover": outcome,
+            "released": released,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&body).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "took over {} from epoch {} lsn {} to epoch {} lsn {} ({}); writer image {}",
+            database_id,
+            outcome.writer.previous_epoch,
+            outcome.writer.previous_lsn,
+            outcome.writer.epoch,
+            outcome.writer.lsn,
+            if outcome.writer.resumed {
+                "resumed"
+            } else {
+                "new CAS"
+            },
+            outcome.writer.db_file.display()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// `of-sql promote`: CAS the manifest to a new writer epoch from a caught-up
@@ -973,9 +1102,9 @@ async fn shutdown_sequence(state: &std::sync::Arc<AppState>, drain: std::time::D
 /// T36: build the persistence surface from `[persistence]`.
 /// `none` -> Ok(None) (the caller WARNs); `fs`/`s3` -> Persister.
 /// Clock is SystemClock; holder defaults to `host:pid:start_nanos`.
-fn build_persister(
+fn build_d1_persister(
     config: &ServiceConfig,
-) -> Result<Option<of_sql::engine::PersisterPair>, String> {
+) -> Result<Option<std::sync::Arc<of_sql::persist::Persister>>, String> {
     use std::sync::Arc;
     let p = &config.persistence;
     // RV-R66: persistence layer on the same device as the local db = a single copy; refuse to start unless dev.
@@ -999,29 +1128,38 @@ fn build_persister(
     let Some(store) = of_sql::service::open_object_store(p)? else {
         return Ok(None);
     };
-    // T37r: one Persister per resource -- D1 writes `db/{id}`/`dbs/`,
-    // Queue writes `q/{id}`/`queues/` (structural namespace separation).
-    let persister = Arc::new(
+    Ok(Some(Arc::new(
         of_sql::persist::Persister::new(
-            store.clone(),
-            cfg.clone(),
-            clock.clone(),
+            store,
+            cfg,
+            clock,
             config.db_root.clone(),
             of_sql::paths::ResourceKind::D1,
         )
         .with_time_travel_retention(config.persistence.time_travel_retention_ms),
-    );
+    )))
+}
+
+fn build_persister(
+    config: &ServiceConfig,
+) -> Result<Option<of_sql::engine::PersisterPair>, String> {
+    use std::sync::Arc;
+    let Some(persister) = build_d1_persister(config)? else {
+        return Ok(None);
+    };
+    // T37r: one Persister per resource -- D1 writes `db/{id}`/`dbs/`,
+    // Queue writes `q/{id}`/`queues/` (structural namespace separation).
     let queue_persister = Arc::new(of_sql::persist::Persister::new(
-        store.clone(),
-        cfg.clone(),
-        clock.clone(),
+        persister.store().clone(),
+        persister.config().clone(),
+        persister.clock().clone(),
         of_sql::paths::queue_root_for(&config.db_root),
         of_sql::paths::ResourceKind::Queue,
     ));
     let k2_persister = Arc::new(of_sql::persist::Persister::new(
-        store,
-        cfg,
-        clock,
+        persister.store().clone(),
+        persister.config().clone(),
+        persister.clock().clone(),
         of_sql::paths::k2_root_for(&config.db_root),
         of_sql::paths::ResourceKind::K2,
     ));
