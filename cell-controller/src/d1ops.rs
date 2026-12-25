@@ -591,18 +591,7 @@ impl Clone for D1OpsExecutor {
 
 impl D1OpsExecutor {
     pub fn new(config: &D1SqlConfig) -> Result<Self, String> {
-        let endpoint = validate_data_plane_endpoint(&config.endpoint)
-            .map_err(|e| format!("d1sql.endpoint {e}"))?;
-        let promote_endpoint = match &config.promote_endpoint {
-            Some(ep) => Some(
-                validate_data_plane_endpoint(ep)
-                    .map_err(|e| format!("d1sql.promote_endpoint {e}"))?,
-            ),
-            None => None,
-        };
-        for auto in &config.auto_failover {
-            auto.validate().map_err(|e| format!("d1sql.{e}"))?;
-        }
+        let (endpoint, promote_endpoint) = crate::d1config::validate_d1sql_config(config)?;
         let secret = of_securefs::load_service_secret(
             std::path::Path::new(&config.auth_secret_file),
             of_securefs::SecretPurpose::ServiceHmac,

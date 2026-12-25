@@ -253,6 +253,20 @@ impl PersistenceConfig {
     }
 }
 
+/// Fingerprint the shared D1 persistence location for cell capability reporting.
+///
+/// Only S3 persistence can be shared between independent cells. The hash input
+/// is the normalized endpoint, bucket and prefix - never credential files,
+/// signing regions or URL userinfo - so two writers pointing at the same object
+/// store report the same opaque value while `fs`/`none` report none.
+pub fn persistence_store_fingerprint(p: &PersistenceConfig) -> Option<String> {
+    if p.backend != "s3" {
+        return None;
+    }
+    let s3 = p.s3.as_ref()?;
+    of_objstore::store_fingerprint::s3_store_fingerprint(&s3.endpoint, &s3.bucket, &s3.prefix)
+}
+
 /// Open the object store described by `[persistence]`.
 ///
 /// `backend="none"` -> `Ok(None)` (local-only test/dev; the caller decides whether to warn).
@@ -728,6 +742,63 @@ mod tests {
             }}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn persistence_store_fingerprint_matches_shared_s3_locations() {
+        let mut a = s3_config("");
+        a.s3.as_mut().unwrap().prefix = "/team/".into();
+        a.s3.as_mut().unwrap().endpoint = "https://user:secret@S3.internal:443/team/".into();
+        let mut b = s3_config("");
+        b.s3.as_mut().unwrap().prefix = "team".into();
+        b.s3.as_mut().unwrap().endpoint = "https://s3.internal/team?x=secret#frag".into();
+        b.s3.as_mut().unwrap().access_key_file = "/rotated/access-key".into();
+        b.s3.as_mut().unwrap().secret_key_file = "/rotated/secret-key".into();
+        b.s3.as_mut().unwrap().region = "rotated-signing-region".into();
+
+        let fa = persistence_store_fingerprint(&a).expect("s3 fingerprint");
+        let fb = persistence_store_fingerprint(&b).expect("s3 fingerprint");
+        assert_eq!(fa, fb);
+        assert_eq!(fa.len(), 64);
+        assert!(fa
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn persistence_store_fingerprint_changes_with_bucket_or_prefix() {
+        let mut base = s3_config("");
+        base.s3.as_mut().unwrap().prefix = "team-a".into();
+        let mut other_bucket = base.clone();
+        other_bucket.s3.as_mut().unwrap().bucket = "of-other".into();
+        let mut other_prefix = base.clone();
+        other_prefix.s3.as_mut().unwrap().prefix = "team-b".into();
+
+        let base = persistence_store_fingerprint(&base).expect("base fingerprint");
+        assert_ne!(
+            base,
+            persistence_store_fingerprint(&other_bucket).expect("bucket fingerprint")
+        );
+        assert_ne!(
+            base,
+            persistence_store_fingerprint(&other_prefix).expect("prefix fingerprint")
+        );
+    }
+
+    #[test]
+    fn persistence_store_fingerprint_is_absent_for_fs_or_none() {
+        let fs: PersistenceConfig = serde_json::from_value(serde_json::json!({
+            "backend": "fs",
+            "fs": {"root": "/tmp/persistence"}
+        }))
+        .unwrap();
+        let none: PersistenceConfig = serde_json::from_value(serde_json::json!({
+            "backend": "none",
+            "allowDevBackend": true
+        }))
+        .unwrap();
+        assert_eq!(persistence_store_fingerprint(&fs), None);
+        assert_eq!(persistence_store_fingerprint(&none), None);
     }
 
     /// The S3 snapshot path streams through multipart, so the cap is no longer

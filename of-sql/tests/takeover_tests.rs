@@ -692,7 +692,7 @@ async fn takeover_http_requires_auth_and_returns_epoch_lsn() {
     let mut app_state = of_sql::wire::AppState::new(new_root.clone(), [7u8; 32]);
     app_state.registry = registry.clone();
     let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
-    let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root.clone());
+    let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root.clone(), None);
     let path = format!("/internal/dbs/{DB}/takeover");
     let body = br#"{"expectedEpoch":1}"#.to_vec();
 
@@ -806,7 +806,7 @@ async fn takeover_http_stale_epoch_is_refused_without_evicting_the_writer() {
     let mut app_state = of_sql::wire::AppState::new(new_root.clone(), [8u8; 32]);
     app_state.registry = registry.clone();
     let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
-    let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root);
+    let app = of_sql::takeover_http::router(app_state, auth.clone(), new_root, None);
     let path = format!("/internal/dbs/{DB}/takeover");
     let body = br#"{"expectedEpoch":1}"#.to_vec();
     let sig = auth.sign("POST", &path, &body, Some(0), Some(0));
@@ -887,7 +887,7 @@ async fn failed_online_takeover_keeps_the_database_serving() {
     let mut app_state = of_sql::wire::AppState::new(root.clone(), [9u8; 32]);
     app_state.registry = registry.clone();
     let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
-    let app = of_sql::takeover_http::router(app_state, auth.clone(), root);
+    let app = of_sql::takeover_http::router(app_state, auth.clone(), root, None);
     let path = format!("/internal/dbs/{DB}/takeover");
     let body = br#"{"expectedEpoch":1}"#.to_vec();
     let sig = auth.sign("POST", &path, &body, Some(0), Some(0));

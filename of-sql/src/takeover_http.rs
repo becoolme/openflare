@@ -12,7 +12,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,8 @@ struct TakeoverState {
     app: AppState,
     auth: ServiceAuth,
     db_root: std::path::PathBuf,
+    /// Opaque shared-store fingerprint reported to the cell controller.
+    d1_store: Option<String>,
     jobs: Arc<Mutex<HashMap<(String, String), JobStatus>>>,
     preauth: Arc<Semaphore>,
     /// Dedicated rebuild concurrency. Takeover downloads can run for minutes,
@@ -72,11 +74,17 @@ impl JobStatus {
 /// Router merged into the writer service. The service auth secret is required:
 /// this endpoint must never inherit the unit-test-only unauthenticated mode of
 /// the public wire router.
-pub fn router(app: AppState, auth: ServiceAuth, db_root: std::path::PathBuf) -> axum::Router {
+pub fn router(
+    app: AppState,
+    auth: ServiceAuth,
+    db_root: std::path::PathBuf,
+    d1_store: Option<String>,
+) -> axum::Router {
     router_with_state(TakeoverState {
         app,
         auth,
         db_root,
+        d1_store,
         jobs: Arc::new(Mutex::new(HashMap::new())),
         preauth: Arc::new(Semaphore::new(MAX_CONCURRENT)),
         job_permits: Arc::new(Semaphore::new(MAX_RUNNING)),
@@ -85,6 +93,7 @@ pub fn router(app: AppState, auth: ServiceAuth, db_root: std::path::PathBuf) -> 
 
 fn router_with_state(state: TakeoverState) -> axum::Router {
     axum::Router::new()
+        .route("/internal/d1/capabilities", get(d1_capabilities))
         .route("/internal/dbs/{id}/takeover", post(start_takeover))
         .route(
             "/internal/dbs/{id}/takeover/{takeover_id}",
@@ -100,6 +109,38 @@ fn err(status: StatusCode, code: &'static str, msg: &str) -> Response {
         Json(json!({"success": false, "error": code, "message": msg})),
     )
         .into_response()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct D1CapabilitiesResponse {
+    d1_takeover: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    d1_store: Option<String>,
+}
+
+/// Signed capability discovery for the cell controller. A pre-takeover of-sql
+/// answers 404 because this route does not exist there; this generation reports
+/// takeover support only when a D1 object-store persister is installed. The
+/// store value is already an opaque hash, so the response never carries an
+/// endpoint, bucket, prefix or credential material.
+async fn d1_capabilities(State(state): State<TakeoverState>, request: Request) -> Response {
+    const PATH: &str = "/internal/d1/capabilities";
+    if !state
+        .auth
+        .verify(request.headers(), &Method::GET, PATH, b"")
+    {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "OF_TAKEOVER_UNAUTHORIZED",
+            "invalid service auth",
+        );
+    }
+    Json(D1CapabilitiesResponse {
+        d1_takeover: state.app.registry.persister_for(ResourceKind::D1).is_some(),
+        d1_store: state.d1_store.clone(),
+    })
+    .into_response()
 }
 
 fn valid_takeover_id(id: &str) -> bool {
@@ -544,6 +585,7 @@ mod tests {
             app: AppState::new(root.clone(), [9u8; 32]),
             auth: ServiceAuth::new(b"takeover-test-secret".to_vec()),
             db_root: root,
+            d1_store: None,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             preauth: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             job_permits: Arc::new(Semaphore::new(MAX_RUNNING)),
@@ -651,6 +693,51 @@ mod tests {
             ResourceKind::K2,
         ));
         PersisterPair { d1, queue, k2 }
+    }
+
+    #[tokio::test]
+    async fn capability_route_is_signed_and_reports_the_opaque_store_fingerprint() {
+        let state = bare_state();
+        let auth = state.auth.clone();
+        let app = router_with_state(state);
+        let path = "/internal/d1/capabilities";
+
+        let unsigned = axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(unsigned).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let req = signed_request(&auth, "GET", path, Vec::new());
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await;
+        assert_eq!(body["d1Takeover"], false);
+        assert!(body.get("d1Store").is_none());
+    }
+
+    #[tokio::test]
+    async fn capability_route_reports_takeover_only_with_a_d1_persister() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("writer");
+        let object_store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let pair = persister_pair(object_store, clock, root.clone(), "writer-a");
+        let mut state = bare_state();
+        state.app.registry = Arc::new(EngineRegistry::new(root).with_persisters(pair));
+        state.d1_store = Some("ab".repeat(32));
+        let auth = state.auth.clone();
+        let app = router_with_state(state);
+
+        let path = "/internal/d1/capabilities";
+        let req = signed_request(&auth, "GET", path, Vec::new());
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await;
+        assert_eq!(body["d1Takeover"], true);
+        assert_eq!(body["d1Store"], serde_json::json!("ab".repeat(32)));
     }
 
     #[tokio::test]
@@ -891,7 +978,7 @@ mod tests {
             .try_acquire_owned()
             .expect("single general writer permit");
         let auth = ServiceAuth::new(b"takeover-test-secret".to_vec());
-        let app = router(app_state, auth.clone(), root);
+        let app = router(app_state, auth.clone(), root, None);
 
         let path = format!("/internal/dbs/{DB}/takeover");
         let body = br#"{"expectedEpoch":1}"#.to_vec();

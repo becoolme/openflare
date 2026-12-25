@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.ack.d1Takeover",
+  "version": 1,
+  "owner": "d1",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/ack.rs#AckCapabilities"
+  },
+  "adapter": "ack-capabilities-serde",
+  "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+  "cases": [
+    {
+      "id": "true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true
+    },
+    {
+      "id": "false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": null
+      },
+      "accept": false
+    },
+    {
+      "id": "string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": "true"
+      },
+      "accept": false
+    },
+    {
+      "id": "number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": 1
+      },
+      "accept": false
+    },
+    {
+      "id": "array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": []
+      },
+      "accept": false
+    }
+  ]
+}

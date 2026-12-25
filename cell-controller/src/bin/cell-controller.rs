@@ -155,6 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cronrun_lease = cron_lease.clone();
     // T35: `d1` only when `[d1sql]` configured — ops executor below.
     let d1_capability = config.d1sql.is_some();
+    let mut d1_capability_refresher =
+        cell_controller::d1capabilities::D1CapabilityRefresher::new(config.d1sql.as_ref());
     // RV-R70: `storagePurge` claims a WIRED executor, not merely a
     // config section — a present-but-broken `[storage_purge]` must
     // never advertise the bit (fail closed: ops would sit PENDING
@@ -341,6 +343,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // EXPORT/IMPORT need both the of-sql transfer endpoints (same
         // `[d1sql]` generation) and the wired artifact channel.
         d1_transfer: d1_capability && d1_transfer_plane.is_some(),
+        // Probed from the signed of-sql generation endpoint before every ACK;
+        // startup stays fail-closed until that proof succeeds.
+        d1_takeover: false,
+        d1_store: None,
         // W7: `service_worker_id` render ships with this generation —
         // unconditionally on; pre-W7 cells keep `deny_unknown_fields`
         // rejecting the field, and the control plane gates on this bit.
@@ -1397,6 +1403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             controller.set_container_volume_restore_capability(exec.runner_ready());
         }
         migration_prepare::refresh_capability(&mut controller, migration_prepare_exec.as_ref());
+        d1_capability_refresher.refresh(&mut controller).await;
         match controller.reconcile_once(now).await {
             ReconcileOutcome::Applied { revision, .. } => {
                 tracing::info!(revision, "desired applied")
