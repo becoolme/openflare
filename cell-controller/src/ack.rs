@@ -421,6 +421,12 @@ pub struct AckCapabilities {
     /// generation advertises the fixed command templates. Omitted while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_exec: bool,
+    /// `CONTAINER_MIGRATION_PREPARE` target-cell preparation is executed here:
+    /// the standalone runner generation advertises digest-only image pulls,
+    /// read-only target-volume probes and migration-scoped age recipients.
+    /// Omitted while false so older strict control planes keep accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_migration_prepare: bool,
     /// `StandaloneContainerDesired.stopped` is understood: the runner
     /// converges stopped containers to zero instances without removing
     /// them from desired state. Rides with `standaloneContainers` in

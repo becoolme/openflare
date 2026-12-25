@@ -316,9 +316,10 @@ impl Harness {
             None,
             None,
             None,
-            Some(&self.exec),
-            None,
-            None,
+            crate::wfops::StandaloneCellOps {
+                volume_backup: Some(&self.exec),
+                ..Default::default()
+            },
             None,
             None,
             seen,

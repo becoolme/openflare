@@ -2,6 +2,89 @@
   "schemaVersion": 1,
   "definitions": [
     {
+      "file": "runtime-ack-container-migration-prepare-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.containerMigrationPrepare",
+      "version": 1,
+      "owner": "containers",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "containerMigrationPrepare": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-ack-do-export-capability.v1.json",
       "schemaVersion": 1,
       "id": "runtime.ack.doExport",
@@ -496,6 +579,111 @@
             "workflowsQueueAdmission": []
           },
           "accept": false
+        }
+      ]
+    },
+    {
+      "file": "runtime-cell-op-container-migration-prepare-error-codes.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes",
+      "version": 1,
+      "owner": "containers",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "errorCodes": [
+        {
+          "code": "E_MIGRATION_PREPARE_INVALID",
+          "classification": "permanent",
+          "meaning": "the prepare payload or runner result is invalid"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_TIMEOUT",
+          "classification": "retryable",
+          "meaning": "the prepare operation exceeded its deadline"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_IO",
+          "classification": "retryable",
+          "meaning": "local runner I/O failed"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_RUNNER",
+          "classification": "retryable",
+          "meaning": "runner infrastructure failed before evidence could be proven"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_REGISTRY_CREDENTIAL",
+          "classification": "retryable",
+          "meaning": "the migration-scoped registry credential could not be resolved"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_IMAGE_PULL",
+          "classification": "retryable",
+          "meaning": "the digest-pinned image pull failed"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY",
+          "classification": "conflict",
+          "meaning": "a target volume contains data"
+        },
+        {
+          "code": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
+          "classification": "conflict",
+          "meaning": "a target volume is occupied, not owned as expected, or cannot be proven safe"
+        }
+      ],
+      "cases": [
+        {
+          "id": "invalid",
+          "input": "E_MIGRATION_PREPARE_INVALID",
+          "accept": true,
+          "classification": "permanent"
+        },
+        {
+          "id": "timeout",
+          "input": "E_MIGRATION_PREPARE_TIMEOUT",
+          "accept": true,
+          "classification": "retryable"
+        },
+        {
+          "id": "io",
+          "input": "E_MIGRATION_PREPARE_IO",
+          "accept": true,
+          "classification": "retryable"
+        },
+        {
+          "id": "runner",
+          "input": "E_MIGRATION_PREPARE_RUNNER",
+          "accept": true,
+          "classification": "retryable"
+        },
+        {
+          "id": "registry-credential",
+          "input": "E_MIGRATION_PREPARE_REGISTRY_CREDENTIAL",
+          "accept": true,
+          "classification": "retryable"
+        },
+        {
+          "id": "image-pull",
+          "input": "E_MIGRATION_PREPARE_IMAGE_PULL",
+          "accept": true,
+          "classification": "retryable"
+        },
+        {
+          "id": "target-volume-non-empty",
+          "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY",
+          "accept": true,
+          "classification": "conflict"
+        },
+        {
+          "id": "target-volume-conflict",
+          "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
+          "accept": true,
+          "classification": "conflict"
         }
       ]
     },
@@ -5497,6 +5685,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.containerMigrationPrepare.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.containerMigrationPrepare.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "containerMigrationPrepare": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#container_migration_prepare_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
       "id": "runtime.ack.doExport.absent",
       "input": {
         "cron": false,
@@ -6434,6 +6760,134 @@
         "kind": "pinned-protocol"
       },
       "owner": "runtime",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.image-pull",
+      "input": "E_MIGRATION_PREPARE_IMAGE_PULL",
+      "accept": true,
+      "classification": "retryable",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.invalid",
+      "input": "E_MIGRATION_PREPARE_INVALID",
+      "accept": true,
+      "classification": "permanent",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.io",
+      "input": "E_MIGRATION_PREPARE_IO",
+      "accept": true,
+      "classification": "retryable",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.registry-credential",
+      "input": "E_MIGRATION_PREPARE_REGISTRY_CREDENTIAL",
+      "accept": true,
+      "classification": "retryable",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.runner",
+      "input": "E_MIGRATION_PREPARE_RUNNER",
+      "accept": true,
+      "classification": "retryable",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.target-volume-conflict",
+      "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
+      "accept": true,
+      "classification": "conflict",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.target-volume-non-empty",
+      "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY",
+      "accept": true,
+      "classification": "conflict",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.cellOp.containerMigrationPrepare.errorCodes.timeout",
+      "input": "E_MIGRATION_PREPARE_TIMEOUT",
+      "accept": true,
+      "classification": "retryable",
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "migration-prepare-error-codes",
+      "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+      },
+      "owner": "containers",
       "status": "supported"
     },
     {
@@ -7660,5 +8114,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "76ba07c5cb061dae24ca6003ad373a2654cdf20ab4ded9e1083851b74a3ffa6b"
+  "planDigest": "47468c9a5a7d25a38068264868848508fce69b0ae2e9ae0d02fae9d55a5f3a72"
 }

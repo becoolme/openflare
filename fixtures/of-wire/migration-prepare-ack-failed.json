@@ -1,0 +1,5 @@
+{
+  "error": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY: target volume vol_01 is not empty",
+  "seq": 32,
+  "status": "FAILED"
+}

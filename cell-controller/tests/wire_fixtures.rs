@@ -744,6 +744,7 @@ fn desired_ack_fixture() {
             container_volume_backup: false,
             container_volume_restore: false,
             container_exec: false,
+            container_migration_prepare: false,
             container_stopped_state: false,
             container_stopped_volume_archive: false,
             mtls_certificates: true,

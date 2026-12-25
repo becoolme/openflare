@@ -12,6 +12,12 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+mod http;
+mod pull_progress;
+
+use self::http::{parse_response, parse_response_head, parse_status};
+use self::pull_progress::{ChunkedProgressDecoder, PullProgressScanner};
+
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Extra time allowed, beyond the stop grace itself, for Docker to answer a
@@ -451,11 +457,12 @@ impl DockerControl {
         Ok(Some(value))
     }
 
-    /// Pull an exact immutable reference. Docker streams pull progress in the
-    /// response body; successful bodies are discarded incrementally rather than
-    /// buffered, while error bodies remain bounded and decoded for diagnostics.
-    /// The caller must still inspect the image afterwards because Docker can
-    /// report some pull failures inside the progress stream.
+    /// Pull an exact immutable reference. Docker can report a pull failure as
+    /// a JSON object inside a successful response's progress stream, so the
+    /// incrementally decoded stream is checked before local digest evidence is
+    /// accepted. This matters even when the digest was already cached: a
+    /// forced migration pull must not turn a streamed registry failure into
+    /// success merely because the image is present.
     async fn pull_image(
         &mut self,
         reference: &str,
@@ -469,28 +476,29 @@ impl DockerControl {
         let (status, body) = self
             .request_streaming("POST", &path, &[], timeout, registry_auth)
             .await?;
-        if status != 200 {
-            // A registry/Docker error body is untrusted and may echo request
-            // material. Authenticated pulls therefore redact detail entirely;
-            // anonymous pulls retain only bounded diagnostics.
-            let detail = if registry_auth.is_some() {
-                "<redacted authenticated pull error>".to_string()
-            } else {
-                let detail = String::from_utf8_lossy(&body);
-                let detail = detail.trim();
-                truncate_utf8_bytes(detail, 512).to_string()
-            };
-            return Err(io::Error::other(format!(
-                "Docker image pull returned status {status}: {detail}"
-            )));
+        if status == 200 {
+            return Ok(());
         }
-        Ok(())
+        // A registry/Docker error body is untrusted and may echo request
+        // material. Authenticated pulls therefore redact detail entirely;
+        // anonymous pulls retain only bounded diagnostics.
+        let detail = if registry_auth.is_some() {
+            "<redacted authenticated pull error>".to_string()
+        } else {
+            let detail = String::from_utf8_lossy(&body);
+            let detail = detail.trim();
+            truncate_utf8_bytes(detail, 512).to_string()
+        };
+        Err(io::Error::other(format!(
+            "Docker image pull returned status {status}: {detail}"
+        )))
     }
 
-    /// Send a request whose successful response body may be unbounded streaming
-    /// output. The response head remains bounded; success bodies are discarded
-    /// in fixed-size chunks. Non-success bodies are bounded and parsed with the
-    /// normal response decoder so diagnostics do not expose raw chunk framing.
+    /// Send a request whose successful response body is pull-progress output.
+    /// The response head, one progress line and one chunk stay bounded while
+    /// the stream is decoded incrementally, so verbose successful pulls are
+    /// not capped. Non-success bodies remain bounded and use the normal
+    /// response decoder for diagnostics.
     async fn request_streaming(
         &mut self,
         method: &str,
@@ -561,13 +569,61 @@ impl DockerControl {
                     "Docker streaming response head exceeded bounded size",
                 ));
             }
-            let status = parse_status(&head_wire)?;
+            let (status, content_length, chunked) = parse_response_head(&head_wire)?;
             if (200..300).contains(&status) {
-                loop {
-                    let read = stream.read(&mut buffer).await?;
-                    if read == 0 {
-                        break;
+                let mut scanner = PullProgressScanner::default();
+                if chunked {
+                    let mut decoder = ChunkedProgressDecoder::default();
+                    decoder.push(&initial_body, &mut scanner)?;
+                    while !decoder.done && scanner.error.is_none() {
+                        let read = stream.read(&mut buffer).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        decoder.push(&buffer[..read], &mut scanner)?;
                     }
+                    if scanner.error.is_none() {
+                        decoder.finish()?;
+                    }
+                } else if let Some(length) = content_length {
+                    let mut remaining = length;
+                    let initial = initial_body.len().min(remaining);
+                    scanner.push(&initial_body[..initial])?;
+                    remaining -= initial;
+                    while remaining > 0 && scanner.error.is_none() {
+                        let read = stream.read(&mut buffer).await?;
+                        if read == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "short Docker pull progress body",
+                            ));
+                        }
+                        let take = read.min(remaining);
+                        scanner.push(&buffer[..take])?;
+                        remaining -= take;
+                    }
+                } else {
+                    scanner.push(&initial_body)?;
+                    while scanner.error.is_none() {
+                        let read = stream.read(&mut buffer).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        scanner.push(&buffer[..read])?;
+                    }
+                }
+                if let Some(detail) = scanner.finish()? {
+                    // Streamed registry detail is untrusted. Keep
+                    // authenticated pulls fail-closed without copying
+                    // registry-controlled text into logs or migration errors.
+                    let detail = if registry_auth.is_some() {
+                        "<redacted authenticated pull error>".to_string()
+                    } else {
+                        truncate_utf8_bytes(detail.trim(), 512).to_string()
+                    };
+                    return Err(io::Error::other(format!(
+                        "Docker image pull failed: {detail}"
+                    )));
                 }
                 return Ok((status, Vec::new()));
             }
@@ -581,7 +637,7 @@ impl DockerControl {
                 if body_wire.len() + read > MAX_CONTROL_RESPONSE_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "Docker streaming error response exceeded bounded size",
+                        "Docker streaming response exceeded bounded size",
                     ));
                 }
                 body_wire.extend_from_slice(&buffer[..read]);
@@ -943,148 +999,6 @@ impl DockerControl {
     }
 }
 
-fn parse_status(head: &[u8]) -> io::Result<u16> {
-    let head = std::str::from_utf8(head)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head was not UTF-8"))?;
-    head.split(
-        "
-",
-    )
-    .next()
-    .unwrap_or_default()
-    .split_whitespace()
-    .nth(1)
-    .and_then(|part| part.parse::<u16>().ok())
-    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response status"))
-}
-
-fn parse_response(wire: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    let head_end = wire
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|pos| pos + 4)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unterminated HTTP response head",
-            )
-        })?;
-    let head = std::str::from_utf8(&wire[..head_end])
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response head was not UTF-8"))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|part| part.parse::<u16>().ok())
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "missing HTTP response status")
-        })?;
-    let mut content_length = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            let parsed = value.trim().parse::<usize>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid response content-length",
-                )
-            })?;
-            if content_length
-                .replace(parsed)
-                .is_some_and(|old| old != parsed)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "conflicting response content-length headers",
-                ));
-            }
-        } else if name.trim().eq_ignore_ascii_case("transfer-encoding") {
-            if !value.trim().eq_ignore_ascii_case("chunked") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported response transfer-encoding",
-                ));
-            }
-            chunked = true;
-        }
-    }
-    if chunked && content_length.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "conflicting response body framing",
-        ));
-    }
-    let body_wire = &wire[head_end..];
-    if chunked {
-        decode_chunked_body(body_wire).map(|body| (status, body))
-    } else if let Some(length) = content_length {
-        if body_wire.len() < length {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short Docker control response body",
-            ));
-        }
-        Ok((status, body_wire[..length].to_vec()))
-    } else {
-        Ok((status, body_wire.to_vec()))
-    }
-}
-
-fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
-    let mut pos = 0usize;
-    let mut body = Vec::new();
-    loop {
-        let line_end = input[pos..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .map(|offset| pos + offset)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated chunk size")
-            })?;
-        let line = std::str::from_utf8(&input[pos..line_end])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
-        let size_text = line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
-        pos = line_end + 2;
-        if size == 0 {
-            // Responses produced by Go's Docker API normally have no trailers,
-            // but skip them correctly when present.
-            loop {
-                let trailer_end = input[pos..]
-                    .windows(2)
-                    .position(|window| window == b"\r\n")
-                    .map(|offset| pos + offset)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated chunk trailer")
-                    })?;
-                if trailer_end == pos {
-                    return Ok(body);
-                }
-                pos = trailer_end + 2;
-            }
-        }
-        if input.len() < pos + size + 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short chunk body",
-            ));
-        }
-        if &input[pos + size..pos + size + 2] != b"\r\n" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk missing terminating CRLF",
-            ));
-        }
-        body.extend_from_slice(&input[pos..pos + size]);
-        pos += size + 2;
-    }
-}
-
 fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
     if input.len() <= max_bytes {
         return input;
@@ -1126,6 +1040,14 @@ mod tests {
     fn fixed_response(status: u16, body: &str) -> Vec<u8> {
         format!(
             "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn chunked_response(status: u16, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status} X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         )
         .into_bytes()
@@ -1266,6 +1188,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_pull_error_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            let body = "{\"status\":\"Pulling\"}\n{\"errorDetail\":{\"message\":\"denied\"},\"error\":\"denied\"}\n";
+            stream
+                .write_all(&chunked_response(200, body))
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .pull_exact_image(&image_reference(), Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("Docker image pull failed"), "{text}");
+        assert!(text.contains("denied"), "{text}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamed_authenticated_pull_error_is_redacted() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            let body = "{\"errorDetail\":{\"message\":\"registry echoed secret-material\"},\"error\":\"registry echoed secret-material\"}\n";
+            stream
+                .write_all(&chunked_response(200, body))
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .pull_exact_image(&image_reference(), Duration::from_secs(1), Some("dGVzdA=="))
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("redacted authenticated pull error"), "{text}");
+        assert!(!text.contains("secret-material"), "{text}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn authenticated_pull_error_redacts_registry_controlled_detail() {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("docker.sock");
@@ -1324,27 +1300,49 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[test]
-    fn parses_fixed_length_response() {
-        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}ignored";
-        let (status, body) = parse_response(wire).unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(body, b"{}");
-    }
+    #[tokio::test]
+    async fn successful_pull_progress_is_not_capped_by_verbose_output_size() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reference = image_reference();
+        let response_reference = reference.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let line = "{\"status\":\"Downloading\",\"progressDetail\":{\"current\":1024,\"total\":2048}}\n";
+            let progress = line.repeat(70_000);
+            assert!(progress.len() > MAX_CONTROL_RESPONSE_BYTES);
+            for chunk in progress.as_bytes().chunks(256 * 1024) {
+                stream
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(chunk).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            stream.shutdown().await.unwrap();
 
-    #[test]
-    fn parses_chunked_response() {
-        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
-        let (status, body) = parse_response(wire).unwrap();
-        assert_eq!(status, 200);
-        assert_eq!(body, b"{}");
-    }
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_request_head(&mut stream).await;
+            let body = inspect_body(&response_reference);
+            stream.write_all(&fixed_response(200, &body)).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
 
-    #[test]
-    fn rejects_conflicting_response_framing() {
-        let wire =
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        assert!(parse_response(wire).is_err());
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        docker
+            .pull_exact_image(&reference, Duration::from_secs(5), None)
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 
     #[test]

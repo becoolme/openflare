@@ -25,6 +25,16 @@ impl CellController {
         re_ack(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
+    /// Migration-prepare support is likewise proven by a co-located runner
+    /// marker, so refresh it as either process starts or upgrades.
+    pub fn set_container_migration_prepare_capability(&mut self, enabled: bool) {
+        if self.deps.capabilities.container_migration_prepare == enabled {
+            return;
+        }
+        self.deps.capabilities.container_migration_prepare = enabled;
+        re_ack(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// Probe one pod and remember whether it enforces edge security v2. A
     /// failed probe proves nothing, so the pod keeps its last answer.
     pub(super) async fn probe_pod(

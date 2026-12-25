@@ -29,7 +29,11 @@
 use cell_controller::controller::ReconcileOutcome;
 use cell_controller::cron::CronRunner;
 use cell_controller::health;
+use cell_controller::migration_prepare;
 use chrono::Utc;
+
+#[path = "cell-controller/standalone_ops.rs"]
+mod standalone_ops;
 
 /// Default config location. Deployments installed before the product rename
 /// keep working: the legacy path is used only when the new one is absent.
@@ -258,99 +262,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    // Container volume backups: opt-in per cell (`[standalone]
-    // volume_backup = true`) because the runner must ship the backup half.
-    // The capability is the executor actually built (fail closed).
-    let volume_backup_exec: Option<
-        std::sync::Arc<cell_controller::volume_backup::VolumeBackupExecutor>,
-    > = match config.standalone.as_ref().filter(|s| s.volume_backup) {
-        Some(standalone) => {
-            let token = token_provider.clone();
-            cell_controller::volume_backup::BackupPlane::new(
-                &config.control_plane_url,
-                &config.cell_id,
-                token,
-                std::time::Duration::from_secs(30),
-                std::time::Duration::from_secs(30 * 60),
-            )
-            .and_then(|plane| {
-                cell_controller::volume_backup::VolumeBackupExecutor::new(
-                    &standalone.dir,
-                    std::sync::Arc::new(plane),
-                )
-            })
-            .map(std::sync::Arc::new)
-            .map_err(|e| tracing::error!(%e, "volume backup executor init failed — capability off"))
-            .ok()
-        }
-        None => None,
-    };
-    if let Some(exec) = &volume_backup_exec {
-        if !exec.runner_ready() {
-            tracing::warn!(
-                "volume backups enabled but the runner has not advertised support yet; ops wait for it"
-            );
-        }
-    }
-    // Container volume restores: a separate destructive-action opt-in. The
-    // controller downloads and digest-checks the object, while the co-located
-    // runner owns decryption, staging and apply. Unlike backups the ACK bit
-    // additionally waits for the runner marker; the reconcile loop refreshes
-    // it because either process can start first.
-    let volume_restore_exec: Option<
-        std::sync::Arc<cell_controller::volume_restore::VolumeRestoreExecutor>,
-    > = match config.standalone.as_ref().filter(|s| s.volume_restore) {
-        Some(standalone) => {
-            let token = token_provider.clone();
-            cell_controller::volume_restore::RestorePlane::new(
-                &config.control_plane_url,
-                &config.cell_id,
-                token,
-                std::time::Duration::from_secs(30),
-                std::time::Duration::from_secs(6 * 3600),
-            )
-            .and_then(|plane| {
-                cell_controller::volume_restore::VolumeRestoreExecutor::new(
-                    &standalone.dir,
-                    std::sync::Arc::new(plane),
-                )
-            })
-            .map(std::sync::Arc::new)
-            .map_err(
-                |e| tracing::error!(%e, "volume restore executor init failed — capability off"),
-            )
-            .ok()
-        }
-        None => None,
-    };
-    if let Some(exec) = &volume_restore_exec {
-        if !exec.runner_ready() {
-            tracing::warn!(
-                "volume restores enabled but the runner has not advertised support yet; capability stays off"
-            );
-        }
-    }
-    // Mediated read-only container exec: opt-in per cell because the runner
-    // must advertise the fixed-template command support. No plane network
-    // channel is needed — the bounded result rides the normal cell-op ack.
-    let container_exec_exec: Option<
-        std::sync::Arc<cell_controller::container_exec::ContainerExecExecutor>,
-    > = config
-        .standalone
-        .as_ref()
-        .filter(|s| s.exec)
-        .map(|standalone| {
-            std::sync::Arc::new(cell_controller::container_exec::ContainerExecExecutor::new(
-                &standalone.dir,
-            ))
-        });
-    if let Some(exec) = &container_exec_exec {
-        if !exec.runner_ready() {
-            tracing::warn!(
-                "container exec enabled but the runner has not advertised support yet; ops wait for it"
-            );
-        }
-    }
+    let standalone_ops = standalone_ops::build(&config, &token_provider);
+    let volume_backup_exec = standalone_ops.volume_backup;
+    let volume_restore_exec = standalone_ops.volume_restore;
+    let container_exec_exec = standalone_ops.container_exec;
+    let migration_prepare_exec = standalone_ops.migration_prepare;
     // DO pre-deploy snapshot list/restore relay — same loopback pod map
     // and exclusion-aware rendezvous delivery as wfops. Built before the
     // ACK capabilities so `doPreDeployRestore` is claimed only when the
@@ -539,6 +455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|exec| exec.runner_ready()),
         container_exec: container_exec_exec.is_some(),
+        container_migration_prepare: migration_prepare::ready(&migration_prepare_exec),
         // Signed binding and credential channel support ship in this generation.
         mtls_certificates: true,
         // Weighted version routing (`trafficSplit`) renders and is served
@@ -775,6 +692,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || browser_run_exec.is_some()
         || volume_backup_exec.is_some()
         || volume_restore_exec.is_some()
+        || migration_prepare_exec.is_some()
         || container_exec_exec.is_some()
     {
         let cp = config.control_plane_url.clone();
@@ -802,6 +720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cronrun_ttl = cron_lease_ttl;
         let cronrun_lease = cronrun_lease.clone();
         let volume_restore_exec_ops = volume_restore_exec.clone();
+        let migration_prepare_exec_ops = migration_prepare_exec.clone();
         tokio::spawn(async move {
             let volume_restore_exec = volume_restore_exec_ops;
             let mut executed = match &dedup_path {
@@ -921,6 +840,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && browser_run_exec.is_none()
                 && volume_backup_exec.is_none()
                 && volume_restore_exec.is_none()
+                && migration_prepare_exec_ops.is_none()
                 && container_exec_exec.is_none()
                 && do_predeploy_exec.is_none()
             {
@@ -975,9 +895,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ae_spawner.as_ref(),
                     cronrun_exec.as_ref(),
                     browser_run_exec.as_deref(),
-                    volume_backup_exec.as_deref(),
-                    volume_restore_exec.as_deref(),
-                    container_exec_exec.as_deref(),
+                    cell_controller::wfops::StandaloneCellOps {
+                        volume_backup: volume_backup_exec.as_deref(),
+                        volume_restore: volume_restore_exec.as_deref(),
+                        container_exec: container_exec_exec.as_deref(),
+                        migration_prepare: migration_prepare_exec_ops.as_deref(),
+                    },
                     do_predeploy_exec.as_ref(),
                     do_export_exec.as_ref(),
                     &mut seen,
@@ -1456,6 +1379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(exec) = &volume_restore_exec {
             controller.set_container_volume_restore_capability(exec.runner_ready());
         }
+        migration_prepare::refresh_capability(&mut controller, migration_prepare_exec.as_ref());
         match controller.reconcile_once(now).await {
             ReconcileOutcome::Applied { revision, .. } => {
                 tracing::info!(revision, "desired applied")

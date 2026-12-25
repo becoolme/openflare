@@ -44,6 +44,7 @@ use super::gateway::{
 use super::health::{Probe, Prober};
 use super::inputs::Inputs;
 use super::ipam::Ipam;
+use super::migration_prepare::{self, PrepareRequest, PrepareResult, PrepareSuccess};
 use super::model::{
     public_tcp_plan, Assignment, Egress, HealthCheckDesired, RestartPolicy,
     StandaloneContainerDesired, MAX_ASSIGNMENT_BYTES,
@@ -480,6 +481,8 @@ pub struct Runner<D, F, P> {
     restores: BTreeMap<String, RestoreJob>,
     /// In-flight mediated exec jobs by op id.
     execs: BTreeMap<String, ExecJob>,
+    /// In-flight migration preparation jobs by op id.
+    migration_prepares: BTreeMap<String, MigrationPrepareJob>,
     /// Trusted mediated-exec helper image payload installed next to the
     /// runner. `None` means filesystem ops and new helper mounts fail closed.
     exec_helper: Option<ExecHelper>,
@@ -541,6 +544,13 @@ struct ExecJob {
     handle_instance: Option<String>,
 }
 
+struct MigrationPrepareJob {
+    request: PrepareRequest,
+    deadline: Instant,
+    started: Instant,
+    handle: tokio::task::JoinHandle<Result<PrepareSuccess, (String, String)>>,
+}
+
 struct BackupJob {
     key: Key,
     request: BackupRequest,
@@ -590,6 +600,8 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+mod migration_prepare_ops;
+
 impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> {
     pub fn new(config: RunnerConfig, docker: D, firewall: F, prober: P) -> Result<Self, String> {
         config.validate()?;
@@ -632,6 +644,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             backups: BTreeMap::new(),
             restores: BTreeMap::new(),
             execs: BTreeMap::new(),
+            migration_prepares: BTreeMap::new(),
             exec_helper,
             exec_helper_provisioned: false,
             exec_helper_volume_sweep_at: None,
@@ -1387,6 +1400,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             let role = item.labels.get(naming::LABEL_ROLE).map(String::as_str);
             if role == Some(crate::policy::BACKUP_HELPER_ROLE)
                 || role == Some(crate::policy::RESTORE_HELPER_ROLE)
+                || role == Some(crate::policy::migration::MIGRATION_PROBE_HELPER_ROLE)
             {
                 if let Err(error) = self.docker.remove(&item.name).await {
                     tracing::warn!(%error, helper = %item.name, role, "removing leftover helper failed");
@@ -3844,12 +3858,23 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             .map(|job| job.helper.clone())
             .collect();
         active.extend(self.restore_helper_cleanup.iter().cloned());
+        let mut active_migration_helpers = BTreeSet::new();
+        for job in self.migration_prepares.values() {
+            for volume in &job.request.volumes {
+                let helper =
+                    migration_prepare::migration_helper_name(&job.request.op_id, &volume.volume_id);
+                active.insert(helper.clone());
+                active_migration_helpers.insert(helper);
+            }
+        }
         match self.docker.list_instances().await {
             Ok(listed) => {
                 for item in listed {
-                    if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
-                        != Some(crate::policy::RESTORE_HELPER_ROLE)
-                        || active.contains(&item.name)
+                    if !matches!(
+                        item.labels.get(naming::LABEL_ROLE).map(String::as_str),
+                        Some(crate::policy::RESTORE_HELPER_ROLE)
+                            | Some(crate::policy::migration::MIGRATION_PROBE_HELPER_ROLE)
+                    ) || active.contains(&item.name)
                     {
                         continue;
                     }
@@ -3866,7 +3891,9 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         }
         let retry = std::mem::take(&mut self.restore_helper_cleanup);
         for helper in retry {
-            if self.restores.values().any(|job| job.helper == helper) {
+            if self.restores.values().any(|job| job.helper == helper)
+                || active_migration_helpers.contains(&helper)
+            {
                 continue;
             }
             if let Err(error) = self.docker.remove(&helper).await {
@@ -3940,7 +3967,19 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             // volume concurrently. The apply request remains pending.
             return;
         }
-        if request.phase == "prepare" && self.config.restore_identity_dir.is_none() {
+        let migration_keys = migration_prepare::key_dir(&self.config.standalone_dir);
+        let has_migration_identity = request.phase == "prepare"
+            && migration_prepare::ephemeral_identity_scoped(
+                &self.config.standalone_dir,
+                &request.recipient_public_key,
+                &request.tenant,
+                &request.container_id,
+                &request.volume_id,
+            );
+        if request.phase == "prepare"
+            && self.config.restore_identity_dir.is_none()
+            && !has_migration_identity
+        {
             return Self::restore_failed(
                 dir,
                 id,
@@ -3992,11 +4031,14 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             multi_tenant: self.config.mode == Mode::MultiTenant,
         };
         let handle = if request.phase == "prepare" {
-            let identity_dir = self
-                .config
-                .restore_identity_dir
-                .clone()
-                .expect("prepare identity dir checked");
+            let identity_dir = if has_migration_identity {
+                migration_keys.clone()
+            } else {
+                self.config
+                    .restore_identity_dir
+                    .clone()
+                    .expect("prepare identity dir checked")
+            };
             tokio::spawn(async move {
                 volume_restore::prepare(
                     &mut docker,
@@ -4270,7 +4312,7 @@ pub fn secret_owner(user: &str) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::standalone::docker::mock::{MockDocker, StopProbe};
+    use crate::standalone::docker::mock::{MockContainer, MockDocker, StopProbe};
     use crate::standalone::model::tests::{assignment, container, digest_image};
     use crate::standalone::model::{
         ContainerDeletion, EnvDesired, HealthCheckKind, NetworkDesired, TenantAssignment,
@@ -7411,6 +7453,8 @@ mod tests {
         }
         None
     }
+
+    mod migration_prepare_cases;
 
     #[tokio::test]
     async fn prepare_extracts_validated_archive_without_touching_target() {

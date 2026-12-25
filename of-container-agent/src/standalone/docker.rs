@@ -1278,7 +1278,9 @@ pub mod mock {
             }
             return Some(empty_exec(0, Vec::new(), Vec::new()));
         }
-        if command == ["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"] {
+        if command == ["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"]
+            || text == "find /dst -mindepth 1 -maxdepth 1 -print -quit"
+        {
             let empty = volume_at("/dst")
                 .and_then(|dst| state.volume_data.get(&dst).cloned())
                 .is_none_or(|data| data.is_empty());

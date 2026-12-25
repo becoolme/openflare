@@ -55,6 +55,7 @@ pub mod logs;
 pub mod manifest;
 pub mod meter;
 pub mod metrics;
+pub mod migration_prepare;
 pub mod pod;
 pub mod pod_auto;
 pub mod pod_exclusion;

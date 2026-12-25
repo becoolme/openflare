@@ -1,0 +1,21 @@
+{
+  "result": {
+    "containerId": "ct_01",
+    "durationMs": 48211,
+    "imageDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "imagePulled": true,
+    "migrationId": "mig_01",
+    "ready": true,
+    "recipientPublicKey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+    "volumes": [
+      {
+        "evidence": "networkless read-only helper found no entries",
+        "safe": true,
+        "state": "empty",
+        "volumeId": "vol_01"
+      }
+    ]
+  },
+  "seq": 31,
+  "status": "DONE"
+}
