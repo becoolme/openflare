@@ -69,3 +69,36 @@ async fn probe_fails_closed_when_the_endpoint_is_a_pre_takeover_generation() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn probe_bounds_a_stalled_response_body() {
+    use futures::StreamExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_file = write_secret(&tmp);
+    let app = axum::Router::new().route(
+        "/internal/d1/capabilities",
+        axum::routing::get(|| async {
+            let first = futures::stream::once(async {
+                Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(b"{\"d1Takeover\":"))
+            });
+            let never_finishes = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+            axum::body::Body::from_stream(first.chain(never_finishes))
+        }),
+    );
+    let endpoint = serve(app).await;
+
+    let started = std::time::Instant::now();
+    let err = probe_at(&endpoint, secret_file)
+        .probe()
+        .await
+        .expect_err("a response body that never finishes must fail closed");
+    assert!(
+        err.contains("timeout") || err.contains("transport") || err.contains("read body"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "probe stayed blocked on the stalled body"
+    );
+}

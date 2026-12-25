@@ -81,7 +81,12 @@ impl D1CapabilityProbe {
         if !status.is_success() {
             return Err(format!("of-sql capability status {status}"));
         }
-        let bytes = match read_body_capped(resp, MAX_RESPONSE_BYTES).await? {
+        // `send()` completes at response headers; bound the body read as well
+        // so a stalled peer cannot freeze the reconcile loop indefinitely.
+        let body = tokio::time::timeout(self.timeout, read_body_capped(resp, MAX_RESPONSE_BYTES))
+            .await
+            .map_err(|_| "response body timeout".to_string())?;
+        let bytes = match body? {
             CappedBody::Complete(bytes) => bytes,
             CappedBody::Oversized { .. } => {
                 return Err("of-sql capability response too large".into())
