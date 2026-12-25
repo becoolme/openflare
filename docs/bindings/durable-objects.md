@@ -223,13 +223,24 @@ still drain normally up to the cap.
 
 **Checking the local data.** When a class has a committed snapshot, its local
 directory is checked against that snapshot before the new generation launches.
-The full check reads the databases listed in the snapshot from end to end, so
-its cost grows with the stored data. Each database gets `PRAGMA quick_check`,
-which always runs to the end and catches damage to the page structure, and
-then `PRAGMA integrity_check`, which also looks up every row in every index.
+The full check reads the snapshot files and databases from end to end, so its
+cost grows with the stored data. Each file whose size matches the snapshot is
+compared by sha256. Each changed database gets `PRAGMA quick_check`, which
+catches damage to the page structure, and then `PRAGMA integrity_check`, which
+also looks up every row in every index.
+
+During a launch or switch, the sha256 comparisons and `quick_check` of a user
+Durable Object class share a 5-second scan budget per class. A class that runs
+out of it is left out of the degraded generation with its local data untouched,
+and `of_host_do_restore_scan_timeout_total` goes up. The background probe that
+brings a left-out class back runs the same scan without this budget, so a large
+class on a cold page cache comes back once its scan finishes. Classes that must
+start for the tenant to launch at all (Workflow Engine classes) also scan to
+the end, because leaving them out is not possible.
+
 All databases of a class share 5 seconds of `integrity_check`. When that runs
-out, the local data is kept on the quick check alone and
-`of_host_do_restore_integrity_unfinished_total` goes up (alert
+out after `quick_check` finished, the local data is kept on the quick check
+alone and `of_host_do_restore_integrity_unfinished_total` goes up (alert
 `OpenflareDoRestoreIntegrityUnfinished`). Once the generation installs, a
 background task re-runs the full `integrity_check` without the 5 s limit and
 records its verdict in `of_host_do_restore_integrity_recheck_total{outcome}`;

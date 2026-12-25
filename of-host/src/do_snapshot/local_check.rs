@@ -4,7 +4,8 @@
 //! switch (#1298).
 
 use super::{
-    collect_local_files, has_sqlite_sidecar, is_inert_sidecar, sqlite_sidecar_base, LocalDirState,
+    collect_local_files, has_sqlite_sidecar, is_inert_sidecar, sqlite_sidecar_base, DoSnapOp,
+    LocalDirState,
 };
 use crate::do_placement::PlacementScope;
 use of_sql::do_snap::SnapshotMeta;
@@ -12,29 +13,48 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Wall time `integrity_check` may take across all databases of one
-/// class dir. `quick_check` always runs to the end: it reads every
-/// b-tree page once and catches structural damage. `integrity_check`
+/// class dir, measured from the start of the scan. `integrity_check`
 /// also looks up every row in every index, so a cold multi-GB class
 /// can take minutes. That delay can keep the class, and before #1345
-/// the whole tenant, unavailable. Same split as the snapshot commit
-/// check (`do_snapshot_check`).
+/// the whole tenant, unavailable. When `quick_check` finished and only
+/// `integrity_check` runs out of time, the local data is kept on the
+/// quick check: nothing proves damage. Same split as the snapshot
+/// commit check (`do_snapshot_check`).
 pub(super) const LOCAL_INTEGRITY_BUDGET: Duration = Duration::from_secs(5);
+
+/// Default bound on the whole-file sha256 comparisons and every
+/// database's `PRAGMA quick_check` (which reads every b-tree page once
+/// and catches structural damage) for a class the launch may leave out
+/// (see `PipeCfg::local_scan_budget`). On a cold multi-GB class those
+/// reads can take minutes; a scan past this bound fails the class with
+/// its local data untouched instead of holding the switch hold open.
+/// The background probe for a left-out class scans with no bound, so
+/// a class that timed out at launch still comes back.
+pub const DEFAULT_LOCAL_SCAN_BUDGET: Duration = Duration::from_secs(5);
 
 pub(super) enum SqliteHealth {
     Ok,
     /// `quick_check` passed, but `integrity_check` did not finish
     /// before the deadline. Kept like `Ok`: nothing proves damage.
     Unfinished,
+    /// The scan deadline passed before or during `quick_check`; no
+    /// structural proof exists, so the class must not launch on this
+    /// dir.
+    TimedOut,
     Damaged(&'static str),
     /// Could not be judged (busy, permissions, …) — never a reason
     /// to destroy data.
     Unknown,
 }
 
-/// `PRAGMA quick_check` to the end, then `PRAGMA integrity_check`
-/// until `deadline`.
-pub(super) fn sqlite_health(p: &Path, deadline: Instant) -> SqliteHealth {
-    sqlite_health_until(p, Some(deadline), None)
+/// `PRAGMA quick_check` until `scan_deadline` (`None`: to the end),
+/// then `PRAGMA integrity_check` until `integrity_deadline`.
+pub(super) fn sqlite_health(
+    p: &Path,
+    scan_deadline: Option<Instant>,
+    integrity_deadline: Instant,
+) -> SqliteHealth {
+    sqlite_health_until(p, scan_deadline, integrity_deadline, None)
 }
 
 /// Wall-clock cap on one background re-check. The check holds a WAL
@@ -51,14 +71,19 @@ pub(super) const RECHECK_BUDGET: Duration = Duration::from_secs(10 * 60);
 pub(super) fn sqlite_integrity_recheck(p: &Path) -> SqliteHealth {
     sqlite_health_until(
         p,
-        Some(Instant::now() + RECHECK_BUDGET),
+        None,
+        Instant::now() + RECHECK_BUDGET,
         Some(Duration::from_secs(5)),
     )
 }
 
+/// One connection's two checks: `quick_check` under `quick_deadline`
+/// (`None`: runs to the end), then `integrity_check` under
+/// `integrity_deadline`.
 fn sqlite_health_until(
     p: &Path,
-    deadline: Option<Instant>,
+    quick_deadline: Option<Instant>,
+    integrity_deadline: Instant,
     busy_timeout: Option<Duration>,
 ) -> SqliteHealth {
     use rusqlite::{ffi::ErrorCode, Connection, OpenFlags};
@@ -74,6 +99,9 @@ fn sqlite_health_until(
         conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get::<_, String>(0))
             .map(|v| v == "ok")
     }
+    if quick_deadline.is_some_and(|d| Instant::now() >= d) {
+        return SqliteHealth::TimedOut;
+    }
     let mut conn = match Connection::open_with_flags(
         p,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -86,26 +114,34 @@ fn sqlite_health_until(
             return classify(e);
         }
     }
+    if let Some(deadline) = quick_deadline {
+        if let Err(e) = conn.progress_handler(10_000, Some(move || Instant::now() >= deadline)) {
+            return classify(e);
+        }
+    }
     match passes(&conn, "quick_check") {
         Ok(true) => {}
         Ok(false) => return SqliteHealth::Damaged("quick_check"),
+        Err(e)
+            if quick_deadline.is_some()
+                && e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
+        {
+            return SqliteHealth::TimedOut
+        }
         Err(e) => return classify(e),
     }
-    if deadline.is_some_and(|d| Instant::now() >= d) {
+    if Instant::now() >= integrity_deadline {
         return SqliteHealth::Unfinished;
     }
-    if let Some(d) = deadline {
-        if let Err(e) = conn.progress_handler(10_000, Some(move || Instant::now() >= d)) {
-            return classify(e);
-        }
+    if let Err(e) =
+        conn.progress_handler(10_000, Some(move || Instant::now() >= integrity_deadline))
+    {
+        return classify(e);
     }
     match passes(&conn, "integrity_check") {
         Ok(true) => SqliteHealth::Ok,
         Ok(false) => SqliteHealth::Damaged("integrity"),
-        Err(e)
-            if deadline.is_some()
-                && e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>
-        {
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
             SqliteHealth::Unfinished
         }
         Err(e) => classify(e),
@@ -222,7 +258,10 @@ pub(crate) fn spawn_recheck(scope: &PlacementScope, databases: &[String]) {
                             "do local database failed the background integrity_check; class flagged damaged"
                         );
                     }
-                    SqliteHealth::Unfinished | SqliteHealth::Unknown => {
+                    // The re-check runs `quick_check` with no deadline,
+                    // so `TimedOut` cannot occur; it is grouped here so
+                    // the match stays exhaustive.
+                    SqliteHealth::Unfinished | SqliteHealth::TimedOut | SqliteHealth::Unknown => {
                         m.inc(
                             "of_host_do_restore_integrity_recheck_total",
                             &[("tenant", &tenant), ("outcome", "unknown")],
@@ -258,17 +297,38 @@ pub(crate) fn spawn_recheck(scope: &PlacementScope, databases: &[String]) {
 /// See [`classify_local`] for the bounded database check.
 #[cfg(test)]
 pub(crate) fn local_restore_state(dir: &Path, meta: &SnapshotMeta) -> LocalDirState {
-    classify_local(dir, meta).0
+    classify_local(dir, meta, None)
+        .expect("an unbounded local scan never times out")
+        .0
 }
 
 /// [`local_restore_state`], plus the databases kept on `quick_check`
 /// alone because `integrity_check` ran out of [`LOCAL_INTEGRITY_BUDGET`].
-pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState, Vec<String>) {
-    let deadline = Instant::now() + LOCAL_INTEGRITY_BUDGET;
+/// `scan_budget` bounds the sha256 comparisons and `quick_check`
+/// (`None`: they run to the end). A scan that exceeds it is
+/// [`DoSnapOp::LocalScanTimeout`] and leaves the decision open for the
+/// caller to fail the class (left out of a degraded launch) without
+/// touching the local dir.
+pub(super) fn classify_local(
+    dir: &Path,
+    meta: &SnapshotMeta,
+    scan_budget: Option<Duration>,
+) -> Result<(LocalDirState, Vec<String>), DoSnapOp> {
+    let start = Instant::now();
+    let scan_deadline = scan_budget.map(|b| start + b);
+    classify_local_until(dir, meta, scan_deadline, start + LOCAL_INTEGRITY_BUDGET)
+}
+
+fn classify_local_until(
+    dir: &Path,
+    meta: &SnapshotMeta,
+    scan_deadline: Option<Instant>,
+    integrity_deadline: Instant,
+) -> Result<(LocalDirState, Vec<String>), DoSnapOp> {
     let mut unfinished: Vec<String> = Vec::new();
     let mut files = Vec::new();
     if collect_local_files(dir, dir, &mut files).is_err() {
-        return (LocalDirState::Live, unfinished); // cannot enumerate -> cannot determine -> conservatively treat as live
+        return Ok((LocalDirState::Live, unfinished)); // cannot enumerate -> cannot determine -> conservatively treat as live
     }
     let meta_paths: std::collections::HashSet<&str> =
         meta.files.iter().map(|f| f.path.as_str()).collect();
@@ -294,18 +354,18 @@ pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState,
         if sqlite_sidecar_base(rel).is_some_and(|base| missing.contains(base)) {
             continue; // reported as a partial unlink by the manifest loop
         }
-        return (LocalDirState::Live, unfinished);
+        return Ok((LocalDirState::Live, unfinished));
     }
     let mut damaged: Vec<String> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
     for f in &meta.files {
         if !of_sql::do_snap::valid_relpath_pub(&f.path) {
-            return (LocalDirState::Live, unfinished); // hostile manifest — never act on it
+            return Ok((LocalDirState::Live, unfinished)); // hostile manifest — never act on it
         }
         let p = dir.join(&f.path);
         let len = match std::fs::symlink_metadata(&p) {
             Ok(m) if m.is_file() => m.len(),
-            Ok(_) => return (LocalDirState::Live, unfinished),
+            Ok(_) => return Ok((LocalDirState::Live, unfinished)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if f.sqlite && !has_sqlite_sidecar(dir, &f.path) {
                     // Retired instance: the reclaim unlinked the DB and
@@ -316,13 +376,14 @@ pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState,
                 }
                 continue;
             }
-            Err(_) => return (LocalDirState::Live, unfinished),
+            Err(_) => return Ok((LocalDirState::Live, unfinished)),
         };
         if len == f.size {
-            match sha256_hex(&p) {
-                Ok(h) if h == f.sha256 => continue, // identical to the snapshot
-                Ok(_) => {}
-                Err(_) => return (LocalDirState::Live, unfinished),
+            match sha256_hex(&p, scan_deadline) {
+                Ok(Some(h)) if h == f.sha256 => continue, // identical to the snapshot
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(DoSnapOp::LocalScanTimeout("sha256")),
+                Err(_) => return Ok((LocalDirState::Live, unfinished)),
             }
         }
         if !f.sqlite {
@@ -334,14 +395,15 @@ pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState,
             damaged.push(format!("zero-length {}", f.path));
             continue;
         }
-        match sqlite_health(&p, deadline) {
+        match sqlite_health(&p, scan_deadline, integrity_deadline) {
             SqliteHealth::Ok => changed.push(f.path.clone()),
             SqliteHealth::Unfinished => {
                 changed.push(f.path.clone());
                 unfinished.push(f.path.clone());
             }
+            SqliteHealth::TimedOut => return Err(DoSnapOp::LocalScanTimeout("quick_check")),
             SqliteHealth::Damaged(why) => damaged.push(format!("{} {}", why, f.path)),
-            SqliteHealth::Unknown => return (LocalDirState::Live, unfinished),
+            SqliteHealth::Unknown => return Ok((LocalDirState::Live, unfinished)),
         }
     }
     if !damaged.is_empty() {
@@ -349,31 +411,43 @@ pub(super) fn classify_local(dir: &Path, meta: &SnapshotMeta) -> (LocalDirState,
         if !changed.is_empty() {
             detail.push_str(&format!("; newer-but-replaced {}", changed.join(",")));
         }
-        return (LocalDirState::Corrupt(detail), unfinished);
+        return Ok((LocalDirState::Corrupt(detail), unfinished));
     }
     let state = if changed.is_empty() {
         LocalDirState::Intact
     } else {
         LocalDirState::Newer(changed)
     };
-    (state, unfinished)
+    Ok((state, unfinished))
 }
 
-pub(super) fn sha256_hex(p: &Path) -> std::io::Result<String> {
+/// Stream a file's sha256, giving up (`Ok(None)`) once `deadline` passes
+/// so a cold multi-GB comparison cannot pin the launch path. `None`
+/// reads the whole file.
+pub(super) fn sha256_hex(p: &Path, deadline: Option<Instant>) -> std::io::Result<Option<String>> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
     let mut f = std::fs::File::open(p)?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if expired() {
+            return Ok(None);
+        }
         match f.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => h.update(&buf[..n]),
+            Ok(n) => {
+                h.update(&buf[..n]);
+                if expired() {
+                    return Ok(None);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(Some(hex::encode(h.finalize())))
 }
 
 /// Whether a dir the previous generation just handed over cleanly may
@@ -435,9 +509,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("payload.bin");
         std::fs::write(&p, vec![b'a'; 100_000]).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
         assert_eq!(
-            sha256_hex(&p).unwrap(),
-            "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee"
+            sha256_hex(&p, Some(far)).unwrap().as_deref(),
+            Some("6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee")
+        );
+    }
+
+    #[test]
+    fn sha256_hex_stops_at_the_deadline() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("payload.bin");
+        std::fs::write(&p, vec![b'a'; 100_000]).unwrap();
+        assert!(sha256_hex(&p, Some(Instant::now())).unwrap().is_none());
+        assert!(
+            sha256_hex(&p, None).unwrap().is_some(),
+            "no deadline reads to the end"
         );
     }
 
@@ -512,9 +599,11 @@ mod tests {
     }
 
     fn health(p: &Path, budget: Duration) -> &'static str {
-        match sqlite_health(p, Instant::now() + budget) {
+        let deadline = Instant::now() + budget;
+        match sqlite_health(p, Some(deadline), deadline) {
             SqliteHealth::Ok => "ok",
             SqliteHealth::Unfinished => "unfinished",
+            SqliteHealth::TimedOut => "timeout",
             SqliteHealth::Damaged(_) => "damaged",
             SqliteHealth::Unknown => "unknown",
         }
@@ -533,19 +622,26 @@ mod tests {
         p
     }
 
-    /// The structural check always runs; only the index cross-check is
-    /// cut off, and a cut-off check keeps the data instead of
-    /// replacing it.
+    /// The structural check runs first; only the index cross-check is
+    /// cut off, and a cut-off integrity check keeps the data instead
+    /// of replacing it. A deadline already gone before `quick_check`
+    /// is a timeout, not a finished structural proof.
     #[test]
     fn integrity_check_out_of_budget_keeps_a_sound_database() {
         let d = tempfile::tempdir().unwrap();
         let p = indexed_db(d.path());
         assert_eq!(health(&p, Duration::from_secs(60)), "ok");
-        assert_eq!(health(&p, Duration::ZERO), "unfinished");
+        let quick_done = sqlite_health_until(&p, None, Instant::now(), None);
+        assert!(
+            matches!(quick_done, SqliteHealth::Unfinished),
+            "a finished quick_check with an expired integrity budget is kept"
+        );
+        assert_eq!(health(&p, Duration::ZERO), "timeout");
     }
 
     /// An index that disagrees with its table passes `quick_check` and
-    /// is caught by `integrity_check` while the budget lasts.
+    /// is caught by `integrity_check` while the budget lasts; once the
+    /// integrity budget is gone only the structural check has run.
     #[test]
     fn integrity_check_in_budget_rejects_an_index_that_disagrees_with_its_table() {
         let d = tempfile::tempdir().unwrap();
@@ -563,12 +659,19 @@ mod tests {
         assert_eq!(quick, "ok", "quick_check does not read index contents");
         drop(c);
         assert_eq!(health(&p, Duration::from_secs(60)), "damaged");
-        assert_eq!(health(&p, Duration::ZERO), "unfinished");
+        let quick_only = sqlite_health_until(
+            &p,
+            Some(Instant::now() + Duration::from_secs(60)),
+            Instant::now(),
+            None,
+        );
+        assert!(matches!(quick_only, SqliteHealth::Unfinished));
     }
 
-    /// Structural damage is found by `quick_check`, with no budget at all.
+    /// Structural damage is found by `quick_check` within the budget,
+    /// and without a scan budget even when no integrity time is left.
     #[test]
-    fn quick_check_rejects_a_damaged_page_without_any_budget() {
+    fn quick_check_rejects_a_damaged_page_in_budget() {
         let d = tempfile::tempdir().unwrap();
         let p = indexed_db(d.path());
         let mut bytes = std::fs::read(&p).unwrap();
@@ -576,8 +679,100 @@ mod tests {
         assert!(bytes.len() >= 4 * page, "several pages");
         bytes[2 * page..3 * page].fill(0xA5);
         std::fs::write(&p, bytes).unwrap();
-        assert_eq!(health(&p, Duration::ZERO), "damaged");
+        assert_eq!(health(&p, Duration::from_secs(60)), "damaged");
+        assert!(matches!(
+            sqlite_health(&p, None, Instant::now()),
+            SqliteHealth::Damaged(_)
+        ));
     }
+
+    /// A deadline already gone before `quick_check` starts yields no
+    /// structural verdict (the class must not launch on it).
+    #[test]
+    fn quick_check_out_of_budget_is_a_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let p = indexed_db(d.path());
+        assert_eq!(health(&p, Duration::ZERO), "timeout");
+        assert_eq!(health(&p, Duration::from_secs(60)), "ok");
+    }
+
+    /// The whole-file sha256 comparison is bounded: once the deadline
+    /// passes it stops with a timeout instead of scanning a cold multi-GB
+    /// file to the end.
+    #[test]
+    fn classify_local_times_out_the_sha_scan() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("payload.bin"), b"x").unwrap();
+        let mut m = meta(&["payload.bin"]);
+        m.files[0].sqlite = false;
+        m.files[0].size = 1;
+        let err =
+            classify_local_until(d.path(), &m, Some(Instant::now()), Instant::now()).unwrap_err();
+        assert!(
+            matches!(err, DoSnapOp::LocalScanTimeout("sha256")),
+            "{err:?}"
+        );
+        // With time left the same dir is classified as newer, not timed out.
+        let far = Instant::now() + Duration::from_secs(60);
+        let (state, unfinished) = classify_local_until(d.path(), &m, Some(far), far).unwrap();
+        assert_eq!(state, LocalDirState::Newer(vec!["payload.bin".into()]));
+        assert!(unfinished.is_empty());
+        // No scan budget (the background probe): the same scan finishes.
+        let (state, _) = classify_local(d.path(), &m, None).unwrap();
+        assert_eq!(state, LocalDirState::Newer(vec!["payload.bin".into()]));
+    }
+
+    /// `quick_check` is bounded too: an expired deadline fails the
+    /// classification instead of keeping or replacing the dir.
+    #[test]
+    fn classify_local_times_out_quick_check() {
+        let d = tempfile::tempdir().unwrap();
+        db(d.path(), "a.sqlite");
+        let m = meta(&["a.sqlite"]);
+        let err =
+            classify_local_until(d.path(), &m, Some(Instant::now()), Instant::now()).unwrap_err();
+        assert!(
+            matches!(err, DoSnapOp::LocalScanTimeout("quick_check")),
+            "{err:?}"
+        );
+        // Without a scan budget `quick_check` runs to the end; the expired
+        // integrity budget only keeps the database on the quick check.
+        let (_, unfinished) = classify_local_until(d.path(), &m, None, Instant::now()).unwrap();
+        assert_eq!(unfinished, vec!["a.sqlite".to_string()]);
+    }
+
+    /// A DB large enough (over 10,000 pages) that `quick_check` calls
+    /// its progress handler mid-scan.
+    fn many_pages_db(dir: &Path) -> std::path::PathBuf {
+        let p = dir.join("many.sqlite");
+        let c = rusqlite::Connection::open(&p).unwrap();
+        c.execute_batch(
+            "PRAGMA page_size=512;
+             PRAGMA journal_mode=OFF;
+             CREATE TABLE t(b BLOB);
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 30000)
+             INSERT INTO t SELECT zeroblob(400) FROM n;",
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() > 8 * 1024 * 1024);
+        p
+    }
+
+    /// The deadline is enforced while `quick_check` is scanning, not
+    /// only before it starts.
+    #[test]
+    fn quick_check_mid_scan_deadline_interrupts() {
+        let d = tempfile::tempdir().unwrap();
+        let p = many_pages_db(d.path());
+        let quick_deadline = Instant::now() + Duration::from_millis(2);
+        let integrity_deadline = Instant::now() + Duration::from_secs(60);
+        let h = sqlite_health_until(&p, Some(quick_deadline), integrity_deadline, None);
+        assert!(
+            matches!(h, SqliteHealth::TimedOut),
+            "mid-scan deadline must interrupt quick_check"
+        );
+    }
+
     fn corrupt_index(p: &Path) {
         let c = rusqlite::Connection::open(p).unwrap();
         c.execute_batch(

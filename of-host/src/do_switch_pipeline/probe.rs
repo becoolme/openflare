@@ -65,8 +65,12 @@ pub fn probe_with_cancel(
     };
     let k = deps.cfg.concurrency.clamp(1, MAX_CONCURRENCY).min(n);
     let abort = Abort::new_cancellable(cancel);
+    // The probe runs while the degraded generation serves, so nothing
+    // waits on it: scan the local dir to the end. The launch's scan
+    // budget (`PipeCfg::local_scan_budget`) would otherwise fail a large
+    // class here on every probe and keep it left out indefinitely.
     let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| {
-        phase_one_guard(deps, &inputs[i], &abort.contained())
+        phase_one_guard(deps, &inputs[i], &abort.contained(), None)
     });
     // A long restore can outlive the lease taken before it; hand the
     // supervisor only leases that are not already due.

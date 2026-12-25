@@ -715,6 +715,10 @@ fn declare_all(r: &Registry) {
         "Local DO databases kept on PRAGMA quick_check alone because integrity_check did not finish within its 5 s budget before launch.",
     );
     r.declare_counter(
+        "of_host_do_restore_scan_timeout_total",
+        "Local DO class dirs whose sha256 scan or PRAGMA quick_check did not finish within the local scan budget (5 s by default) during a launch or switch; the local dir is left untouched and the class is left out of the degraded generation. The background probe for a left-out class scans without this budget.",
+    );
+    r.declare_counter(
         "of_host_do_restore_integrity_recheck_total",
         "Background full integrity_check re-runs after launch for local DO databases kept on quick_check, by outcome (ok|damaged|unknown).",
     );
