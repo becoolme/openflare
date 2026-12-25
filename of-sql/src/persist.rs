@@ -779,6 +779,40 @@ impl Persister {
         )
     }
 
+    /// Whether the local image can be trusted as exactly the manifest-acked
+    /// `lsn` before it is folded or rewritten. This is the same triple evidence
+    /// cold-open claim requires: final marker, parseable WAL, and the recorded
+    /// physical frame count.
+    pub(crate) fn local_file_trusted(&self, database_id: &str, lsn: u64) -> bool {
+        let dir = self.db_dir(database_id);
+        dir.join("db.sqlite").exists()
+            && match self.read_sidecar(&dir) {
+                Some(sc) if sc.trusted(lsn) => self.local_wal_frames(&dir) == Some(sc.file_frames),
+                _ => false,
+            }
+    }
+
+    /// Record that the committed WAL was folded into `db.sqlite` and truncated.
+    /// The lsn is already manifest-acked; only the local physical-frame evidence
+    /// changes. Engine shutdown uses this before closing the last SQLite handle,
+    /// because that close otherwise removes the WAL while the marker still
+    /// describes its pre-close frame count.
+    pub(crate) fn mark_wal_truncated(
+        &self,
+        database_id: &str,
+        lsn: u64,
+    ) -> Result<(), PersistError> {
+        self.write_sidecar(
+            &self.db_dir(database_id),
+            &Sidecar {
+                v: 1,
+                lsn,
+                file_frames: 0,
+                intent: false,
+            },
+        )
+    }
+
     /// RV-R31 #2: full parse of the local `-wal` (header + salt + cumulative
     /// checksum over the whole chain, **consumed through end of file**) -> return the physical frame count;
     /// any torn / other-generation / broken-chain / non-frame-aligned tail -> None (local not trusted).
@@ -996,13 +1030,7 @@ impl Persister {
                         // `-wal` is fully parseable from header to end of file;
                         // the parsed frame count equals the physical frame count recorded in the marker. Missing any one means
                         // the local copy is incomplete -> go through restore (fail closed).
-                        let sidecar_ok = local_exists
-                            && match self.read_sidecar(&dir) {
-                                Some(sc) if sc.trusted(m.lsn) => {
-                                    self.local_wal_frames(&dir) == Some(sc.file_frames)
-                                }
-                                _ => false,
-                            };
+                        let sidecar_ok = self.local_file_trusted(database_id, m.lsn);
                         if sidecar_ok {
                             // A crash can interrupt adoption between the durable sidecar
                             // write and backup cleanup. The trusted local image is the

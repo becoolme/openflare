@@ -5,6 +5,7 @@
 
 use super::{
     epoch_for_lsn, sha256_file, EpochSpan, ManifestHandle, PersistError, Persister, PromotedWriter,
+    SnapshotRef,
 };
 use of_objstore::StoreError;
 use std::path::Path;
@@ -22,10 +23,11 @@ impl Persister {
     /// 4. adopt the generation as this writer's local `db.sqlite` plus the
     ///    `.of-lsn` sidecar, so a later claim needs no restore.
     ///
-    /// A crash after step 3 is resumable: a rerun observes the promoted
-    /// manifest (same lsn, same snapshot sha256, same epoch span) and only
-    /// completes step 4. A writer still holding the old epoch cannot commit
-    /// after step 3 because its manifest CAS carries the old etag.
+    /// A crash after step 3 is resumable: a rerun from the same holder
+    /// observes the promoted manifest (same lsn, same snapshot sha256, same
+    /// epoch span) and only completes step 4. A different holder does not
+    /// resume it. A writer still holding the old epoch cannot commit after
+    /// step 3 because its manifest CAS carries the old etag.
     pub fn promote_from_generation(
         &self,
         database_id: &str,
@@ -39,6 +41,7 @@ impl Persister {
             expected_lsn,
             generation,
             true,
+            None,
         )
     }
 
@@ -48,6 +51,10 @@ impl Persister {
     /// follower path it must not treat `prompted_epoch == expected_epoch` as a
     /// resume: doing so would reuse an epoch that another writer may already
     /// have adopted instead of fencing it with `expected_epoch + 1`.
+    ///
+    /// Object-store takeover without the online endpoint's pre-CAS hook (the
+    /// offline CLI path). Same resume semantics as
+    /// [`Persister::promote_takeover_generation_with_before_cas`].
     pub(crate) fn promote_takeover_generation(
         &self,
         database_id: &str,
@@ -61,6 +68,38 @@ impl Persister {
             expected_lsn,
             generation,
             false,
+            None,
+        )
+    }
+
+    /// The hook runs after the generation and manifest have been validated and
+    /// the new baseline snapshot is durable, immediately before the first
+    /// promotion CAS. It runs exactly once. Because a hook that writes the
+    /// manifest (the online path's old-lease release) invalidates the etag
+    /// that was just read, the loop then re-reads the manifest before the
+    /// first real CAS attempt instead of spending it on a guaranteed stale
+    /// precondition failure.
+    pub(crate) fn promote_takeover_generation_with_before_cas(
+        &self,
+        database_id: &str,
+        expected_epoch: u64,
+        expected_lsn: u64,
+        generation: &Path,
+        before_cas: impl FnOnce(),
+    ) -> Result<PromotedWriter, PersistError> {
+        let mut once = Some(before_cas);
+        let mut call = move || {
+            if let Some(hook) = once.take() {
+                hook();
+            }
+        };
+        self.promote_from_generation_impl(
+            database_id,
+            expected_epoch,
+            expected_lsn,
+            generation,
+            false,
+            Some(&mut call),
         )
     }
 
@@ -71,6 +110,7 @@ impl Persister {
         expected_lsn: u64,
         generation: &Path,
         allow_current_epoch_resume: bool,
+        mut before_cas: Option<&mut dyn FnMut()>,
     ) -> Result<PromotedWriter, PersistError> {
         let meta = std::fs::metadata(generation).map_err(|e| {
             PersistError::InvalidGeneration(format!(
@@ -101,7 +141,19 @@ impl Persister {
         }
         let generation_sha = sha256_file(generation)?;
 
-        for _ in 0..3 {
+        // The baseline snapshot object is write-once and its bytes are proven
+        // identical to the generation before first use (either this attempt
+        // uploaded it, or the precondition-failure path re-downloaded and
+        // verified it). CAS retries therefore reuse the same SnapshotRef
+        // instead of re-uploading and re-verifying what may be a multi-GiB
+        // database image. `next_epoch` is invariant across retries because the
+        // validation above returns unless the manifest still sits exactly at
+        // the expected head.
+        let mut uploaded_snapshot: Option<SnapshotRef> = None;
+        // Count only real CAS attempts: the once-only hook iteration below
+        // re-reads the manifest without spending one of the three retries.
+        let mut cas_attempts = 0;
+        while cas_attempts < 3 {
             let Some((m, etag)) = self.read_manifest(database_id)? else {
                 return Err(PersistError::InvalidGeneration(
                     "manifest does not exist".into(),
@@ -120,6 +172,7 @@ impl Persister {
             let resume_epoch_matches = prompted_epoch == expected_epoch.saturating_add(1)
                 || (allow_current_epoch_resume && prompted_epoch == expected_epoch);
             let same_promotion = m.lsn == expected_lsn
+                && m.holder == self.cfg.holder
                 && m.promotion.as_deref() == Some(generation_sha.as_str())
                 && resume_epoch_matches
                 && m.snapshot
@@ -180,13 +233,20 @@ impl Persister {
             }
 
             let next_epoch = m.epoch.saturating_add(1);
-            let snapshot =
-                self.upload_snapshot(database_id, next_epoch, expected_lsn, generation)?;
-            if snapshot.sha256 != generation_sha {
-                return Err(PersistError::Corrupt(
-                    "uploaded snapshot sha256 differs from the generation".into(),
-                ));
-            }
+            let snapshot = match &uploaded_snapshot {
+                Some(snapshot) => snapshot.clone(),
+                None => {
+                    let snapshot =
+                        self.upload_snapshot(database_id, next_epoch, expected_lsn, generation)?;
+                    if snapshot.sha256 != generation_sha {
+                        return Err(PersistError::Corrupt(
+                            "uploaded snapshot sha256 differs from the generation".into(),
+                        ));
+                    }
+                    uploaded_snapshot = Some(snapshot.clone());
+                    snapshot
+                }
+            };
             let now = self.clock.now_ms();
             let mut next = m.clone();
             next.epoch = next_epoch;
@@ -201,6 +261,15 @@ impl Persister {
                 first_lsn: expected_lsn + 1,
             });
 
+            // The hook is consumed exactly once. It may itself write the
+            // manifest (the online path releases the old lease here), which
+            // invalidates `etag`; never spend a CAS attempt on that stale
+            // precondition -- re-read the manifest first.
+            if let Some(call) = before_cas.take() {
+                call();
+                continue;
+            }
+            cas_attempts += 1;
             match self.write_manifest_im(database_id, &etag, &next) {
                 Ok(new_etag) => {
                     let db_file = self.adopt_generation(database_id, generation, expected_lsn)?;

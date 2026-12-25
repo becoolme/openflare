@@ -14,6 +14,13 @@ use crate::d1ops::{read_body_capped, CappedBody};
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const POLL_CAP: Duration = Duration::from_secs(15 * 60);
 
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 /// Validate the strict control-plane payload and return the epoch the caller
 /// expects to take over. `writerAddr` and `reason` are control-plane
 /// audit/routing metadata and are never forwarded to of-sql.
@@ -103,6 +110,11 @@ pub async fn takeover_db(
     payload: &Value,
     expires_at: Option<i64>,
 ) -> Result<Value, String> {
+    if let Some(deadline) = expires_at {
+        if unix_now_secs() >= deadline {
+            return Err("dispatch deadline passed".into());
+        }
+    }
     let expected_epoch = takeover_payload(payload)?;
     let path = format!("/internal/dbs/{database_id}/takeover");
     let body = serde_json::to_vec(&serde_json::json!({"expectedEpoch": expected_epoch}))
@@ -141,11 +153,8 @@ pub async fn takeover_db(
     let cap = std::time::Instant::now() + POLL_CAP;
     let deadline = expires_at
         .map(|secs| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let remaining = (secs.saturating_sub(now).max(0) as u64).min(POLL_CAP.as_secs());
+            let remaining =
+                (secs.saturating_sub(unix_now_secs()).max(0) as u64).min(POLL_CAP.as_secs());
             std::time::Instant::now() + Duration::from_secs(remaining)
         })
         .map(|d| d.min(cap))
@@ -318,6 +327,51 @@ mod tests {
         .await
         .expect_err("a lost writer-side job must fail instead of polling forever");
         assert!(err.contains("lost"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn expired_op_sends_no_start_request() {
+        use axum::extract::State;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Json;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Fake {
+            posts: Arc<Mutex<usize>>,
+        }
+        async fn start(State(fake): State<Fake>) -> impl IntoResponse {
+            *fake.posts.lock().unwrap() += 1;
+            (
+                axum::http::StatusCode::ACCEPTED,
+                Json(serde_json::json!({"status": "accepted", "takeoverId": "abc123"})),
+            )
+        }
+        let fake = Fake::default();
+        let app = axum::Router::new()
+            .route("/internal/dbs/{id}/takeover", post(start))
+            .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let now = super::unix_now_secs();
+        let err = super::takeover_db(
+            &reqwest::Client::new(),
+            &format!("http://{addr}"),
+            &of_provider::d1::SqlAuthSigner::new(b"test-secret".to_vec()),
+            std::time::Duration::from_secs(1),
+            "abcdefghijklmnopqrstuvwxyz",
+            &serde_json::json!({"expectedEpoch": 7}),
+            Some(now - 1),
+        )
+        .await
+        .expect_err("an expired op must stop before starting writer-side work");
+        assert!(err.contains("dispatch deadline passed"), "{err}");
+        assert_eq!(*fake.posts.lock().unwrap(), 0);
     }
 
     #[tokio::test]

@@ -101,6 +101,17 @@ pub fn preflight(
             actual: manifest.epoch,
         });
     }
+    // The promotion marker alone is not a resume permission: only the holder
+    // that CASed the unfinished promotion may complete its local adoption.
+    // Reject another holder before paying for the object-store rebuild. The
+    // promotion path checks the same condition again after materialization.
+    if resume_candidate && manifest.holder != persister.config().holder {
+        return Err(PersistError::ManifestChanged {
+            expected_epoch,
+            expected_lsn: manifest.lsn,
+        }
+        .into());
+    }
     Ok(())
 }
 
@@ -115,13 +126,53 @@ pub fn preflight(
 /// remain; removing that shared parent would race another database's takeover.
 ///
 /// Resumability matches `of-sql promote`: if the process dies after the CAS
-/// but before local adoption, rerunning with the same `expected_epoch` rebuilds
-/// the same image from the new baseline snapshot and completes only adoption.
+/// but before local adoption, rerunning with the same `expected_epoch` and the
+/// same writer holder rebuilds the same image from the new baseline snapshot
+/// and completes only adoption. A retry on another holder fails instead of
+/// adopting a lease it does not own.
 pub fn takeover_from_store(
     persister: &Persister,
     database_id: &str,
     expected_epoch: u64,
     work_parent: &Path,
+) -> Result<TakeoverOutcome, TakeoverError> {
+    takeover_from_store_impl(
+        persister,
+        database_id,
+        expected_epoch,
+        work_parent,
+        None::<fn()>,
+    )
+}
+
+/// [`takeover_from_store`] with one online-endpoint hook. The hook runs after
+/// the cheap manifest/local-lock checks, after the expensive object-store
+/// image has materialized and validated, and immediately before the first
+/// promotion CAS. The online endpoint uses it to release an evicted writer's
+/// old lease as late as possible: a rebuild that never reaches the CAS leaves
+/// that lease untouched.
+pub(crate) fn takeover_from_store_with_before_cas(
+    persister: &Persister,
+    database_id: &str,
+    expected_epoch: u64,
+    work_parent: &Path,
+    before_cas: impl FnOnce(),
+) -> Result<TakeoverOutcome, TakeoverError> {
+    takeover_from_store_impl(
+        persister,
+        database_id,
+        expected_epoch,
+        work_parent,
+        Some(before_cas),
+    )
+}
+
+fn takeover_from_store_impl(
+    persister: &Persister,
+    database_id: &str,
+    expected_epoch: u64,
+    work_parent: &Path,
+    before_cas: Option<impl FnOnce()>,
 ) -> Result<TakeoverOutcome, TakeoverError> {
     preflight(persister, database_id, expected_epoch)?;
 
@@ -168,12 +219,21 @@ pub fn takeover_from_store(
         .current_db_path()?
         .ok_or_else(|| TakeoverError::LocalIo("materialized generation missing".into()))?;
 
-    let writer = persister.promote_takeover_generation(
-        database_id,
-        expected_epoch,
-        sync.to_lsn,
-        &generation,
-    )?;
+    let writer = match before_cas {
+        Some(hook) => persister.promote_takeover_generation_with_before_cas(
+            database_id,
+            expected_epoch,
+            sync.to_lsn,
+            &generation,
+            hook,
+        )?,
+        None => persister.promote_takeover_generation(
+            database_id,
+            expected_epoch,
+            sync.to_lsn,
+            &generation,
+        )?,
+    };
     Ok(TakeoverOutcome {
         writer,
         segments_replayed: sync.segments_applied,
