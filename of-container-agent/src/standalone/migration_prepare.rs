@@ -914,10 +914,8 @@ pub fn sweep_keys(
                     .ok()
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                     .is_some_and(|age| now.saturating_sub(age.as_millis() as u64) >= 60_000);
-                if old_enough {
-                    if std::fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                    }
+                if old_enough && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
                 }
             }
             continue;
