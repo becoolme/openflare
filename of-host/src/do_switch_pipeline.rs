@@ -34,18 +34,18 @@
 //!   "partial set") — never a partial launch;
 //! - per-op soft timeout + whole-pipeline wall budget fail the class
 //!   `Budget` instead of pinning the switch hold. Restore units are not
-//!   charged to the wall budget (a large class's local scan has no
-//!   useful upper bound); leases that fell due meanwhile are renewed
-//!   before the claim, and a lost lease fails the launch closed.
+//!   charged to the wall budget (they carry `restore_timeout`, and the
+//!   local dir scan has its own 5 s budget); leases that fell due
+//!   meanwhile are renewed before the claim, and a lost lease fails
+//!   the launch closed.
 //!
 //! MIG-17 lease carry: classes the just-exited generation still held
 //! under the SAME worker arrive as [`Carry::Lease`] and are
 //! revalidated by `DoPlacement::reaffirm` (one read, a renew CAS only
 //! when already due) instead of release+re-acquire.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::do_placement::{
@@ -61,7 +61,9 @@ use budget::{
     budget_gate, clear_replay_pending, mark_epoch_before_launch, refresh_due_leases, Abort,
 };
 mod probe;
+mod scope;
 pub use probe::{probe, probe_with_cancel, ProbeOutcome, ProbeProof};
+use scope::{lock_scopes, scope_keys, scope_lock_arcs};
 
 /// Hard ceiling on the fan-out regardless of configured value — the
 /// pool is OS threads doing blocking store calls; unbounded fan-out
@@ -84,10 +86,10 @@ pub struct PipeCfg {
     /// Whole-pipeline wall budget measured from `PipeDeps::t0` —
     /// checked before every op; past it, unstarted ops fail `Budget`.
     /// Wall time during which any class's restore unit was running is
-    /// not charged: that work has its own bound (`restore_timeout`, or
-    /// none for a local dir that wins), and charging it here refused
-    /// every claim after a long local scan, so a large class could never
-    /// launch on a cold page cache.
+    /// not charged: that work has its own bounds (the shared
+    /// `restore_timeout` and the local dir scan budget), and charging
+    /// it here refused every claim after a long local scan, so a large
+    /// class could never launch on a cold page cache.
     pub total_budget: Duration,
     /// MIG-17-r2 (B1): bound on the WHOLE restore unit (snapshot
     /// download + epoch mark + WAL replay). The download stage
@@ -97,6 +99,15 @@ pub struct PipeCfg {
     /// completes. Wider than `op_timeout`: snapshot pulls
     /// legitimately outlive a placement round trip.
     pub restore_timeout: Duration,
+    /// Bound on the local class dir's content scan (whole-file sha256
+    /// comparisons and `PRAGMA quick_check`) during a launch or switch.
+    /// Applied only to classes the launch may leave out of a degraded
+    /// generation: a timed-out scan fails that class with its local dir
+    /// untouched instead of holding the switch open. Classes that must
+    /// launch (fail closed) and the background probe for a left-out
+    /// class scan without it — a large class that timed out here still
+    /// comes back through the probe. `None` disables the bound.
+    pub local_scan_budget: Option<Duration>,
 }
 
 impl Default for PipeCfg {
@@ -106,6 +117,7 @@ impl Default for PipeCfg {
             op_timeout: Duration::from_secs(10),
             total_budget: Duration::from_secs(30),
             restore_timeout: Duration::from_secs(120),
+            local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
         }
     }
 }
@@ -417,11 +429,15 @@ fn consume_clean_exit_proof(
 /// release set (otherwise the lease would vanish with the poisoned
 /// stack frame — and a carried lease taken from `carried_map` would
 /// live in NO list at all).
+///
+/// `scan_budget` bounds the local dir's content scan during restore
+/// (see [`PipeCfg::local_scan_budget`]); `None` runs it to the end.
 fn phase_one(
     deps: &PipeDeps<'_>,
     input: &PipeIn,
     abort: &Abort,
     lease_slot: &Mutex<Option<PlacementLease>>,
+    scan_budget: Option<Duration>,
 ) -> Phase1Out {
     let scope = &input.scope;
     let tenant = deps.tenant;
@@ -828,6 +844,7 @@ fn phase_one(
                         .is_some()
                         .then_some(&pre_place as &dyn Fn() -> std::io::Result<()>),
                     restore_deadline,
+                    scan_budget,
                 )
             });
             match res {
@@ -1361,14 +1378,19 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
     }
 }
 
-fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1Out {
+fn phase_one_guard(
+    deps: &PipeDeps<'_>,
+    input: &PipeIn,
+    abort: &Abort,
+    scan_budget: Option<Duration>,
+) -> Phase1Out {
     // B2: the lease slot lives OUTSIDE the unwind boundary — the
     // moment `phase_one` takes a lease it drops a copy here, so a
     // panic mid-phase cannot strand it (the poisoned stack frame
     // dies, the slot survives, `release_all` still fences it).
     let slot: Mutex<Option<PlacementLease>> = Mutex::new(None);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        phase_one(deps, input, abort, &slot)
+        phase_one(deps, input, abort, &slot, scan_budget)
     })) {
         Ok(mut o) => {
             // Belt & braces: if a store path ever set the slot without
@@ -1437,116 +1459,6 @@ impl Carry {
     fn matches_lease(&self, lease: &PlacementLease) -> bool {
         matches!(self, Carry::Lease(e) | Carry::LeaseClean(e) if *e == lease.epoch)
     }
-}
-
-/// Identity of the physical resource a scope guard serializes: the
-/// placement identity (tenant, worker, class key) AND the class dir
-/// the restore writes. A transferred class also guards its source
-/// dir — the handoff renames it — keyed the same way under the
-/// source worker.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ScopeKey {
-    tenant: String,
-    worker: String,
-    class_key: String,
-    class_dir: std::path::PathBuf,
-}
-
-/// Process-wide per-scope locks (#439). The supervisor's actor turn
-/// serializes its own switches, but nothing in the type of `run`
-/// stopped a second caller (an abort racing a retry) from restoring
-/// the same class dir concurrently — the guard lives here so the
-/// invariant holds for every caller. Values are `Weak` so the map
-/// does not grow without bound: an entry is pruned once no in-flight
-/// run holds the `Arc`, and a later run for that scope mints a fresh
-/// lock. Pruning only ever drops dead weaks, so two runs that both
-/// cloned the same `Arc` keep excluding each other.
-static SCOPE_LOCKS: Mutex<BTreeMap<ScopeKey, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
-
-fn scope_keys(deps: &PipeDeps<'_>, inputs: &[PipeIn]) -> Vec<ScopeKey> {
-    let mut keys = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let s = &input.scope;
-        keys.push(ScopeKey {
-            tenant: s.tenant.clone(),
-            worker: s.worker.clone(),
-            class_key: s.class_key.clone(),
-            class_dir: s.class_dir.clone(),
-        });
-        if let Some(src) = &input.transfer_src {
-            keys.push(ScopeKey {
-                tenant: s.tenant.clone(),
-                worker: src.clone(),
-                class_key: s.class_key.clone(),
-                class_dir: deps.tenant_dir.join(src).join(&s.class_key),
-            });
-        }
-    }
-    // Sorted + deduped: deterministic lock order (and busy report),
-    // and a run whose inputs repeat a scope takes its lock once.
-    keys.sort();
-    keys.dedup();
-    keys
-}
-
-/// The lock `Arc` for each key, minting fresh ones under the registry
-/// lock. The registry lock is released before any scope lock is
-/// taken, so the only lock order is registry → (dropped) and then
-/// scope locks in sorted key order — no cycle is possible.
-fn scope_lock_arcs(keys: &[ScopeKey]) -> Vec<Arc<Mutex<()>>> {
-    let mut registry = SCOPE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    registry.retain(|_, weak| weak.upgrade().is_some());
-    keys.iter()
-        .map(|key| {
-            let weak = registry.entry(key.clone()).or_default();
-            // A holder on another thread may drop the last `Arc`
-            // (killing the weak) after the prune above but before
-            // this upgrade — mint a fresh lock and repoint the entry.
-            match weak.upgrade() {
-                Some(arc) => arc,
-                None => {
-                    let arc = Arc::new(Mutex::new(()));
-                    *weak = Arc::downgrade(&arc);
-                    arc
-                }
-            }
-        })
-        .collect()
-}
-
-/// Try-lock every scope in `keys` (sorted). `None` when a concurrent
-/// run holds one: the partial set is released and the refusal logged.
-fn lock_scopes<'a>(
-    deps: &PipeDeps<'_>,
-    keys: &[ScopeKey],
-    arcs: &'a [Arc<Mutex<()>>],
-) -> Option<Vec<MutexGuard<'a, ()>>> {
-    let mut held: Vec<MutexGuard<'a, ()>> = Vec::with_capacity(arcs.len());
-    for (key, arc) in keys.iter().zip(arcs) {
-        match arc.try_lock() {
-            Ok(guard) => held.push(guard),
-            // A holder panicked while holding: the mutex is free and
-            // recovering it preserves exclusivity — the panic is
-            // already surfaced as that run's typed failure.
-            Err(TryLockError::Poisoned(poisoned)) => held.push(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => {
-                crate::metrics::registry().inc(
-                    "of_host_do_switch_scope_busy_total",
-                    &[("tenant", deps.tenant)],
-                    1.0,
-                );
-                tracing::error!(
-                    tenant = %deps.tenant,
-                    worker = %key.worker,
-                    class = %key.class_key,
-                    class_dir = %key.class_dir.display(),
-                    "do switch pipeline run refused: a concurrent run already holds this scope (fail closed, retry after the holder finishes)"
-                );
-                return None;
-            }
-        }
-    }
-    Some(held)
 }
 
 /// #417: undo the writer-epoch stamps of a phase-2 set that will not
@@ -1672,10 +1584,18 @@ pub fn run_degrading(
     let abort = Abort::new();
     let may_degrade = |i: usize| degradable.get(i).copied().unwrap_or(false);
     let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| {
+        // Only a class that can be left out gets the local scan bound:
+        // a class that must launch would fail closed on every retry if
+        // its scan cannot finish in time, so it scans to the end.
         if may_degrade(i) {
-            phase_one_guard(deps, &inputs[i], &abort.contained())
+            phase_one_guard(
+                deps,
+                &inputs[i],
+                &abort.contained(),
+                deps.cfg.local_scan_budget,
+            )
         } else {
-            phase_one_guard(deps, &inputs[i], &abort)
+            phase_one_guard(deps, &inputs[i], &abort, None)
         }
     });
     let failed =
@@ -1936,6 +1856,7 @@ mod tests {
             op_timeout: Duration::from_secs(30),
             total_budget: Duration::from_secs(30),
             restore_timeout: Duration::from_secs(120),
+            local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
         }
     }
 
@@ -2471,6 +2392,7 @@ mod tests {
                 op_timeout: Duration::from_secs(30),
                 total_budget: Duration::from_secs(60),
                 restore_timeout: Duration::from_secs(120),
+                local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
             },
             t0: Instant::now(),
         };

@@ -1682,6 +1682,7 @@ impl SupervisorConfig {
                 op_timeout: Duration::from_millis(self.do_pipeline_op_timeout_ms),
                 total_budget: Duration::from_millis(self.do_pipeline_budget_ms),
                 restore_timeout: Duration::from_millis(self.do_pipeline_restore_timeout_ms),
+                local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
             },
             do_usage_poll_interval: Duration::from_secs(30),
         }
