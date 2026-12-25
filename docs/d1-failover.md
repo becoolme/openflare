@@ -96,6 +96,17 @@ to the new writer.
      and takes the writer lock; the old lease is not released until the new
      image is ready for its promotion CAS, so an early failure leaves the
      existing database able to serve again.
+   - Desired-state ACK capabilities tell the control plane where takeover is
+     safe to dispatch. The cell probes the signed of-sql
+     `GET /internal/d1/capabilities` route and reports `d1Takeover: true` only
+     when that generation serves the takeover endpoint with a D1 object-store
+     persister; absent or false means the control plane must not send
+     `TAKEOVER` to the cell. The same probe reports optional `d1Store`, a
+     sha256 fingerprint of the writer's normalized S3 persistence endpoint,
+     bucket and prefix. Two cells with the same fingerprint share the D1
+     object-store location, while a different bucket or prefix is a different
+     store. `fs` and local-only persistence omit `d1Store`, and the hash never
+     exposes endpoints, bucket names or credentials.
    - RPO: because every acknowledged writer commit is uploaded before the
      writer acknowledges it, takeover from the object-store head preserves all
      acknowledged writes. Only writes that were in flight and never

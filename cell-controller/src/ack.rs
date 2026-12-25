@@ -134,6 +134,19 @@ pub struct AckCapabilities {
     /// accepting acks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub d1_transfer: bool,
+    /// D1 writer takeover is served by the signed of-sql endpoint this cell
+    /// uses. The bit is refreshed from `/internal/d1/capabilities`; absent or
+    /// false means the control plane must not dispatch `TAKEOVER` here.
+    /// Omitted while false so older strict control planes keep accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub d1_takeover: bool,
+    /// sha256 fingerprint of the writer's normalized shared S3 persistence
+    /// location (endpoint, bucket and prefix). Two cells reporting the same
+    /// value can take over each other's D1 object-store chain. `fs` and
+    /// local-only persistence omit it; the hash never exposes coordinates or
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d1_store: Option<String>,
     /// W7: `WorkflowDesired.service_worker_id` understood — the
     /// control plane only admits cross-worker (`script_name`) workflow
     /// declarations onto cells that claim it. Absent ⇒ 409 (fail

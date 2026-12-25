@@ -275,6 +275,7 @@ async fn run() -> ExitCode {
         (*state).clone(),
         takeover_auth,
         config.db_root.clone(),
+        of_sql::service::persistence_store_fingerprint(&config.persistence),
     ));
     let drain = std::time::Duration::from_millis(config.drain_timeout_ms);
     let mut sigterm = match signal(SignalKind::terminate()) {

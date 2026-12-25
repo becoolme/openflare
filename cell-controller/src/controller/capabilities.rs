@@ -25,6 +25,20 @@ impl CellController {
         re_ack(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
+    /// D1 takeover support and the shared persistence-store fingerprint are
+    /// proven by the signed of-sql capability endpoint, not by local config.
+    /// A changed answer re-ACKs so the control plane does not keep a stale bit.
+    pub fn set_d1_capabilities(&mut self, takeover: bool, store: Option<String>) {
+        if self.deps.capabilities.d1_takeover == takeover
+            && self.deps.capabilities.d1_store == store
+        {
+            return;
+        }
+        self.deps.capabilities.d1_takeover = takeover;
+        self.deps.capabilities.d1_store = store;
+        re_ack(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
     /// Migration-prepare support is likewise proven by a co-located runner
     /// marker, so refresh it as either process starts or upgrades.
     pub fn set_container_migration_prepare_capability(&mut self, enabled: bool) {

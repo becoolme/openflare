@@ -85,6 +85,89 @@
       ]
     },
     {
+      "file": "runtime-ack-d1-takeover-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.d1Takeover",
+      "version": 1,
+      "owner": "d1",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "d1Takeover": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-ack-do-export-capability.v1.json",
       "schemaVersion": 1,
       "id": "runtime.ack.doExport",
@@ -5906,6 +5989,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.d1Takeover.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.d1Takeover.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "d1Takeover": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/d1_capability_wire.rs#d1_takeover_and_store_capabilities_wire_shape",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "d1",
+      "status": "supported"
+    },
+    {
       "id": "runtime.ack.doExport.absent",
       "input": {
         "cron": false,
@@ -8335,5 +8556,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "1e76477bc02faacb6a00c7d82911167e43b731ddb7c036968f2b424d40b418bf"
+  "planDigest": "9d235fd08d3a4852c0d36b940b6119d8caa0527c6ead50b599e40aebe0a19f25"
 }
