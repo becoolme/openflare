@@ -112,10 +112,20 @@ impl ManifestDoPlacement {
                 }
             }
         }
-        // The pin gauge follows the freshest record read even when this
+        // Both byte gauges follow the freshest record read even when this
         // commit was already superseded: expiry pruning lands in this CAS,
-        // so updating only the pre-deploy driver would leave stale bytes
-        // visible long after the pins disappeared.
+        // and migration/departing/manual snapshots do not pass through the
+        // periodic actor or pre-deploy driver that otherwise publish them.
+        if let Some(snap) = &rec.snapshot {
+            crate::metrics::registry().set(
+                "of_host_do_snapshot_class_bytes",
+                &[
+                    ("tenant", scope.tenant.as_str()),
+                    ("class", scope.class_key.as_str()),
+                ],
+                snap.bytes as f64,
+            );
+        }
         record_pin_bytes_metric(scope, &rec);
         let accepted = rec.accepted_baseline;
         if !Self::rec_names_commit(&rec, &self.holder, cur, fenced) {

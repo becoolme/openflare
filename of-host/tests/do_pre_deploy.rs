@@ -407,6 +407,15 @@ async fn pre_deploy_pins_are_bounded_expire_and_survive_restart_and_lease_change
         .pre_deploy_pins
         .iter()
         .any(|p| p.snapshot.manifest_key == newer.manifest_key));
+    assert_eq!(
+        gauge_value(
+            "of_host_do_snapshot_class_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(newer.bytes as f64),
+        "a direct snapshot commit publishes the latest baseline bytes"
+    );
     let retained_bytes = rec4
         .pre_deploy_pins
         .iter()
@@ -558,6 +567,39 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
     assert_eq!(
         before_keys, after_keys,
         "unchanged reuse must not write any new snapshot object"
+    );
+
+    // A second unchanged deploy reuses the refreshed pin in place as well:
+    // back-to-back deploys still converge on the one original copy.
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let second_plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "version-v3".into(),
+        version: "version-v4".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &reuse_ctx,
+        &[second_plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Reused { snap } => {
+            assert_eq!(snap.manifest_key, first.manifest_key);
+        }
+        other => panic!("repeated unchanged deploy must reuse its pin: {other:?}"),
+    }
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert_eq!(
+        rec.pre_deploy_pins.len(),
+        1,
+        "repeated reuse still refreshes the one pin in place"
+    );
+    assert_eq!(
+        object_keys(&fx.store, &format!("do/{KEY}/")).await,
+        before_keys,
+        "repeated unchanged reuse must not write any new snapshot object"
     );
 
     // A real write invalidates the physical source fingerprint, so the next
