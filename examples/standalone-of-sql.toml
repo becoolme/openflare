@@ -19,6 +19,7 @@ leaseMs = 15000
 clockSkewMarginMs = 500
 checkpointEveryCommits = 64
 retentionMs = 86400000
+retainedSnapshotMaxBytes = 4294967296
 [persistence.fs]
 # Separate object volume directory (standalone compose: a separate volume mounted at /data/objstore).
 root = "__OF_ROOT__/objstore"

@@ -83,6 +83,18 @@ fn reg() -> &'static Registry {
             "of_sql_orphan_gc_requeued_total",
             "Databases left queued for a later orphan-GC round because the per-round bound was reached (issue #394).",
         );
+        r.declare_gauge(
+            "of_sql_retained_snapshots",
+            "Baseline snapshot objects retained for a database after GC (issue #1392).",
+        );
+        r.declare_gauge(
+            "of_sql_retained_snapshot_bytes",
+            "Bytes of baseline snapshot objects retained for a database after GC (issue #1392).",
+        );
+        r.declare_counter(
+            "of_sql_snapshot_budget_drops_total",
+            "Baseline snapshots dropped early by the per-database retained-baseline byte budget (issue #1392).",
+        );
         r.declare_counter(
             "of_sql_k2_reap_rounds_total",
             "Periodic K2 TTL reaper rounds (issue #625).",
@@ -216,6 +228,26 @@ pub fn orphan_gc_round(deleted: usize, failed: usize, requeued: usize) {
     }
     if requeued > 0 {
         r.inc("of_sql_orphan_gc_requeued_total", &[], requeued as f64);
+    }
+}
+
+/// Issue #1392: retained baseline snapshot count and bytes for one database.
+/// `kind` is the fixed object-prefix enum (`db|q|s`); `db` is a bounded id.
+pub fn retained_snapshots(kind: &'static str, db: &str, count: usize, bytes: u64) {
+    let r = reg();
+    let labels = &[("kind", kind), ("database_id", db)];
+    r.set("of_sql_retained_snapshots", labels, count as f64);
+    r.set("of_sql_retained_snapshot_bytes", labels, bytes as f64);
+}
+
+/// Issue #1392: baseline snapshots dropped by the byte budget in one GC pass.
+pub fn snapshot_budget_drops(kind: &'static str, db: &str, dropped: usize) {
+    if dropped > 0 {
+        reg().inc(
+            "of_sql_snapshot_budget_drops_total",
+            &[("kind", kind), ("database_id", db)],
+            dropped as f64,
+        );
     }
 }
 

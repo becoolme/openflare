@@ -451,7 +451,8 @@ async fn run_time_travel(args: &[String]) -> ExitCode {
             db_root,
             ResourceKind::D1,
         )
-        .with_time_travel_retention(retention),
+        .with_time_travel_retention(retention)
+        .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes),
     );
     let db = database_id.to_string();
     let bookmark = bookmark.map(str::to_string);
@@ -791,7 +792,8 @@ async fn run_promote(
         clock,
         writer_root,
         ResourceKind::D1,
-    );
+    )
+    .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes);
 
     let db = config.follower.database_id.clone();
     let outcome = match follower.promote(&persister) {
@@ -939,13 +941,16 @@ async fn run_follower(config_path: PathBuf) -> ExitCode {
         }
         let mut app = of_sql::replica::app(state);
         if let Some(root) = config.promote_writer_db_root.clone() {
-            let persister = Arc::new(of_sql::persist::Persister::new(
-                store.clone(),
-                config.persistence.persist_config(),
-                Arc::new(of_sql::clock::SystemClock),
-                root,
-                ResourceKind::D1,
-            ));
+            let persister = Arc::new(
+                of_sql::persist::Persister::new(
+                    store.clone(),
+                    config.persistence.persist_config(),
+                    Arc::new(of_sql::clock::SystemClock),
+                    root,
+                    ResourceKind::D1,
+                )
+                .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes),
+            );
             app = app.merge(of_sql::promote_http::router(
                 follower.clone(),
                 persister,
@@ -1136,7 +1141,8 @@ fn build_d1_persister(
             config.db_root.clone(),
             of_sql::paths::ResourceKind::D1,
         )
-        .with_time_travel_retention(config.persistence.time_travel_retention_ms),
+        .with_time_travel_retention(config.persistence.time_travel_retention_ms)
+        .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes),
     )))
 }
 
@@ -1149,20 +1155,26 @@ fn build_persister(
     };
     // T37r: one Persister per resource -- D1 writes `db/{id}`/`dbs/`,
     // Queue writes `q/{id}`/`queues/` (structural namespace separation).
-    let queue_persister = Arc::new(of_sql::persist::Persister::new(
-        persister.store().clone(),
-        persister.config().clone(),
-        persister.clock().clone(),
-        of_sql::paths::queue_root_for(&config.db_root),
-        of_sql::paths::ResourceKind::Queue,
-    ));
-    let k2_persister = Arc::new(of_sql::persist::Persister::new(
-        persister.store().clone(),
-        persister.config().clone(),
-        persister.clock().clone(),
-        of_sql::paths::k2_root_for(&config.db_root),
-        of_sql::paths::ResourceKind::K2,
-    ));
+    let queue_persister = Arc::new(
+        of_sql::persist::Persister::new(
+            persister.store().clone(),
+            persister.config().clone(),
+            persister.clock().clone(),
+            of_sql::paths::queue_root_for(&config.db_root),
+            of_sql::paths::ResourceKind::Queue,
+        )
+        .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes),
+    );
+    let k2_persister = Arc::new(
+        of_sql::persist::Persister::new(
+            persister.store().clone(),
+            persister.config().clone(),
+            persister.clock().clone(),
+            of_sql::paths::k2_root_for(&config.db_root),
+            of_sql::paths::ResourceKind::K2,
+        )
+        .with_retained_snapshot_max_bytes(config.persistence.retained_snapshot_max_bytes),
+    );
     // T36b/P0-B: startup self-check -- a write/read/delete probe on the object store; failure refuses startup
     // (container volume ownership/permission errors surface here as a clear startup error, rather than every
     // runtime write returning 503 "backend unavailable"). One probe per store

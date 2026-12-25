@@ -1233,6 +1233,7 @@ databaseId = "abcdefghijklmnopqrstuvwxyz"
                 checkpoint_every_commits: 64,
                 retention_ms: 86_400_000,
                 snapshot_max_bytes: 1024,
+                retained_snapshot_max_bytes: 4 * 1024 * 1024 * 1024,
                 self_check_budget_ms: 60_000,
                 self_check_initial_backoff_ms: 500,
                 self_check_max_backoff_ms: 8_000,

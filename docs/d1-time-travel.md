@@ -94,7 +94,16 @@ With `0`, GC keeps only the bounded two-snapshot window used for follower catch-
 is effectively limited to that window.
 
 Storage cost: one snapshot per `checkpointEveryCommits` commits inside the retention window. Size the
-window and checkpoint interval together.
+window and checkpoint interval together. A periodic timer also runs retention for idle databases, so
+expired snapshots converge to this keep set without a further commit.
+
+`retainedSnapshotMaxBytes` (per database, default 4 GiB, `0` disables it) caps the total bytes of
+retained baseline snapshots, Time Travel window included. When the retained set exceeds the budget,
+GC drops the oldest eligible baselines first (and their metadata sidecars), logs a warning, and
+increments `of_sql_snapshot_budget_drops_total`; the current manifest baseline and the oldest
+baseline anchoring the window are never dropped, so one baseline larger than the budget can exceed
+it. The retained set is exposed as `of_sql_retained_snapshots` and
+`of_sql_retained_snapshot_bytes` gauges labelled by `kind` and `database_id`.
 
 ## Limits
 

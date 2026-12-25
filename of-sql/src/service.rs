@@ -148,6 +148,11 @@ pub struct PersistenceConfig {
     /// per-request timeout, so the cap bounds stored bytes and throughput, not process memory.
     #[serde(default = "default_snapshot_max_bytes")]
     pub snapshot_max_bytes: u64,
+    /// Per-database byte budget for retained baseline snapshots (Time Travel
+    /// included). GC drops the oldest eligible baselines first; 0 = unlimited.
+    /// Defaults to 4 GiB; the current manifest baseline is never dropped.
+    #[serde(default = "default_retained_snapshot_max_bytes")]
+    pub retained_snapshot_max_bytes: u64,
     /// MIG-9: total startup self-check retry budget (ms). A transiently not-ready peer (R2/DNS/
     /// slow network start) backs off exponentially within the budget; if it still fails when the budget is spent -> the process exits non-zero.
     /// Auth-class/non-retryable errors are not governed by the budget and fail closed immediately.
@@ -422,6 +427,9 @@ fn default_margin_ms() -> u64 {
 /// stop it from ever checkpointing.
 fn default_snapshot_max_bytes() -> u64 {
     10 * 1024 * 1024 * 1024
+}
+fn default_retained_snapshot_max_bytes() -> u64 {
+    crate::persist::DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES
 }
 fn default_ckpt_commits() -> u64 {
     64
