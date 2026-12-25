@@ -81,6 +81,26 @@ fn serr(e: of_objstore::StoreError) -> DoSnapOp {
     DoSnapOp::Store(e.to_string())
 }
 
+/// Remove one dedicated staging directory even if the snapshot attempt
+/// panics before returning its result. Removal remains best-effort: the
+/// startup sweep is the backstop for an unclean process exit or an I/O error
+/// here.
+pub(crate) struct StagingCleanup<'a> {
+    path: &'a Path,
+}
+
+impl<'a> StagingCleanup<'a> {
+    pub(crate) fn new(path: &'a Path) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for StagingCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path);
+    }
+}
+
 /// Snapshot `class_dir` and commit it to the placement manifest under
 /// `epoch`/`seq` (CAS-checked: a fenced epoch can never commit).
 /// Returns the committed ref. Caller holds the lease.
@@ -111,16 +131,15 @@ pub fn upload_snapshot(
     let stage_n = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stage = tmp_root.join(format!("snap-{}-{seq}-{stage_n}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
-    let res = upload_staged(
-        store, placement, scope, epoch, seq, &stage, kind, image_hook,
-    );
     // The stage is a full scratch copy of the class — it must never
     // outlive the attempt, success OR failure. `seq = now_ms` mints a
     // fresh name per attempt, so removing it only on success leaks one
     // more copy per failed upload: fastest exactly when the disk is
     // already filling up.
-    let _ = std::fs::remove_dir_all(&stage);
-    res
+    let _cleanup = StagingCleanup::new(&stage);
+    upload_staged(
+        store, placement, scope, epoch, seq, &stage, kind, image_hook,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

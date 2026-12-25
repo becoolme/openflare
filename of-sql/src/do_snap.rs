@@ -1030,6 +1030,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn snapshot_manifests_without_source_marks_remain_readable() {
+        let meta: SnapshotMeta =
+            serde_json::from_str(r#"{"v":1,"created_ms":0,"epoch":1,"seq":1,"files":[]}"#).unwrap();
+        assert!(meta.source_marks.is_empty());
+    }
+
     /// A restore manifest is validated before any payload is fetched,
     /// so a forged document cannot declare more bytes than the caps.
     #[test]

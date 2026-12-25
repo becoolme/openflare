@@ -5,9 +5,9 @@
 //! marks therefore hash the live source files and their data-bearing SQLite
 //! sidecars both before and after the image is taken; only an equal pair is
 //! attached. A later deploy may reuse the pin only when the complete file set
-//! and every hash still match exactly. Any
-//! missing mark, read error, extra file or mismatch returns `false`, which is
-//! always safe: the caller falls back to the existing full snapshot path.
+//! and every hash still match exactly. Any missing mark, read error, extra
+//! file or mismatch returns `false`; that is always safe because the caller
+//! falls back to the existing full snapshot path.
 
 use of_sql::do_snap::{valid_relpath_pub, SnapSourceFileMark, SnapSourceMark, SnapshotMeta};
 use sha2::{Digest, Sha256};
@@ -281,6 +281,47 @@ mod tests {
         assert!(source_matches_marks(dir.path(), &meta, None, None));
         std::fs::write(dir.path().join("extra.sqlite"), b"x").unwrap();
         assert!(!source_matches_marks(dir.path(), &meta, None, None));
+    }
+
+    #[test]
+    fn sqlite_wal_sidecar_changes_disable_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("obj.sqlite");
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(v TEXT);
+             INSERT INTO t VALUES ('one');",
+        )
+        .unwrap();
+        assert!(
+            std::fs::metadata(dir.path().join("obj.sqlite-wal"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false),
+            "test setup must leave a data-bearing WAL sidecar"
+        );
+        let mut meta = SnapshotMeta {
+            v: 1,
+            created_ms: 0,
+            epoch: 1,
+            seq: 1,
+            files: vec![of_sql::do_snap::SnapFile {
+                path: "obj.sqlite".into(),
+                sha256: String::new(),
+                size: 0,
+                sqlite: true,
+            }],
+            source_marks: Vec::new(),
+        };
+        let before = capture_source_marks(dir.path(), None, None);
+        attach_source_marks(dir.path(), &mut meta, before, None, None);
+        assert!(source_matches_marks(dir.path(), &meta, None, None));
+        conn.execute("INSERT INTO t VALUES ('two')", []).unwrap();
+        assert!(
+            !source_matches_marks(dir.path(), &meta, None, None),
+            "a committed write still inside the WAL must invalidate reuse"
+        );
     }
 
     #[test]

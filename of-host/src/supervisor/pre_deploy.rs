@@ -337,7 +337,7 @@ impl Actor {
                         seq = snap_seq,
                         bytes,
                         elapsed_ms = r.elapsed_ms,
-                        "do pre-deploy snapshot reused a recent committed snapshot"
+                        "do pre-deploy snapshot reused a committed snapshot"
                     );
                 }
                 PreDeployClassOutcome::Empty => {

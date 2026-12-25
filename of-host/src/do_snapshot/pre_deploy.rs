@@ -63,7 +63,8 @@ pub fn upload_snapshot_pre_deploy(
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&stage);
-    let res = upload_staged(
+    let _cleanup = super::StagingCleanup::new(&stage);
+    upload_staged(
         store,
         placement,
         scope,
@@ -76,9 +77,7 @@ pub fn upload_snapshot_pre_deploy(
         version,
         policy,
         image_hook,
-    );
-    let _ = std::fs::remove_dir_all(&stage);
-    res
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

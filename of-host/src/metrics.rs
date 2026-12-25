@@ -509,7 +509,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_gauge(
         "of_host_do_pre_deploy_pin_bytes",
-        "Total payload bytes currently referenced by active pre-deploy pins per class.",
+        "Total payload bytes currently referenced by retained pre-deploy pins per class.",
     );
     r.declare_gauge(
         "of_host_do_snapshot_staging_bytes",

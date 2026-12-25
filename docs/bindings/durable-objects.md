@@ -403,12 +403,13 @@ with an unchanged worker version takes no pre-deploy snapshot.
   extra copy, so back-to-back deploys of a class whose data does not change do
   not multiply storage. With the defaults, up to 3 extra copies per class for
   24 hours remain possible when the data does change; size disk scratch space
-  and object storage for that. The staging copy on local disk is removed after
-  every attempt, and any crash orphan under `do-snap-tmp` is swept at host
-  startup. `of_host_do_snapshot_class_bytes` reports the latest committed
-  baseline bytes per class, `of_host_do_pre_deploy_pin_bytes` the active pin
-  bytes per class, and `of_host_do_snapshot_staging_bytes` the bytes currently
-  present in the staging root.
+  and object storage for that. Unchanged detection adds read-only source-file
+  hashing inside the same deploy time limit. The staging copy on local disk is
+  removed after every attempt, and any crash orphan under `do-snap-tmp` is
+  swept at host startup. `of_host_do_snapshot_class_bytes` reports the latest
+  committed baseline bytes per class, `of_host_do_pre_deploy_pin_bytes` the
+  retained pin bytes per class, and `of_host_do_snapshot_staging_bytes` the
+  bytes currently present in the staging root.
 - **Limits.** The old generation keeps writing between the snapshot and the
   switch, so those writes are in the live database but not in the pre-deploy
   snapshot. Restoring a pre-deploy snapshot also discards every write made
@@ -670,6 +671,12 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-25: Durable Object snapshot staging under `do-snap-tmp` is swept at
+  host startup and removed after every snapshot attempt. Unchanged pre-deploy
+  pins can be reused beyond the rapid-deploy window when source-file hashes
+  match, fresh pins start only above the new `preDeployFreeFloorBytes` floor
+  (default 2 GiB), and per-class snapshot/pin
+  plus staging bytes are exported as metrics.
 - 2026-12-23: The cold-start hold now fails fast with the retryable `503`
   `host_starting` (and `Retry-After: 1`) when the owning tenant cannot
   plausibly serve before the request's deadline (assembly or non-retryable

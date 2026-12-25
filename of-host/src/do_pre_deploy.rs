@@ -200,15 +200,27 @@ fn pin_snapshot(
     }
 }
 
+fn record_class_bytes(scope: &PlacementScope, bytes: u64) {
+    crate::metrics::registry().set(
+        "of_host_do_snapshot_class_bytes",
+        &[
+            ("tenant", scope.tenant.as_str()),
+            ("class", scope.class_key.as_str()),
+        ],
+        bytes as f64,
+    );
+}
+
 fn record_pin_bytes(ctx: &DoSnapCtx, scope: &PlacementScope) {
     let Ok(Some(rec)) = ctx.placement.record(scope) else {
         return;
     };
-    let now = ctx.placement.now_ms();
+    // Count every pin still present on the placement record, including an
+    // expired one awaiting the next commit's pruning: its objects still occupy
+    // snapshot storage until that pruning runs.
     let bytes = rec
         .pre_deploy_pins
         .iter()
-        .filter(|p| p.expires_at_ms > now)
         .fold(0u64, |sum, p| sum.saturating_add(p.snapshot.bytes));
     crate::metrics::registry().set(
         "of_host_do_pre_deploy_pin_bytes",
@@ -261,14 +273,7 @@ fn snapshot_one(
         return (PreDeployClassOutcome::Empty, false);
     }
     if let Some(cur) = &rec.snapshot {
-        crate::metrics::registry().set(
-            "of_host_do_snapshot_class_bytes",
-            &[
-                ("tenant", plan.scope.tenant.as_str()),
-                ("class", plan.scope.class_key.as_str()),
-            ],
-            cur.bytes as f64,
-        );
+        record_class_bytes(&plan.scope, cur.bytes);
     }
     let reuse_window = ctx.pre_deploy_reuse_ms;
     if reuse_window > 0 {
@@ -363,7 +368,10 @@ fn snapshot_one(
             .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
     );
     let outcome = match res {
-        Ok(snap) => PreDeployClassOutcome::Committed { snap },
+        Ok(snap) => {
+            record_class_bytes(&plan.scope, snap.bytes);
+            PreDeployClassOutcome::Committed { snap }
+        }
         Err(crate::do_snapshot::DoSnapOp::Timeout) => PreDeployClassOutcome::Timeout,
         Err(e) => PreDeployClassOutcome::Failed(e.to_string()),
     };

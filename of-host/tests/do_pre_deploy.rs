@@ -74,12 +74,11 @@ impl Fx {
                 .with_clock(Arc::new(move || clk.load(Ordering::SeqCst))),
         );
         let scope = PlacementScope {
-            tenant: "ten".into(),
+            tenant: format!("ten-{tag}"),
             worker: "w".into(),
             class_key: key,
             class_dir,
         };
-        let _ = tag;
         Fx {
             dir,
             store,
@@ -111,6 +110,21 @@ impl Fx {
             wal: None,
         }
     }
+}
+
+fn gauge_value(metric: &str, tenant: &str, class: &str) -> Option<f64> {
+    let tenant = format!("tenant=\"{tenant}\"");
+    let class = format!("class=\"{class}\"");
+    of_host::metrics::registry()
+        .render()
+        .lines()
+        .find_map(|line| {
+            if line.starts_with(metric) && line.contains(&tenant) && line.contains(&class) {
+                line.rsplit_once(' ')?.1.parse().ok()
+            } else {
+                None
+            }
+        })
 }
 
 async fn predeploy_upload(
@@ -502,6 +516,15 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
         1,
         "reuse refreshes the pin in place"
     );
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(first.bytes as f64),
+        "the retained-pin bytes gauge is published for this class"
+    );
     let after_children = fx
         .store
         .list_children(&format!("do/{KEY}/"), "/")
@@ -516,19 +539,40 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
     // deploy falls back to a fresh full snapshot rather than over-reusing.
     make_db(&fx.db, "changed-after-first-pin");
     fx.clock.fetch_add(120_000, Ordering::SeqCst);
-    let fresh_ctx = fx.snap_ctx(false, 60_000, 60_000);
+    let mut fresh_ctx = fx.snap_ctx(false, 60_000, 60_000);
+    // A positive but satisfied floor still permits the needed fresh copy.
+    fresh_ctx.pre_deploy_free_floor_bytes = 1;
     let results = run_pre_deploy_snapshots(
         &fresh_ctx,
         &[plan],
         Instant::now() + Duration::from_secs(30),
         &AtomicBool::new(false),
     );
-    match &results[0].outcome {
+    let fresh_bytes = match &results[0].outcome {
         PreDeployClassOutcome::Committed { snap } => {
             assert_ne!(snap.manifest_key, first.manifest_key);
+            snap.bytes
         }
         other => panic!("changed class must take a fresh snapshot: {other:?}"),
-    }
+    };
+    assert_eq!(
+        gauge_value(
+            "of_host_do_snapshot_class_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(fresh_bytes as f64),
+        "a fresh pre-deploy commit updates the per-class baseline bytes gauge"
+    );
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some((first.bytes + fresh_bytes) as f64),
+        "the pin bytes gauge counts every retained pin"
+    );
 }
 
 #[tokio::test]
@@ -613,7 +657,8 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
     let snap = predeploy_upload(&fx, lease.epoch, 42, "v1", "v2", 3, 24 * 3600 * 1000).await;
     make_db(&fx.db, "changed-after-snapshot");
     let registry = TenantRegistry::new();
-    let rt = registry.get_or_create("ten");
+    let tenant = fx.scope.tenant.clone();
+    let rt = registry.get_or_create(&tenant);
     rt.set_do_storage_view(Some(DoStorageView {
         tenant_dir: fx.tenant_dir.clone(),
         worker_classes: BTreeMap::from([("w".to_string(), vec![KEY.to_string()])]),
@@ -636,7 +681,8 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
         Request::post("/v1/do/pre-deploy-snapshots")
             .header("content-type", "application/json")
             .body(Body::from(
-                serde_json::json!({"tenantId":"ten","workerId":"w","uniqueKey":KEY}).to_string(),
+                serde_json::json!({"tenantId":tenant.clone(),"workerId":"w","uniqueKey":KEY})
+                    .to_string(),
             ))
             .unwrap()
     };
@@ -657,7 +703,7 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
     let restore_body = |confirm: bool| {
         Body::from(
             serde_json::json!({
-                "tenantId":"ten","workerId":"w","uniqueKey":KEY,
+                "tenantId":tenant.clone(),"workerId":"w","uniqueKey":KEY,
                 "epoch": snap.epoch, "seq": snap.seq, "confirm": confirm,
             })
             .to_string(),
