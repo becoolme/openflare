@@ -48,7 +48,7 @@
     {
       "code": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
       "classification": "conflict",
-      "meaning": "a target volume is occupied or not owned as expected"
+      "meaning": "a target volume is occupied, not owned as expected, or cannot be proven safe"
     }
   ],
   "cases": [

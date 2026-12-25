@@ -213,6 +213,37 @@ async fn migration_prepare_non_empty_target_is_a_conflict_and_mints_no_key() {
 }
 
 #[tokio::test]
+async fn migration_prepare_unknown_volume_listing_is_a_conflict_and_mints_no_key() {
+    let mut h = Harness::new();
+    h.runner.inputs = migration_inputs();
+    let volume_name = naming::volume_name("t1", "vol_1");
+    h.docker
+        .state()
+        .volumes
+        .insert(volume_name, prepare_volume_labels("vol_1"));
+    h.docker.state().exec_error = Some("exec socket vanished".into());
+    let request = migration_prepare_request("op_mig_unknown");
+    let dir = drop_migration_prepare_request(&h, &request);
+    let result = settle_migration_prepare(&mut h, &dir, "op_mig_unknown").await;
+    assert_eq!(result.status, "FAILED");
+    assert_eq!(
+        result.code.as_deref(),
+        Some(migration_prepare::E_TARGET_VOLUME_CONFLICT)
+    );
+    assert!(
+        result
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("state unknown")),
+        "unknown probe outcome was not explained: {result:?}"
+    );
+    assert!(migration_prepare::key_dir(&h.runner.config.standalone_dir)
+        .read_dir()
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true));
+}
+
+#[tokio::test]
 async fn migration_prepare_occupied_target_is_a_conflict() {
     let mut h = Harness::new();
     h.runner.inputs = migration_inputs();
@@ -277,6 +308,103 @@ async fn migration_prepare_removes_its_own_stale_probe_before_judging_occupancy(
     assert!(
         !h.docker.state().containers.contains_key(&helper),
         "stale probe was not removed"
+    );
+}
+
+#[tokio::test]
+async fn migration_prepare_wrongly_owned_existing_volume_conflicts_without_probe() {
+    let mut h = Harness::new();
+    h.runner.inputs = migration_inputs();
+    let volume_name = naming::volume_name("t1", "vol_1");
+    h.docker
+        .state()
+        .volumes
+        .insert(volume_name.clone(), BTreeMap::new());
+    let request = migration_prepare_request("op_mig_wrong_owner");
+    let dir = drop_migration_prepare_request(&h, &request);
+    let result = settle_migration_prepare(&mut h, &dir, "op_mig_wrong_owner").await;
+    assert_eq!(result.status, "FAILED");
+    assert_eq!(
+        result.code.as_deref(),
+        Some(migration_prepare::E_TARGET_VOLUME_CONFLICT)
+    );
+    let helper = migration_prepare::migration_helper_name("op_mig_wrong_owner", "vol_1");
+    assert!(
+        !h.docker.state().create_bodies.contains_key(&helper),
+        "an unrecognized target volume was probed instead of conflicted"
+    );
+}
+
+#[tokio::test]
+async fn migration_prepare_serializes_ops_for_one_migration() {
+    let mut h = Harness::new();
+    h.runner.inputs = migration_inputs();
+    h.docker.state().pull_delay = Duration::from_millis(80);
+    let dir = migration_prepare::dir(&h.runner.config.standalone_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for op in ["op_mig_same_a", "op_mig_same_b"] {
+        let request = migration_prepare_request(op);
+        std::fs::write(
+            dir.join(format!("{op}{}", migration_prepare::REQUEST_SUFFIX)),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+    }
+    h.runner.tick_migration_prepares(h.now).await;
+    assert_eq!(h.runner.migration_prepares.len(), 1);
+    assert!(h.runner.migration_prepares.contains_key("op_mig_same_a"));
+    let mut second_started = false;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        h.runner.tick_migration_prepares(h.now).await;
+        assert!(
+            h.runner.migration_prepares.len() <= 1,
+            "two prepare ops for one migration ran concurrently"
+        );
+        if h.runner.migration_prepares.contains_key("op_mig_same_b") {
+            second_started = true;
+            break;
+        }
+    }
+    assert!(second_started, "the superseding prepare op never started");
+}
+
+#[tokio::test]
+async fn migration_prepare_arms_stale_probe_helper_sweep() {
+    let mut h = Harness::new();
+    h.runner.inputs = migration_inputs();
+    let stale = migration_prepare::migration_helper_name("op_mig_previous", "vol_1");
+    h.docker.state().containers.insert(
+        stale.clone(),
+        MockContainer {
+            body: serde_json::json!({
+                "Image": volume_restore::HELPER_IMAGE,
+                "Labels": {
+                    naming::LABEL_RUNNER: naming::RUNNER_VALUE,
+                    naming::LABEL_ROLE: crate::policy::migration::MIGRATION_PROBE_HELPER_ROLE,
+                },
+                "HostConfig": {"Mounts": []},
+            }),
+            id: "m".repeat(64),
+            running: true,
+            exit_code: 0,
+            archives: vec![],
+        },
+    );
+    let mut request = migration_prepare_request("op_mig_sweep");
+    request.volumes.clear();
+    let dir = drop_migration_prepare_request(&h, &request);
+    let result = settle_migration_prepare(&mut h, &dir, "op_mig_sweep").await;
+    assert_eq!(result.status, "DONE", "{result:?}");
+    assert!(
+        h.runner.restore_helper_sweep_at.is_some(),
+        "migration preparation did not arm the helper sweep"
+    );
+    h.now += Duration::from_secs(6);
+    h.runner.tick_restores(h.now).await;
+    assert!(
+        !h.docker.state().containers.contains_key(&stale),
+        "abandoned migration probe helper survived the sweep"
     );
 }
 
@@ -409,4 +537,48 @@ async fn migration_recipient_can_decrypt_restore_without_operator_identity_dir()
         "{}",
         serde_json::to_string(&result).unwrap()
     );
+}
+
+#[tokio::test]
+async fn migration_recipient_does_not_decrypt_restore_outside_volume_scope() {
+    let mut h = Harness::new();
+    h.runner.free_space = plenty;
+    h.runner.inputs = migration_inputs();
+    let prepare = migration_prepare_request("op_mig_scope_key");
+    let migration_dir = drop_migration_prepare_request(&h, &prepare);
+    let prepared = settle_migration_prepare(&mut h, &migration_dir, "op_mig_scope_key").await;
+    assert_eq!(prepared.status, "DONE");
+    let recipient_text = prepared.recipient_public_key.unwrap();
+    let recipient =
+        <volume_backup::X25519Recipient as std::str::FromStr>::from_str(&recipient_text).unwrap();
+
+    let mut spec = restore_spec();
+    spec.volumes[0].volume_id = "vol_2".into();
+    h.runner
+        .set_assignment(assignment(vec![spec]), Inputs::default());
+    let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bytes, sha256) = write_restore_archive(
+        &dir,
+        "op_mig_scope_restore",
+        restore_payload_tar(),
+        recipient,
+    )
+    .await;
+    #[allow(deprecated)]
+    let dummy = age::x25519::Identity::generate();
+    let mut request = restore_request(
+        "op_mig_scope_restore",
+        "prepare",
+        &dummy,
+        bytes,
+        &sha256,
+        None,
+    );
+    request.recipient_public_key = recipient_text;
+    request.volume_id = "vol_2".into();
+    drop_restore_request(&h, &request);
+    let result = settle_restore(&mut h, &dir, "op_mig_scope_restore").await;
+    assert_eq!(result.status, "FAILED");
+    assert_eq!(result.code.as_deref(), Some(volume_restore::E_INVALID));
 }

@@ -736,6 +736,14 @@ fn note_volume_restore_acked(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct StandaloneCellOps<'a> {
+    pub volume_backup: Option<&'a crate::volume_backup::VolumeBackupExecutor>,
+    pub volume_restore: Option<&'a crate::volume_restore::VolumeRestoreExecutor>,
+    pub container_exec: Option<&'a crate::container_exec::ContainerExecExecutor>,
+    pub migration_prepare: Option<&'a crate::migration_prepare::MigrationPrepareExecutor>,
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -750,10 +758,7 @@ pub async fn wfops_tick(
     ae_spawner: Option<&crate::ae_query::AeQuerySpawner>,
     cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
     browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
-    volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
-    volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
-    container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
-    migration_prepare_exec: Option<&crate::migration_prepare::MigrationPrepareExecutor>,
+    standalone: StandaloneCellOps<'_>,
     do_predeploy_exec: Option<&crate::do_predeploy::DoPreDeployExecutor>,
     do_export_exec: Option<&crate::do_export::DoExportExecutor>,
     seen: &mut crate::execset::SeenSet,
@@ -764,6 +769,10 @@ pub async fn wfops_tick(
     d1_long_ops: &mut crate::d1ops::D1LongOpTracker,
     limit: u32,
 ) -> Result<usize, String> {
+    let volume_backup_exec = standalone.volume_backup;
+    let volume_restore_exec = standalone.volume_restore;
+    let container_exec_exec = standalone.container_exec;
+    let migration_prepare_exec = standalone.migration_prepare;
     // Volume uploads keep running after their op leaves the pending page
     // (short poll outage or expiry). Maintain them before the fetch so even
     // an empty page reaps expired tasks and frees their permits.

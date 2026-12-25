@@ -391,6 +391,31 @@ pub fn ephemeral_identity_exists(standalone_dir: &Path, recipient: &str) -> bool
     valid_recipient(recipient) && secret_path(&key_dir(standalone_dir), recipient).is_file()
 }
 
+pub fn ephemeral_identity_scoped(
+    standalone_dir: &Path,
+    recipient: &str,
+    tenant: &str,
+    container_id: &str,
+    volume_id: &str,
+) -> bool {
+    if !ephemeral_identity_exists(standalone_dir, recipient) {
+        return false;
+    }
+    let keys = key_dir(standalone_dir);
+    read_metadata(&metadata_path(&keys, recipient)).is_ok_and(|metadata| {
+        metadata.tenant == tenant
+            && metadata.container_id == container_id
+            && metadata.volume_ids.iter().any(|id| id == volume_id)
+    })
+}
+
+fn unknown_volume_state(volume_id: &str, detail: impl std::fmt::Display) -> (String, String) {
+    (
+        E_TARGET_VOLUME_CONFLICT.into(),
+        format!("target volume {volume_id} state unknown: {detail}"),
+    )
+}
+
 /// Remove the identity minted for one prepare op when that op fails or is
 /// superseded. Success leaves it in place for later restore decryption.
 pub fn remove_op_identity(standalone_dir: &Path, migration_id: &str, op_id: &str) {
@@ -632,19 +657,14 @@ async fn probe_existing_volume<D: DockerApi>(
     let mut users = docker
         .volume_containers(volume_name)
         .await
-        .map_err(|error| {
-            (
-                E_RUNNER.into(),
-                format!("list target volume users: {error}"),
-            )
-        })?;
+        .map_err(|error| unknown_volume_state(&volume.volume_id, format!("list users: {error}")))?;
     if users.iter().any(|user| user.name == helper) {
         // A crashed earlier attempt can leave this operation's own probe
         // mounted. That infrastructure container is not application occupancy;
         // remove it before judging business-container use.
         docker.remove(&helper).await.map_err(|error| {
-            (
-                E_RUNNER.into(),
+            unknown_volume_state(
+                &volume.volume_id,
                 format!("remove stale migration probe helper: {error}"),
             )
         })?;
@@ -671,8 +691,8 @@ async fn probe_existing_volume<D: DockerApi>(
         })?;
     let helper = migration_helper_name(&request.op_id, &volume.volume_id);
     docker.remove(&helper).await.map_err(|error| {
-        (
-            E_RUNNER.into(),
+        unknown_volume_state(
+            &volume.volume_id,
             format!("remove stale migration probe helper: {error}"),
         )
     })?;
@@ -725,17 +745,14 @@ async fn probe_existing_volume<D: DockerApi>(
         .await;
     remove_helper(docker, &helper).await;
     let output = output
-        .map_err(|error| (E_RUNNER.into(), format!("probe target volume: {error}")))?
+        .map_err(|error| unknown_volume_state(&volume.volume_id, format!("probe failed: {error}")))?
         .ok_or_else(|| {
-            (
-                E_RUNNER.into(),
-                "migration probe helper vanished".to_string(),
-            )
+            unknown_volume_state(&volume.volume_id, "migration probe helper vanished")
         })?;
     if output.exit_code != 0 {
-        return Err((
-            E_RUNNER.into(),
-            format!("target volume probe exited {}", output.exit_code),
+        return Err(unknown_volume_state(
+            &volume.volume_id,
+            format!("probe exited {}", output.exit_code),
         ));
     }
     if output.stdout.is_empty() {
@@ -762,10 +779,9 @@ async fn probe_volume<D: DockerApi>(
     helper_config: &volume_restore::HelperConfig,
 ) -> Result<PrepareVolumeResult, (String, String)> {
     let volume_name = naming::volume_name(&request.tenant, &volume.volume_id);
-    let Some(info) = docker
-        .volume_info(&volume_name)
-        .await
-        .map_err(|error| (E_RUNNER.into(), format!("inspect target volume: {error}")))?
+    let Some(info) = docker.volume_info(&volume_name).await.map_err(|error| {
+        unknown_volume_state(&volume.volume_id, format!("inspect failed: {error}"))
+    })?
     else {
         return Ok(PrepareVolumeResult {
             volume_id: volume.volume_id.clone(),
@@ -1054,6 +1070,43 @@ mod tests {
         assert_eq!(sweep_keys(root.path(), None, &BTreeSet::new()), 1);
         assert!(!secret_path(&keys, &recipient).exists());
         assert!(!metadata_path(&keys, &recipient).exists());
+    }
+
+    #[test]
+    fn ephemeral_identity_scope_is_bound_to_migration_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let request = PrepareRequest {
+            op_id: "op_scope".into(),
+            migration_id: "mig_1".into(),
+            tenant: "t1".into(),
+            container_id: "c1".into(),
+            image: "ghcr.io/acme/api:1".into(),
+            image_digest: digest(),
+            image_credential_ref: None,
+            volumes: vec![PrepareVolume {
+                volume_id: "vol_1".into(),
+                name: "data".into(),
+            }],
+            deadline_unix_ms: unix_ms() + 60_000,
+        };
+        let recipient = identity_for_request(root.path(), &request).unwrap();
+        assert!(ephemeral_identity_scoped(
+            root.path(),
+            &recipient,
+            "t1",
+            "c1",
+            "vol_1"
+        ));
+        for (tenant, container, volume) in [
+            ("other", "c1", "vol_1"),
+            ("t1", "other", "vol_1"),
+            ("t1", "c1", "vol_2"),
+        ] {
+            assert!(
+                !ephemeral_identity_scoped(root.path(), &recipient, tenant, container, volume),
+                "migration identity escaped its metadata scope"
+            );
+        }
     }
 
     #[test]

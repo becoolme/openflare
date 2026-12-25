@@ -3969,9 +3969,12 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         }
         let migration_keys = migration_prepare::key_dir(&self.config.standalone_dir);
         let has_migration_identity = request.phase == "prepare"
-            && migration_prepare::ephemeral_identity_exists(
+            && migration_prepare::ephemeral_identity_scoped(
                 &self.config.standalone_dir,
                 &request.recipient_public_key,
+                &request.tenant,
+                &request.container_id,
+                &request.volume_id,
             );
         if request.phase == "prepare"
             && self.config.restore_identity_dir.is_none()

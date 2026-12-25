@@ -211,9 +211,12 @@ pub fn digest_reference(image: &str, image_digest: &str) -> Result<String, Strin
 fn valid_age_recipient(value: &str) -> bool {
     value.len() == 62
         && value.starts_with("age1")
-        && value[4..]
-            .bytes()
-            .all(|b| matches!(b, b'0' | b'2'..=b'9' | b'a'..=b'h' | b'j'..=b'n' | b'p'..=b'z'))
+        && value[4..].bytes().all(|b| {
+            matches!(
+                b,
+                b'0' | b'2'..=b'9' | b'a' | b'c'..=b'h' | b'j'..=b'n' | b'p'..=b'z'
+            )
+        })
 }
 
 fn valid_error_code(code: &str) -> bool {
@@ -744,6 +747,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resource_key_mismatch_fails_permanently_without_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let exec = MigrationPrepareExecutor::new(root.path());
+        let mut op = op(payload());
+        op.resource_key = "other-container".into();
+        let MigrationPrepareExecution::Terminal(ack) = exec.execute(&op).await else {
+            panic!("resource mismatch must terminate");
+        };
+        assert_eq!(ack.status, "FAILED");
+        assert!(ack.error.unwrap().starts_with(E_INVALID));
+        assert!(!root.path().join(DIR).exists());
+    }
+
+    #[test]
+    fn age_recipient_shape_uses_the_contract_charset() {
+        assert!(valid_age_recipient(&format!("age1{}", "q".repeat(58))));
+        for excluded in ["1", "b", "i", "o"] {
+            assert!(
+                !valid_age_recipient(&format!("age1{}", excluded.repeat(58))),
+                "recipient charset accepted excluded character {excluded}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unsafe_op_id_is_rejected_before_any_runner_file_write() {
         let root = tempfile::tempdir().unwrap();
         marker(root.path());
@@ -765,7 +793,7 @@ mod tests {
         let exec = MigrationPrepareExecutor::new(root.path());
         let op = op(payload());
         std::fs::create_dir_all(root.path().join(DIR)).unwrap();
-        let mut request = payload();
+        let request = payload();
         let request = RunnerRequest {
             op_id: op.id.clone(),
             migration_id: request.migration_id,

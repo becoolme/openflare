@@ -123,6 +123,18 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 "request deadline passed".into(),
             );
         }
+        if self
+            .migration_prepares
+            .values()
+            .any(|job| job.request.migration_id == request.migration_id)
+        {
+            tracing::debug!(
+                op_id = id,
+                migration = %request.migration_id,
+                "container migration prepare waits for the active op of its migration"
+            );
+            return;
+        }
         tracing::info!(
             op_id = id,
             migration = %request.migration_id,
@@ -149,6 +161,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             )
             .await
         });
+        self.restore_helper_sweep_at = Some(now + Duration::from_secs(5));
         self.migration_prepares.insert(
             id.to_string(),
             MigrationPrepareJob {
