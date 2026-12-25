@@ -810,6 +810,7 @@ mod tests {
             quotas: WorkerQuotas::platform_default(),
             preview: None,
             traffic_split: Vec::new(),
+            placement_generation: 0,
         }
     }
 
@@ -1070,12 +1071,12 @@ mod tests {
     fn reconcile_distributes_scoped_registry_credentials() {
         let root = of_securefs::ShortRoot::new("of-cprov-reg").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
-        write_registry_artifact(&artifact, "vibeploy/of-containers/");
+        write_registry_artifact(&artifact, "example/of-containers/");
         let runtime_dir = root.path().join("registry-runtime");
         let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
             .with_registry_credential_distribution(artifact, runtime_dir.clone())
             .with_deprovision_grace(Duration::ZERO);
-        let reference = format!("ghcr.io/vibeploy/of-containers/worker/app@{}", digest('a'));
+        let reference = format!("ghcr.io/example/of-containers/worker/app@{}", digest('a'));
         let with_container = desired(vec![credentialed_container(reference.clone())]);
         provisioner.reconcile(&with_container).unwrap();
 
@@ -1106,7 +1107,7 @@ mod tests {
     fn credentialed_provisioning_fails_closed_on_missing_scope_or_wrong_owner() {
         let root = of_securefs::ShortRoot::new("of-cprov-regbad").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
-        let reference = format!("ghcr.io/vibeploy/of-containers/worker/app@{}", digest('a'));
+        let reference = format!("ghcr.io/example/of-containers/worker/app@{}", digest('a'));
         let input = desired(vec![credentialed_container(reference)]);
         let missing = ContainerProvisioner::new(root.path().join("d1"), root.path().join("s1"))
             .with_registry_credential_distribution(artifact.clone(), root.path().join("r1"))
@@ -1126,7 +1127,7 @@ mod tests {
         assert!(report.rejected.contains_key("tenant:alpha"));
         assert!(root.path().join("d2").read_dir().unwrap().next().is_none());
 
-        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
+        write_registry_artifact_for_tenant(&artifact, "example/of-containers/", "tenant:beta");
         let wrong_owner = ContainerProvisioner::new(root.path().join("d3"), root.path().join("s3"))
             .with_registry_credential_distribution(artifact, root.path().join("r3"))
             .with_deprovision_grace(Duration::ZERO);
@@ -1140,14 +1141,14 @@ mod tests {
     fn unresolvable_credential_rejects_only_the_offending_tenant() {
         let root = of_securefs::ShortRoot::new("of-cprov-tenant-isolation").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
-        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
+        write_registry_artifact_for_tenant(&artifact, "example/of-containers/", "tenant:beta");
         let runtime_dir = root.path().join("registry-runtime");
         let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
             .with_registry_credential_distribution(artifact, runtime_dir.clone())
             .with_deprovision_grace(Duration::ZERO);
 
         let alpha_initial = format!("registry.example/alpha/app@{}", digest('a'));
-        let beta_initial = format!("ghcr.io/vibeploy/of-containers/beta/app@{}", digest('b'));
+        let beta_initial = format!("ghcr.io/example/of-containers/beta/app@{}", digest('b'));
         let initial = desired_for_tenants(vec![
             tenant("tenant:alpha", vec![anonymous_container(alpha_initial)]),
             tenant(
@@ -1178,7 +1179,7 @@ mod tests {
         // prefix. It is refused on its own; alpha still adopts its new digest
         // and beta's previously provisioned descriptor keeps serving.
         let alpha_next = format!("registry.example/alpha/app@{}", digest('c'));
-        let beta_out_of_scope = format!("ghcr.io/vibeploy/other/beta/app@{}", digest('d'));
+        let beta_out_of_scope = format!("ghcr.io/example/other/beta/app@{}", digest('d'));
         let next = desired_for_tenants(vec![
             tenant(
                 "tenant:alpha",
@@ -1211,7 +1212,7 @@ mod tests {
         // A credential reference that is absent from the artifact is the
         // other provenance failure from the signed protocol shape.
         let mut beta_missing = credentialed_container(format!(
-            "ghcr.io/vibeploy/of-containers/beta/app@{}",
+            "ghcr.io/example/of-containers/beta/app@{}",
             digest('e')
         ));
         beta_missing.image_credential_ref = Some("missing-credential".into());
@@ -1245,7 +1246,7 @@ mod tests {
             tenant(
                 "tenant:beta",
                 vec![credentialed_container(format!(
-                    "ghcr.io/vibeploy/of-containers/beta/app@{}",
+                    "ghcr.io/example/of-containers/beta/app@{}",
                     digest('b')
                 ))],
             ),
@@ -1271,7 +1272,7 @@ mod tests {
 
     #[test]
     fn digest_extraction_rejects_mixed_credential_authority() {
-        let reference = format!("ghcr.io/vibeploy/of-containers/worker/app@{}", digest('a'));
+        let reference = format!("ghcr.io/example/of-containers/worker/app@{}", digest('a'));
         let mut anonymous = credentialed_container(reference.clone());
         anonymous.image_credential_ref = None;
         let input = desired(vec![credentialed_container(reference), anonymous]);

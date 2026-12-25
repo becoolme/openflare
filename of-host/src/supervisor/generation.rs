@@ -31,6 +31,11 @@ pub(super) struct PendingLaunch {
     /// after the pid is actually reaped — merely aborting the task
     /// only *schedules* the kill.
     pub(super) child_pid: Arc<AtomicU32>,
+    /// #1355: local databases this attempt kept on `quick_check` alone
+    /// because `integrity_check` ran out of budget. Started only once
+    /// the generation installs, so the background re-check never
+    /// competes with startup or a launch that might still fail.
+    pub(super) integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
 }
 
 /// #409: an aborted pending/prewarm attempt whose child may still be
@@ -56,6 +61,21 @@ pub(super) struct DyingPending {
     pub(super) retire_dir: bool,
     /// When the abort landed — anchors the bounded reap wait.
     pub(super) aborted_at: Instant,
+}
+
+/// Issue #1356: a launch attempt that finished its DO placement and
+/// restore work after releasing the host-wide launch permit, and is
+/// waiting for a fresh permit before spawning the process. Keeping
+/// the post-placement spec here means the restore is never repeated
+/// while queued, and the held DO leases stay in `pending_do_leases`.
+pub(super) struct PreparedLaunch {
+    /// The attempt spec (post-exclusion / pre-degradation).
+    pub(super) desired: Box<TenantLaunchSpec>,
+    /// Rebuilt generation when DO classes were left out of this launch.
+    pub(super) degraded_spec: Option<Box<TenantLaunchSpec>>,
+    /// #1355: quick_check-only databases to re-check in the background
+    /// once this attempt installs.
+    pub(super) integrity_rechecks: Vec<(crate::do_placement::PlacementScope, Vec<String>)>,
 }
 
 /// MIG-9: an off-actor `workerd test` preflight in flight. `attempt`

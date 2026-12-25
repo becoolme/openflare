@@ -49,6 +49,36 @@ impl Actor {
             .any(|s| Self::spec_declares_class(s, worker_id, key))
     }
 
+    /// Issue #1373: drop queued object-store purges for class keys that
+    /// the desired or serving spec currently declares. A class key can
+    /// be declared again while its previous tombstone's ledger entry is
+    /// still pending; draining that entry would delete the new
+    /// incarnation's snapshots/WAL under the shared `do/{class_key}/`
+    /// prefix. Called on spec apply, actor start, and deletions so the
+    /// ledger never holds a purge for a live class.
+    pub(in crate::supervisor) fn cancel_declared_purges(&self) {
+        let Some(purge) = &self.deps.purge else {
+            return;
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        for spec in self.keep_specs().into_iter().flatten() {
+            if let Some(d) = &spec.do_storage {
+                for list in d.worker_classes.values() {
+                    keys.extend(list.iter().cloned());
+                }
+            }
+        }
+        for key in keys {
+            if purge.cancel(&key) {
+                tracing::info!(
+                    tenant = %self.tenant_id,
+                    class = %key,
+                    "cancelled queued DO object purge — class declared again"
+                );
+            }
+        }
+    }
+
     fn declared_classes(&self, worker_id: &str) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         for spec in self.keep_specs().into_iter().flatten() {
@@ -174,6 +204,7 @@ impl Actor {
     /// semantics (a later revision dropping an entry must not
     /// resurrect already-confirmed-deleted state).
     pub(in crate::supervisor) fn on_deletions(&mut self, list: Vec<DoDeletion>) {
+        self.cancel_declared_purges();
         for d in list {
             match &d.class_key {
                 Some(key) => {
@@ -313,6 +344,9 @@ impl Actor {
         Self::record_presence(&mut self.do_presence_rev, &spec);
         self.desired_spec = Some(Box::new(spec));
         self.prune_superseded_deletions();
+        // Issue #1373: a class declared again must not be destroyed by
+        // a purge queued for its previous incarnation's tombstone.
+        self.cancel_declared_purges();
         // Scale-to-zero: a redeploy cancels a hibernation in progress
         // (the Ready logic below then switches normally) and re-arms
         // the idle evaluation — structural blocks are per-content.

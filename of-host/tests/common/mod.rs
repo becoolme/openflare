@@ -441,6 +441,7 @@ pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
             outbound_connections: 0,
         },
         traffic_split: Vec::new(),
+        placement_generation: 0,
     }
 }
 

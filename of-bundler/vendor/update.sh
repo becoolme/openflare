@@ -41,15 +41,27 @@ copy() { # <pkgdir> <dest> <subdirs...>
   local from="$1" to="$2"; shift 2
   mkdir -p "$to"
   cp "$from/package.json" "$to/"
-  for f in LICENSE LICENSE.md; do [[ -f "$from/$f" ]] && cp "$from/$f" "$to/"; done
+  for f in LICENSE LICENSE.md LICENSE-MIT LICENSE-APACHE; do
+    [[ -f "$from/$f" ]] && cp "$from/$f" "$to/"
+  done
   for sub in "$@"; do
     (cd "$from" && find "$sub" -type f \( -name '*.mjs' -o -name '*.cjs' -o -name package.json \) ! -name '*.d.*' -print0) \
       | (cd "$from" && xargs -0 -I{} sh -c 'mkdir -p "$1/$(dirname "{}")" && cp "{}" "$1/{}"' _ "$to")
   done
 }
 
+# @cloudflare/unenv-preset's npm tarball ships no LICENSE file even though its
+# package.json declares `MIT OR Apache-2.0`; keep the checked-in copy across
+# refreshes instead of deleting it with the rest of $out.
+if [[ -f "$out/@cloudflare/unenv-preset/LICENSE" ]]; then
+  cp "$out/@cloudflare/unenv-preset/LICENSE" "$tmp/unenv-preset-LICENSE"
+fi
+
 rm -rf "$out"
 copy "$(fetch unenv $UNENV)" "$out/unenv" dist/runtime lib
 copy "$(fetch @cloudflare/unenv-preset $PRESET)" "$out/@cloudflare/unenv-preset" dist/runtime
 copy "$(fetch pathe $PATHE)" "$out/pathe" dist
+if [[ ! -f "$out/@cloudflare/unenv-preset/LICENSE" && -f "$tmp/unenv-preset-LICENSE" ]]; then
+  cp "$tmp/unenv-preset-LICENSE" "$out/@cloudflare/unenv-preset/LICENSE"
+fi
 echo "vendored unenv $UNENV, @cloudflare/unenv-preset $PRESET, pathe $PATHE into $out"

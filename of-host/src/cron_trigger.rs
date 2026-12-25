@@ -39,12 +39,16 @@ use axum::Router;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Bounded idempotency-key dedupe set (insertion-order eviction).
 const MAX_DEDUPE_KEYS: usize = 4096;
+/// Bound on remembered per-schedule epoch fences (insertion-order eviction,
+/// like the dedupe set) so trigger bodies cannot grow host memory without
+/// limit.
+const MAX_EPOCH_FENCES: usize = 16_384;
 /// Upper bound for the trigger body — larger is a protocol violation.
 const MAX_TRIGGER_BODY: usize = 4 * 1024;
 /// Upstream (facade socket) timeout for the scheduled call — ~CF's
@@ -100,16 +104,55 @@ impl CronDedupe {
     }
 }
 
+/// Per-schedule fence identity: `(tenant, worker, schedule)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EpochFenceKey {
+    pub tenant_id: String,
+    pub worker_id: String,
+    pub schedule_id: String,
+}
+
+/// Bounded map of the highest accepted lease epoch per
+/// `(tenant, worker, schedule)`.
+#[derive(Default)]
+struct EpochFences {
+    max: HashMap<EpochFenceKey, u64>,
+    order: VecDeque<EpochFenceKey>,
+}
+
+impl EpochFences {
+    fn get(&self, key: &EpochFenceKey) -> u64 {
+        self.max.get(key).copied().unwrap_or(0)
+    }
+
+    fn record(&mut self, key: EpochFenceKey, epoch: u64) {
+        if let Some(slot) = self.max.get_mut(&key) {
+            *slot = epoch;
+            return;
+        }
+        while self.max.len() >= MAX_EPOCH_FENCES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.max.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.max.insert(key, epoch);
+    }
+}
+
 /// Shared handler state.
 pub struct CronTriggerState {
     /// Tenant registry (worker → endpoint lookup).
     pub registry: Arc<TenantRegistry>,
     /// Dedupe LRU.
     pub dedupe: CronDedupe,
-    /// Highest accepted lease epoch — a delayed trigger from a
-    /// partitioned ex-leader carries a smaller epoch and is rejected.
-    /// Monotonic: once `n` lands, epochs `< n` never serve again.
-    pub max_epoch: std::sync::atomic::AtomicU64,
+    /// Highest accepted lease epoch per `(tenant, worker, schedule)` —
+    /// a delayed trigger from a partitioned ex-leader carries a smaller
+    /// epoch and is rejected. Monotonic per schedule so independent
+    /// per-worker-schedule leases (the object-store lease) can advance
+    /// their own epochs without fencing each other.
+    max_epochs: Mutex<EpochFences>,
     /// CR1-r2: bound on a single request's fence advance (see
     /// [`DEFAULT_MAX_EPOCH_JUMP`]). Stored on state so tests can
     /// construct a router with a small bound.
@@ -145,7 +188,7 @@ fn router_inner(
     let state = Arc::new(CronTriggerState {
         registry,
         dedupe: CronDedupe::default(),
-        max_epoch: std::sync::atomic::AtomicU64::new(0),
+        max_epochs: Mutex::new(EpochFences::default()),
         max_epoch_jump,
         hold,
     });
@@ -241,32 +284,41 @@ async fn trigger(
             "idempotency key does not match the trigger identity",
         );
     }
-    // CR1-r2: bound a single request's fence advance BEFORE the
-    // stale check — a claimed epoch further than `max_epoch_jump`
-    // above the current fence is rejected and does NOT move the
-    // fence (poison cannot ratchet in one shot). The baseline
-    // (fence == 0) is exempt: a fresh host cannot distinguish a
-    // legitimate `leaseTransitions` value from poison.
-    let fence_now = state.max_epoch.load(std::sync::atomic::Ordering::SeqCst);
-    if fence_now != 0 && body.lease_epoch > fence_now.saturating_add(state.max_epoch_jump) {
-        return err(
-            StatusCode::CONFLICT,
-            "OF_CRON_EPOCH_JUMP",
-            "lease epoch exceeds the bounded fence advance",
-        );
-    }
-    // B9 fencing: reject triggers dispatched under a stale lease epoch.
-    // fetch_max so a tie is still accepted (same leader re-sending).
-    if state
-        .max_epoch
-        .fetch_max(body.lease_epoch, std::sync::atomic::Ordering::SeqCst)
-        > body.lease_epoch
+    let fence_key = EpochFenceKey {
+        tenant_id: body.tenant_id.clone(),
+        worker_id: body.worker_id.clone(),
+        schedule_id: body.schedule_id.clone(),
+    };
     {
-        return err(
-            StatusCode::CONFLICT,
-            "OF_CRON_STALE_EPOCH",
-            "trigger carries a lease epoch older than the fence",
-        );
+        let mut epochs = state.max_epochs.lock().unwrap_or_else(|e| e.into_inner());
+        let fence_now = epochs.get(&fence_key);
+        // CR1-r2: bound a single request's fence advance BEFORE the
+        // stale check — a claimed epoch further than `max_epoch_jump`
+        // above the current fence is rejected and does NOT move the
+        // fence (poison cannot ratchet in one shot). The baseline
+        // (fence == 0) is exempt: a fresh host cannot distinguish a
+        // legitimate `leaseTransitions` value from poison.
+        if fence_now != 0 && body.lease_epoch > fence_now.saturating_add(state.max_epoch_jump) {
+            return err(
+                StatusCode::CONFLICT,
+                "OF_CRON_EPOCH_JUMP",
+                "lease epoch exceeds the bounded fence advance",
+            );
+        }
+        // B9 fencing: reject triggers dispatched under a stale lease epoch.
+        // A tie is still accepted (same leader re-sending). The fence is
+        // per schedule so independent schedule leases do not fence each
+        // other.
+        if body.lease_epoch < fence_now {
+            return err(
+                StatusCode::CONFLICT,
+                "OF_CRON_STALE_EPOCH",
+                "trigger carries a lease epoch older than the fence",
+            );
+        }
+        if body.lease_epoch > fence_now {
+            epochs.record(fence_key, body.lease_epoch);
+        }
     }
     // Worker lookup + readiness gate — a not-yet-serving generation
     // must never receive scheduled events.
@@ -537,5 +589,36 @@ async fn trigger(
                 "worker did not accept the scheduled event",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(schedule: &str) -> EpochFenceKey {
+        EpochFenceKey {
+            tenant_id: "t".into(),
+            worker_id: "w".into(),
+            schedule_id: schedule.into(),
+        }
+    }
+
+    #[test]
+    fn epoch_fences_are_bounded_and_evict_oldest() {
+        let mut fences = EpochFences::default();
+        for i in 0..MAX_EPOCH_FENCES {
+            fences.record(key(&format!("s{i}")), 1);
+        }
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        fences.record(key("s-new"), 2);
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        assert_eq!(fences.get(&key("s0")), 0);
+        assert_eq!(fences.get(&key("s-new")), 2);
+        // Updating an existing key keeps its place and does not evict.
+        fences.record(key("s1"), 5);
+        assert_eq!(fences.max.len(), MAX_EPOCH_FENCES);
+        assert_eq!(fences.get(&key("s1")), 5);
+        assert_eq!(fences.get(&key("s2")), 1);
     }
 }

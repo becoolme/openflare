@@ -33,6 +33,8 @@ mod pre_deploy;
 use local_check::classify_local;
 #[cfg(test)]
 pub(crate) use local_check::local_restore_state;
+pub(crate) use local_check::spawn_recheck as spawn_integrity_recheck;
+pub use local_check::DEFAULT_LOCAL_SCAN_BUDGET;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 
 #[derive(Debug)]
@@ -234,12 +236,13 @@ pub(crate) fn upload_staged_files(
 ///
 /// A sha256 mismatch alone is never evidence of damage.
 ///
-/// All content scans (whole-file sha256 comparisons, `PRAGMA quick_check`
-/// and `PRAGMA integrity_check`) share one 5-second budget; a sha scan
-/// or `quick_check` that exceeds it returns [`DoSnapOp::LocalScanTimeout`]
-/// with the local dir untouched so a degradable class is left out of the
-/// launch instead of holding it. Only an `integrity_check` cutoff after
-/// a finished quick check keeps the local data.
+/// `PRAGMA integrity_check` gets a 5-second budget per class; a cutoff
+/// after a finished quick check keeps the local data. The whole-file
+/// sha256 comparisons and `PRAGMA quick_check` run to the end here. The
+/// switch pipeline bounds them only for a class it may leave out of the
+/// launch (`PipeCfg::local_scan_budget`, see
+/// `restore_snapshot_with_deadline_reporting`); a scan past that bound
+/// returns [`DoSnapOp::LocalScanTimeout`] with the local dir untouched.
 ///
 /// Stages into `<class_dir>.restore-tmp`, verifies sha256 + size +
 /// `PRAGMA integrity_check`, then atomically places it. The stage is
@@ -276,6 +279,17 @@ pub fn restore_snapshot(
     restore_snapshot_with_deadline(store, snap, scope, allow_replace, false, pre_place, None)
 }
 
+/// Result of a snapshot restore attempt. `restored` matches the bool
+/// the public wrapper returns: whether this attempt replaced or placed
+/// the local dir from the snapshot. `unfinished_integrity` lists local
+/// databases kept on `quick_check` alone (the dir was kept unchanged);
+/// the caller schedules the full check after launch (#1355).
+#[derive(Debug, Default)]
+pub(crate) struct RestoreOutcome {
+    pub(crate) restored: bool,
+    pub(crate) unfinished_integrity: Vec<String>,
+}
+
 /// [`restore_snapshot`] with a total deadline for the download
 /// stage: checked between files and again before verify/place, so
 /// a store degraded to a slow trickle aborts the restore at the
@@ -300,6 +314,36 @@ pub fn restore_snapshot_with_deadline(
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
     deadline: Option<std::time::Instant>,
 ) -> Result<bool, DoSnapOp> {
+    restore_snapshot_with_deadline_reporting(
+        store,
+        snap,
+        scope,
+        allow_replace,
+        clean_handoff,
+        pre_place,
+        deadline,
+        None,
+    )
+    .map(|o| o.restored)
+}
+
+/// [`restore_snapshot_with_deadline`], reporting what the restore did.
+/// `local_scan_budget` bounds the local dir's sha256 comparisons and
+/// `PRAGMA quick_check` (`None`: they run to the end); past it the call
+/// returns [`DoSnapOp::LocalScanTimeout`] with the local dir untouched.
+/// Only a launch that can leave the class out passes a bound: elsewhere
+/// a timeout would fail the class on every retry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_snapshot_with_deadline_reporting(
+    store: &Arc<dyn ObjectStore>,
+    snap: &SnapRef,
+    scope: &PlacementScope,
+    allow_replace: bool,
+    clean_handoff: bool,
+    pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
+    deadline: Option<std::time::Instant>,
+    local_scan_budget: Option<std::time::Duration>,
+) -> Result<RestoreOutcome, DoSnapOp> {
     let local_nonempty = scope.class_dir.exists()
         && std::fs::read_dir(&scope.class_dir)
             .map(|mut d| d.next().is_some())
@@ -323,7 +367,7 @@ pub fn restore_snapshot_with_deadline(
                 &[("tenant", &scope.tenant)],
                 1.0,
             );
-            return Ok(false);
+            return Ok(RestoreOutcome::default());
         }
         tracing::warn!(
             tenant = %scope.tenant,
@@ -331,12 +375,12 @@ pub fn restore_snapshot_with_deadline(
             "do local dir failed the quick check after a clean switch; verifying its content"
         );
     }
-    // Scanning the databases' content is bounded: a cold multi-GB class
-    // must not hold the switch open on the success path either. A
-    // timed-out scan leaves the dir untouched and fails the restore so
-    // the class stays out of the launch.
+    // With a scan budget, scanning the databases' content is bounded: a
+    // cold multi-GB class must not hold the switch open on the success
+    // path either. A timed-out scan leaves the dir untouched and fails
+    // the restore so the class stays out of the launch.
     if local_nonempty {
-        let (state, unfinished) = match classify_local(&scope.class_dir, &meta) {
+        let (state, unfinished) = match classify_local(&scope.class_dir, &meta, local_scan_budget) {
             Ok(v) => v,
             Err(e) => {
                 crate::metrics::registry().inc(
@@ -347,7 +391,7 @@ pub fn restore_snapshot_with_deadline(
                 tracing::warn!(
                     tenant = %scope.tenant,
                     class_key = %scope.class_key,
-                    budget_ms = local_check::LOCAL_INTEGRITY_BUDGET.as_millis() as u64,
+                    budget_ms = local_scan_budget.map_or(0, |b| b.as_millis() as u64),
                     %e,
                     "do local dir scan exceeded its budget; local dir kept unverified and class not launched"
                 );
@@ -358,14 +402,14 @@ pub fn restore_snapshot_with_deadline(
         match state {
             LocalDirState::Intact => {
                 if !allow_replace {
-                    return Ok(false); // already the snapshot product — nothing to restore
+                    return Ok(RestoreOutcome::default()); // already the snapshot product — nothing to restore
                 }
                 // Byte-identical replacement is harmless and preserves the
                 // restore-product/replay contract for a genuinely stale dir.
             }
             LocalDirState::Live => {
                 if !allow_replace {
-                    return Ok(false); // local data wins — nothing to restore
+                    return Ok(RestoreOutcome::default()); // local data wins — nothing to restore
                 }
                 tracing::error!(
                     tenant = %scope.tenant,
@@ -394,7 +438,10 @@ pub fn restore_snapshot_with_deadline(
                         changed = %changed.join(","),
                         "do local dir is newer than the committed snapshot; keeping local data"
                     );
-                    return Ok(false);
+                    return Ok(RestoreOutcome {
+                        restored: false,
+                        unfinished_integrity: unfinished,
+                    });
                 }
                 // A stale epoch marker is only a hint about provenance,
                 // never proof that the bytes on disk are the stale copy.
@@ -450,7 +497,10 @@ pub fn restore_snapshot_with_deadline(
     // The stage is a scratch copy — `place_verified` copies out of it
     // — so it never outlives the attempt, success or failure.
     let _ = std::fs::remove_dir_all(&stage);
-    res
+    res.map(|restored| RestoreOutcome {
+        restored,
+        unfinished_integrity: Vec::new(),
+    })
 }
 
 /// Backup rotation policy per class. Count is the primary bound; the

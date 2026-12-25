@@ -56,6 +56,27 @@ groups:
         annotations:
           summary: A tenant serves with DO classes left out after their launch failed
           runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoRestoreIntegrityUnfinished
+        expr: increase(of_host_do_restore_integrity_unfinished_total[15m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Local DO restore kept data on quick_check because integrity_check ran out of budget
+          runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoRestoreIntegrityDamaged
+        expr: increase(of_host_do_restore_integrity_recheck_total{outcome="damaged"}[15m]) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Background integrity_check found damage in a local DO database kept on quick_check
+          runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoSnapshotIntegrityUnfinished
+        expr: increase(of_host_do_snapshot_check_unfinished_total[15m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: DO snapshot was committed after integrity_check ran out of budget
+          runbook: docs/runtime-alerts.md
 
   - name: openflare-scale-to-zero
     rules:

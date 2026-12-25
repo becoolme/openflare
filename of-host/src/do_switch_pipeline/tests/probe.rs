@@ -115,3 +115,91 @@ fn probe_refuses_a_busy_scope() {
         .all(|o| matches!(o.result, Err(PipeFail::ScopeBusy))));
     assert_eq!(p.acquires.load(AOrd::SeqCst), 0);
 }
+
+/// A cancelled probe stops before acquiring any lease and releases
+/// every scope lock when it returns.
+#[test]
+fn cancelled_probe_takes_no_lease() {
+    let p = SpyPlacement::new(Duration::ZERO);
+    let dir = pipe_dir("probe-cancel");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let out = probe_with_cancel(
+        &mk_deps(&p, &dir, cfg(2)),
+        &inputs(2, Carry::None),
+        Some(cancel),
+    );
+    assert!(out.iter().all(|o| o.result.is_err()));
+    assert_eq!(p.acquires.load(AOrd::SeqCst), 0);
+    // The scopes are free again for a real launch.
+    let out = probe(&mk_deps(&p, &dir, cfg(2)), &inputs(2, Carry::None));
+    assert!(out.iter().all(|o| o.result.is_ok()));
+}
+
+/// #1352 review: the local scan budget holds only the launch. A class
+/// whose scan timed out there (left out, dir untouched) passes the
+/// background probe under the same config, because the probe scans
+/// without the budget; a class that cannot be left out scans to the
+/// end at launch too.
+#[test]
+fn class_that_timed_out_at_launch_passes_the_probe() {
+    let fx = launched_fixture("probe-scan-budget");
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    let budgeted = PipeCfg {
+        local_scan_budget: Some(Duration::ZERO),
+        ..cfg(4)
+    };
+    let out = run_degrading(
+        &b1_deps(&fx, budgeted),
+        &one(&fx, Carry::None),
+        &[true],
+        &mut |_| true,
+    );
+    match &out[0].result {
+        Err(PipeFail::Restore(msg)) => {
+            assert!(msg.contains("local scan deadline"), "{msg}")
+        }
+        other => panic!("launch scan must time out: {other:?}"),
+    }
+    assert!(backup_dirs(&fx).is_empty(), "timed-out scan keeps the dir");
+    assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+    let held: Vec<DoLeaseEntry> = out
+        .iter()
+        .filter_map(|o| {
+            o.acquired.as_ref().map(|l| DoLeaseEntry {
+                scope: o.scope.clone(),
+                epoch: l.epoch,
+                expires_at_ms: l.expires_at_ms,
+            })
+        })
+        .collect();
+    release_all(&fx.placement, "t", &held, 4);
+
+    let probed = probe(&b1_deps(&fx, budgeted), &one(&fx, Carry::None));
+    assert!(
+        matches!(probed[0].result, Ok(Some(_))),
+        "probe scans without the launch budget: {:?}",
+        probed[0].result
+    );
+    assert!(backup_dirs(&fx).is_empty(), "healthy newer dir kept");
+    assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+}
+
+/// A class the launch cannot leave out ignores the scan budget: a
+/// timeout would only fail it closed on every retry.
+#[test]
+fn non_degradable_class_scans_without_the_budget() {
+    let fx = launched_fixture("scan-budget-critical");
+    let budgeted = PipeCfg {
+        local_scan_budget: Some(Duration::ZERO),
+        ..cfg(4)
+    };
+    let out = run_degrading(
+        &b1_deps(&fx, budgeted),
+        &one(&fx, Carry::None),
+        &[false],
+        &mut |_| true,
+    );
+    assert!(out[0].result.is_ok(), "{:?}", out[0].result);
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+}

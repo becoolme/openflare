@@ -57,6 +57,7 @@ pub mod config;
 pub mod container_provision;
 pub mod container_registry;
 pub mod control;
+pub mod control_auth;
 pub mod cron_trigger;
 pub mod desired;
 pub mod do_alarm;

@@ -454,6 +454,14 @@ pub struct AckCapabilities {
     /// Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub do_export: bool,
+    /// Fingerprint of the cell's shared external storage domain (S3-backed
+    /// `[objstore]` plus external `[storage_purge.kvrocks]`). Two cells that
+    /// report the same value share stateful-worker storage and may take over
+    /// each other's durable objects. Omitted for local storage or when either
+    /// shared backend is absent; the value is a hash, never endpoints or
+    /// credentials in clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_domain: Option<String>,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

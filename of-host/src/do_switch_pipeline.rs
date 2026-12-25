@@ -60,7 +60,7 @@ use of_objstore::ObjectStore;
 mod budget;
 use budget::{budget_gate, refresh_due_leases, Abort};
 mod probe;
-pub use probe::{probe, ProbeOutcome, ProbeProof};
+pub use probe::{probe, probe_with_cancel, ProbeOutcome, ProbeProof};
 
 /// Hard ceiling on the fan-out regardless of configured value — the
 /// pool is OS threads doing blocking store calls; unbounded fan-out
@@ -96,6 +96,15 @@ pub struct PipeCfg {
     /// completes. Wider than `op_timeout`: snapshot pulls
     /// legitimately outlive a placement round trip.
     pub restore_timeout: Duration,
+    /// Bound on the local class dir's content scan (whole-file sha256
+    /// comparisons and `PRAGMA quick_check`) during a launch or switch.
+    /// Applied only to classes the launch may leave out of a degraded
+    /// generation: a timed-out scan fails that class with its local dir
+    /// untouched instead of holding the switch open. Classes that must
+    /// launch (fail closed) and the background probe for a left-out
+    /// class scan without it — a large class that timed out here still
+    /// comes back through the probe. `None` disables the bound.
+    pub local_scan_budget: Option<Duration>,
 }
 
 impl Default for PipeCfg {
@@ -105,6 +114,7 @@ impl Default for PipeCfg {
             op_timeout: Duration::from_secs(10),
             total_budget: Duration::from_secs(30),
             restore_timeout: Duration::from_secs(120),
+            local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
         }
     }
 }
@@ -240,6 +250,7 @@ pub struct PipeOutcome {
     /// the next checkpoint and are captured by the new tail's
     /// immediate first baseline — no drain needed).
     pub stale_tail_epoch: Option<u64>,
+    pub unfinished_integrity: Vec<String>,
     pub result: Result<PipeOk, PipeFail>,
 }
 
@@ -365,6 +376,7 @@ struct Phase1Out {
     /// the value a refused claim set must be rolled back to. `None`
     /// when no record was read (nothing to restore).
     writer_epoch_before_claim: Option<u64>,
+    unfinished_integrity: Vec<String>,
     result: Result<(), PipeFail>,
 }
 
@@ -375,6 +387,7 @@ impl Phase1Out {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Err(f),
         }
     }
@@ -433,11 +446,15 @@ fn consume_clean_exit_proof(
 /// release set (otherwise the lease would vanish with the poisoned
 /// stack frame — and a carried lease taken from `carried_map` would
 /// live in NO list at all).
+///
+/// `scan_budget` bounds the local dir's content scan during restore
+/// (see [`PipeCfg::local_scan_budget`]); `None` runs it to the end.
 fn phase_one(
     deps: &PipeDeps<'_>,
     input: &PipeIn,
     abort: &Abort,
     lease_slot: &Mutex<Option<PlacementLease>>,
+    scan_budget: Option<Duration>,
 ) -> Phase1Out {
     let scope = &input.scope;
     let tenant = deps.tenant;
@@ -464,6 +481,7 @@ fn phase_one(
         carried: false,
         stale_tail_epoch: None,
         writer_epoch_before_claim: None,
+        unfinished_integrity: Vec::new(),
         result: Ok(()),
     };
     match acq {
@@ -833,7 +851,7 @@ fn phase_one(
             // this cannot reintroduce the #448 local-wins loop.
             let restore_deadline = unit_t0.checked_add(deps.cfg.restore_timeout);
             let (res, _el) = timed(tenant, "restore_read", || {
-                crate::do_snapshot::restore_snapshot_with_deadline(
+                crate::do_snapshot::restore_snapshot_with_deadline_reporting(
                     snap.store,
                     &r,
                     scope,
@@ -843,10 +861,13 @@ fn phase_one(
                         .is_some()
                         .then_some(&pre_place as &dyn Fn() -> std::io::Result<()>),
                     restore_deadline,
+                    scan_budget,
                 )
             });
             match res {
-                Ok(restored) => {
+                Ok(outcome) => {
+                    out.unfinished_integrity = outcome.unfinished_integrity;
+                    let restored = outcome.restored;
                     // #413-r4 (B3): the dir is a restore product NOW —
                     // record the current lease epoch beside it BEFORE
                     // the replay mutates it. The late marker write at
@@ -1364,14 +1385,19 @@ fn phase_two(deps: &PipeDeps<'_>, input: &PipeIn, p1: &Phase1Out, abort: &Abort)
     }
 }
 
-fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1Out {
+fn phase_one_guard(
+    deps: &PipeDeps<'_>,
+    input: &PipeIn,
+    abort: &Abort,
+    scan_budget: Option<Duration>,
+) -> Phase1Out {
     // B2: the lease slot lives OUTSIDE the unwind boundary — the
     // moment `phase_one` takes a lease it drops a copy here, so a
     // panic mid-phase cannot strand it (the poisoned stack frame
     // dies, the slot survives, `release_all` still fences it).
     let slot: Mutex<Option<PlacementLease>> = Mutex::new(None);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        phase_one(deps, input, abort, &slot)
+        phase_one(deps, input, abort, &slot, scan_budget)
     })) {
         Ok(mut o) => {
             // Belt & braces: if a store path ever set the slot without
@@ -1401,6 +1427,7 @@ fn phase_one_guard(deps: &PipeDeps<'_>, input: &PipeIn, abort: &Abort) -> Phase1
                 carried,
                 stale_tail_epoch,
                 writer_epoch_before_claim: None,
+                unfinished_integrity: Vec::new(),
                 result: Err(PipeFail::Restore("pipeline panic".into())),
             }
         }
@@ -1659,6 +1686,7 @@ pub fn run_degrading(
                 acquired: None,
                 carried: false,
                 stale_tail_epoch: None,
+                unfinished_integrity: Vec::new(),
                 result: Err(PipeFail::ScopeBusy),
             })
             .collect();
@@ -1673,10 +1701,18 @@ pub fn run_degrading(
     let abort = Abort::new();
     let may_degrade = |i: usize| degradable.get(i).copied().unwrap_or(false);
     let mut p1: Vec<Phase1Out> = fan_out(n, k, |i| {
+        // Only a class that can be left out gets the local scan bound:
+        // a class that must launch would fail closed on every retry if
+        // its scan cannot finish in time, so it scans to the end.
         if may_degrade(i) {
-            phase_one_guard(deps, &inputs[i], &abort.contained())
+            phase_one_guard(
+                deps,
+                &inputs[i],
+                &abort.contained(),
+                deps.cfg.local_scan_budget,
+            )
         } else {
-            phase_one_guard(deps, &inputs[i], &abort)
+            phase_one_guard(deps, &inputs[i], &abort, None)
         }
     });
     let failed =
@@ -1742,6 +1778,7 @@ pub fn run_degrading(
                 acquired: o1.acquired,
                 carried: o1.carried,
                 stale_tail_epoch: o1.stale_tail_epoch,
+                unfinished_integrity: o1.unfinished_integrity,
                 result,
             }
         })
@@ -1778,16 +1815,13 @@ pub(crate) fn release_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     mod budget;
     mod degrade;
     mod probe;
     mod redeploy;
-
     use crate::do_placement::PlacementScope;
     use std::sync::atomic::Ordering as AOrd;
     use std::time::Duration;
-
     fn scope(worker: &str, key: &str) -> PlacementScope {
         // Unique placeholder dir per call: `run` locks by class_dir
         // (#439), and these tests run in parallel in one process, so
@@ -1803,7 +1837,6 @@ mod tests {
             class_dir: std::path::PathBuf::from(format!("/x-{n}")),
         }
     }
-
     /// Injected-delay + outcome fake: `sleep` per acquire/reaffirm,
     /// per-class_key failure injection, concurrency watermark and
     /// per-op call counters.
@@ -1818,7 +1851,6 @@ mod tests {
         max_inflight: AtomicUsize,
         fail: Mutex<std::collections::BTreeMap<String, &'static str>>,
     }
-
     impl SpyPlacement {
         fn new(sleep: Duration) -> Self {
             Self {
@@ -1941,6 +1973,7 @@ mod tests {
             op_timeout: Duration::from_secs(30),
             total_budget: Duration::from_secs(30),
             restore_timeout: Duration::from_secs(120),
+            local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
         }
     }
 
@@ -2476,6 +2509,7 @@ mod tests {
                 op_timeout: Duration::from_secs(30),
                 total_budget: Duration::from_secs(60),
                 restore_timeout: Duration::from_secs(120),
+                local_scan_budget: Some(crate::do_snapshot::DEFAULT_LOCAL_SCAN_BUDGET),
             },
             t0: Instant::now(),
         };
@@ -4004,6 +4038,7 @@ mod tests {
             carried: false,
             stale_tail_epoch: None,
             writer_epoch_before_claim: None,
+            unfinished_integrity: Vec::new(),
             result: Ok(()),
         };
         let abort = Abort::new();

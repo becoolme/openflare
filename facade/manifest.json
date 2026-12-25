@@ -744,8 +744,8 @@
           "name": "third_party/resvg/index.js",
           "dist": "facade/dist/third_party/resvg/index.js",
           "source": "third_party/resvg/index.js",
-          "sourceSha256": "5bdf291ac0ea0bbe78cdcbfe6a3dcdd23bc77f146ac502022040e133eae0e3f3",
-          "sha256": "5bdf291ac0ea0bbe78cdcbfe6a3dcdd23bc77f146ac502022040e133eae0e3f3"
+          "sourceSha256": "75de3b0862a293aa542bfca8e2f4420a3cb3d3a1a0d73aa38f280645a832e439",
+          "sha256": "75de3b0862a293aa542bfca8e2f4420a3cb3d3a1a0d73aa38f280645a832e439"
         },
         {
           "name": "third_party/resvg/index_bg.wasm",

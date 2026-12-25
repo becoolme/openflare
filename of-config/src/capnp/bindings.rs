@@ -227,7 +227,7 @@ pub(super) fn emit_binding(
                 .durable_object_classes
                 .iter()
                 .any(|c| c.class_name == d.class_name);
-            if crate::do_unavailable::is_unavailable(
+            if let Some(unique_key) = crate::do_unavailable::unavailable_key(
                 input.tenant,
                 &input.params.unavailable_do_classes,
                 do_binding_declaring_worker(input, worker, svc, declares_here, &d.class_name),
@@ -236,6 +236,7 @@ pub(super) fn emit_binding(
                 out.push_str(&crate::do_unavailable::binding_entry(
                     &d.name,
                     &d.class_name,
+                    unique_key,
                 ));
             } else if (svc.is_none() || svc == Some(worker.worker_id.as_str())) && declares_here {
                 out.push_str(&format!(

@@ -11,7 +11,6 @@
 //! a union — the crash window between the vars write and the envelope
 //! write can never leave the published revision pointing at missing
 //! keys.
-
 use crate::{LocalError, WorkerStatus};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -21,7 +20,6 @@ use snapshot_protocol::compute_desired::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-
 pub const STATE_SCHEMA_VERSION: u8 = 2;
 
 /// Hard ceiling for `max_versions_per_worker` — bounds state size.
@@ -306,6 +304,7 @@ fn preview_worker_desired(
             version_id: version.version_id.clone(),
         }),
         traffic_split: Vec::new(),
+        placement_generation: 0,
     }
 }
 impl LocalState {
@@ -756,6 +755,7 @@ impl LocalState {
                 quotas: active.quotas.clone(),
                 preview: None,
                 traffic_split: Vec::new(),
+                placement_generation: 0,
             });
             // PREVIEW: every still-previewable version becomes an extra
             // worker instance of this tenant (same process, own socket,

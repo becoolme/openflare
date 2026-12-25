@@ -212,16 +212,28 @@ still drain normally up to the cap.
 **Checking the local data.** When a class has a committed snapshot, its local
 directory is checked against that snapshot before the new generation launches.
 The full check reads the snapshot files and databases from end to end, so its
-cost grows with the stored data. The whole-file sha256 comparisons and each
-database's `PRAGMA quick_check` (which catches damage to the page structure)
-and `PRAGMA integrity_check` (which also looks up every row in every index) all
-share a 5-second budget per class. When a sha256 comparison or `quick_check`
-runs out of time, the local data is left untouched and the class does not
-launch on an unverified dir; a user Durable Object class is left out of the
-degraded generation and `of_host_do_restore_scan_timeout_total` goes up. When
-`quick_check` finished and only `integrity_check` runs out, the local data is
-kept on the quick check alone and
-`of_host_do_restore_integrity_unfinished_total` goes up. The time a class spends
+cost grows with the stored data. Each file whose size matches the snapshot is
+compared by sha256. Each changed database gets `PRAGMA quick_check`, which
+catches damage to the page structure, and then `PRAGMA integrity_check`, which
+also looks up every row in every index.
+
+During a launch or switch, the sha256 comparisons and `quick_check` of a user
+Durable Object class share a 5-second scan budget per class. A class that runs
+out of it is left out of the degraded generation with its local data untouched,
+and `of_host_do_restore_scan_timeout_total` goes up. The background probe that
+brings a left-out class back runs the same scan without this budget, so a large
+class on a cold page cache comes back once its scan finishes. Classes that must
+start for the tenant to launch at all (Workflow Engine classes) also scan to
+the end, because leaving them out is not possible.
+
+All databases of a class share 5 seconds of `integrity_check`. When that runs
+out after `quick_check` finished, the local data is kept on the quick check
+alone and `of_host_do_restore_integrity_unfinished_total` goes up (alert
+`OpenflareDoRestoreIntegrityUnfinished`). Once the generation installs, a
+background task re-runs the full `integrity_check` without the 5 s limit and
+records its verdict in `of_host_do_restore_integrity_recheck_total{outcome}`;
+a damaged result logs the class and database and alerts as
+`OpenflareDoRestoreIntegrityDamaged`. The time a class spends
 in this check or in a restore does not count against the launch's total budget,
 so one large class cannot make the whole tenant fail to start. `of-host` skips that scan only when the
 previous generation was the last writer of the directory, stopped on request
@@ -310,6 +322,44 @@ Sizing guidance:
 - Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
   fast failure over latency.
 
+## Degraded class launches
+
+When a user Durable Object class fails placement, handoff, restore or its
+local integrity check at launch, `of-host` can leave just that class out and
+launch the rest of the tenant (Workflow Engine classes always fail closed).
+The left-out class is omitted from its worker's `durableObjectNamespaces`, so
+workerd never opens its storage directory, and every binding that targets it
+becomes a stand-in namespace over the internal `openflare:do-unavailable`
+module.
+
+The stand-in keeps the namespace id API usable and derives ids exactly like
+the real namespace: `idFromName(name)` is deterministic, `newUniqueId()`
+returns a valid id for the same namespace key, and `idFromString()` and
+`equals()` round-trip. An id persisted while the class is degraded therefore
+still names the same object after recovery. Every call on a stub rejects with
+a retryable error carrying `code = "do_class_unavailable"` and
+`retryable = true`.
+
+If that error escapes a worker's `fetch` handler without being caught, the
+runtime returns `503` with `Retry-After: 1`, `content-type: application/json`,
+and body `{"error":{"code":"do_class_unavailable","message":"..."}}`. This
+mapping covers object default exports, `WorkerEntrypoint` classes and
+service-worker `fetch` listeners; tenant code that catches the error can still
+choose its own response. Errors raised outside a worker fetch handler (alarms,
+`scheduled` or `queue` handlers, RPC methods, or `waitUntil` work) are not
+converted into an HTTP response.
+
+While the degraded generation serves, a background probe retries the left-out
+classes with exponential backoff (1 minute up to 30 minutes), and a passing
+probe switches back to the full generation. If that full generation fails to
+spawn or become ready, `of-host` restores the last good degraded class set:
+if the old degraded generation never drained it keeps serving, otherwise the
+degraded spec is retried for up to three immediate attempts before the normal
+crash backoff takes over. A
+passing probe that fails to switch back escalates the next probe backoff; the
+backoff resets only after a full generation serves without left-out classes
+for 5 minutes. See `docs/runtime-alerts.md` for the `DoClassDegraded` alert.
+
 ## Pre-deploy snapshots and rollback
 
 Before a deploy that changes the version of a worker with Durable Object
@@ -355,7 +405,8 @@ with an unchanged worker version takes no pre-deploy snapshot.
 ### Restoring a pre-deploy snapshot
 
 The host exposes two authenticated operations on the loopback control listener
-(same trust model as `/v1/do/migrate`):
+(same trust model as `/v1/do/migrate`: the caller sends the host's control
+bearer token, read from `control-token` beside the desired envelope):
 
 `POST /v1/do/pre-deploy-snapshots` lists a class's active pinned pre-deploy
 snapshots:
@@ -470,15 +521,16 @@ serving, but its backup stops advancing until the database is repaired or
 restored, so alert on this counter. A class that is moving to another host
 stays on its source host.
 
-The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. Both run to
-the end here and are a warm, freshly copied file; the quick check takes under a
-second for a 1 GB database. The full check is limited to 60 seconds per
-snapshot, or 5 seconds for the final snapshot of a class that is leaving the
-host, because the class is down then. If the full check runs out of time, the
-snapshot is committed after the quick check alone and
-`of_host_do_snapshot_check_unfinished_total` goes up. Such a snapshot can still
-hold an index that disagrees with its table, which a restore rejects. Periodic
-checks read a private copy and do not block the class.
+The check is `PRAGMA quick_check` plus `PRAGMA integrity_check`. The quick
+check always runs to the end; it takes under a second for a 1 GB database. The
+full check is limited to 60 seconds per snapshot, or 5 seconds for the final
+snapshot of a class that is leaving the host, because the class is down then.
+If the full check runs out of time, the snapshot is committed after the quick
+check alone, `of_host_do_snapshot_check_unfinished_total` goes up, and alert
+`OpenflareDoSnapshotIntegrityUnfinished` fires. Such a snapshot can still hold
+an index that disagrees with its table, which a restore rejects or re-checks in
+the background as above. Periodic checks read a private copy and do not block
+the class.
 
 The durable boundary for a class in the object store is the last
 **committed snapshot**, plus — when `[doWal]` replication is enabled — the

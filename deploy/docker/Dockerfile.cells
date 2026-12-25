@@ -111,6 +111,8 @@ RUN set -eux; \
     groupadd --system --gid "${OF_GID}" of; \
     useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
     install -d -o of -g of -m 0700 /data /tmp
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 
 FROM runtime-base AS cell-controller
 COPY --from=builder /out/cell-controller /usr/local/bin/cell-controller

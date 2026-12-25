@@ -1,0 +1,9 @@
+workerd
+Copyright (c) Cloudflare, Inc.
+
+This distribution ships a modified workerd binary built from the
+`becoolme/workerd` fork at the pin recorded in `deploy/docker/workerd.lock`
+(upstream https://github.com/cloudflare/workerd). The fork is licensed under
+the Apache License, Version 2.0; see LICENSE. Upstream workerd publishes no
+separate NOTICE file, so this NOTICE records the provenance of the pinned
+fork binary that is redistributed in the OpenFlare images and runtime packs.

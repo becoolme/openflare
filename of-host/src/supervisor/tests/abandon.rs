@@ -473,6 +473,7 @@ async fn abort_pending_kills_in_flight_swap_and_retires_dir() {
         prewarm_swap: true,
         cold_workers: Default::default(),
         child_pid: Arc::new(AtomicU32::new(warm_pid)),
+        integrity_rechecks: Vec::new(),
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     actor.abort_pending();
@@ -545,6 +546,7 @@ async fn abort_pending_releases_leases_only_after_child_reaped() {
         prewarm_swap: false,
         cold_workers: Default::default(),
         child_pid: Arc::new(AtomicU32::new(pid)),
+        integrity_rechecks: Vec::new(),
     });
     actor.abort_pending();
     // Same actor turn: the abort is only scheduled — the child

@@ -24,14 +24,39 @@ Rules live in `deploy/alerts/openflare-runtime.yaml`; the drill for D1 is
   Check the pod control listener, the `WakeSourceKind::Alarm` wake metric and
   the class `_cf_ALARM` scan.
 - **DoClassDegraded**: a DO class failed to launch (lease, restore or
-  integrity check) and the tenant now serves without it; requests to that class
-  fail while the rest of the tenant serves. A background probe retries the
+  integrity check) and the tenant now serves without it; calls to that class
+  fail with retryable `do_class_unavailable` (an uncaught call in a fetch
+  handler returns `503` with `Retry-After: 1`) while the rest of the tenant
+  serves. A background probe retries the
   class with backoff (1 min doubling to 30 min) and switches the tenant back to
-  the full generation once it passes. Check the host log for
-  `do degrade probe failed` (stage and error), `/readyz` `degradedDo`, and
-  `of_host_do_degrade_probe_total`. A new deploy of the tenant retries at once.
+  the full generation once it passes. If the class is left out again by the
+  real launch, the backoff is kept and escalated; it resets only after the full
+  generation has served without left-out classes for 5 minutes. Check the host
+  log for `do degrade probe failed` (stage and error) and `do classes left out
+  again after probe recovery` (streak and backoff), `/readyz` `degradedDo`,
+  `of_host_do_degrade_probe_total`, and
+  `of_host_do_degrade_redegrade_streak`. A new deploy of the tenant retries at
+  once.
   The class data stays exportable through `/v1/do/export`, which reads the
   committed snapshot and WAL from object storage.
+- **DoRestoreIntegrityUnfinished**: the 5 s local restore check kept a
+  database on `PRAGMA quick_check` alone because `integrity_check` ran out of
+  budget, so an index that disagrees with its table could still be served.
+  Once the generation installs, a background task re-runs the full
+  `integrity_check` without the 5 s limit. Check
+  `of_host_do_restore_integrity_recheck_total` for its verdict and the host log
+  for `background integrity_check` (class, database, reason).
+- **DoRestoreIntegrityDamaged**: the background re-check proved a local DO
+  database damaged. The class is flagged in the log and the host serves
+  whatever the launch kept; stop writes and restore or export the class
+  through the normal snapshot tooling before it snapshots again.
+- **DoSnapshotIntegrityUnfinished**: a DO snapshot committed after the
+  periodic 60 s (or final 5 s) `integrity_check` budget ran out, on
+  `quick_check` alone. Its page structure is sound, but an index may be
+  inconsistent; a later restore runs the full check again (and the
+  background re-check above if that is also cut off). Check
+  `of_host_do_snapshot_check_unfinished_total` and the host log for
+  `do snapshot integrity check ran out of time`.
 
 ## Scale-to-zero / alarm wake latency
 

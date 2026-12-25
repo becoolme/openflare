@@ -43,9 +43,9 @@ fn render_with(unavailable: &[String]) -> Result<String, ConfigError> {
     render_tenant_config(&input(&tenant, &bs(), &params)).map(|r| r.text)
 }
 
-fn stand_in(name: &str, class: &str) -> String {
+fn stand_in(name: &str, class: &str, unique_key: &str) -> String {
     format!(
-        "(name = \"{name}\", wrapped = (moduleName = \"{}\", innerBindings = [\n            (name = \"className\", text = \"{class}\"),",
+        "(name = \"{name}\", wrapped = (moduleName = \"{}\", innerBindings = [\n            (name = \"className\", text = \"{class}\"),\n            (name = \"uniqueKey\", text = \"{unique_key}\"),",
         do_unavailable::MODULE_NAME
     )
 }
@@ -76,8 +76,14 @@ fn unavailable_class_is_left_out_and_its_bindings_are_stand_ins() {
 
     // Both the cross-worker and the same-worker binding to Shared are
     // stand-ins; neither is a real namespace binding any more.
-    assert!(out.contains(&stand_in("SHARED", "Shared")), "{out}");
-    assert!(out.contains(&stand_in("LOCAL", "Shared")), "{out}");
+    assert!(
+        out.contains(&stand_in("SHARED", "Shared", &"b".repeat(64))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&stand_in("LOCAL", "Shared", &"b".repeat(64))),
+        "{out}"
+    );
     assert!(
         !out.contains("durableObjectNamespace = (className = \"Shared\""),
         "{out}"
@@ -99,6 +105,40 @@ fn unavailable_class_is_left_out_and_its_bindings_are_stand_ins() {
         "{out}"
     );
     assert_eq!(out.matches("extensions = [").count(), 1, "{out}");
+    // The fetch boundary maps uncaught stand-in errors to 503 + Retry-After.
+    assert!(out.contains("status: 503"), "{out}");
+    assert!(out.contains("__doUnavailableResponse"), "{out}");
+    assert!(out.contains("retry-after"), "{out}");
+}
+
+/// A worker whose only DO surface is a binding still gets the entry
+/// wrapper so an uncaught `do_class_unavailable` maps to 503.
+#[test]
+fn binding_only_worker_gets_entry_wrapper_for_503_mapping() {
+    let mut value = serde_json::to_value(tenant()).unwrap();
+    value["workers"][0]["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type": "durableObject",
+            "name": "SHARED",
+            "className": "Shared",
+            "serviceWorkerId": "w-alpha-2"
+        }));
+    value["workers"][1]["durableObjectClasses"] = json!([{
+        "className": "Shared", "uniqueKey": "b".repeat(64), "enableSql": false
+    }]);
+    let tenant: TenantDesired = serde_json::from_value(value).unwrap();
+    let mut params = runtime_params();
+    params.unavailable_do_classes = ["b".repeat(64)].into_iter().collect();
+    let out = render_tenant_config(&input(&tenant, &bs(), &params))
+        .unwrap()
+        .text;
+    assert_eq!(
+        out.matches("(name = \"of-wu-entry.mjs\"").count(),
+        2,
+        "both the declaring worker and the binding-only worker are wrapped: {out}"
+    );
 }
 
 #[test]
@@ -106,9 +146,18 @@ fn every_class_unavailable_still_renders() {
     let out = render_with(&["a".repeat(64), "b".repeat(64)]).unwrap();
     assert!(!out.contains("durableObjectNamespaces = ["), "{out}");
     assert!(!out.contains("durableObjectStorage ="), "{out}");
-    assert!(out.contains(&stand_in("COUNTER", "Counter")), "{out}");
-    assert!(out.contains(&stand_in("SHARED", "Shared")), "{out}");
-    assert!(out.contains(&stand_in("LOCAL", "Shared")), "{out}");
+    assert!(
+        out.contains(&stand_in("COUNTER", "Counter", &"a".repeat(64))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&stand_in("SHARED", "Shared", &"b".repeat(64))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&stand_in("LOCAL", "Shared", &"b".repeat(64))),
+        "{out}"
+    );
 }
 
 /// A key that names no user DO class (a workflow Engine key, a stale

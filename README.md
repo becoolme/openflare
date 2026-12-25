@@ -419,4 +419,9 @@ bit are described in [`docs/quotas.md`](docs/quotas.md).
 
 [MIT](LICENSE). Code under `third_party/open-compute`, `third_party/kitesurf`,
 `facade/dist/kitesurf/` and `facade/kitesurf-public/` keeps its upstream
-Apache-2.0 license (see each `UPSTREAM.md`).
+Apache-2.0 and MPL-2.0 terms (see each `UPSTREAM.md`). Release binaries,
+runtime packs and container images ship the aggregated third-party license
+texts and notices in `THIRD_PARTY_NOTICES`; local image builds at
+`/usr/share/doc/openflare/THIRD_PARTY_NOTICES`. Regenerate the file with
+`python3 scripts/release/generate-third-party-notices.py` after dependency
+changes.

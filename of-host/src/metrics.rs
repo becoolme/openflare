@@ -671,6 +671,10 @@ fn declare_all(r: &Registry) {
         "Background probes of left-out DO classes by outcome (recovered/failed/stale).",
     );
     r.declare_gauge(
+        "of_host_do_degrade_redegrade_streak",
+        "Consecutive recover-to-re-degrade cycles for left-out DO classes since the last stable full generation or new desired.",
+    );
+    r.declare_gauge(
         "of_host_do_lease_remaining_seconds",
         "Smallest remaining lease lifetime across held classes (seconds).",
     );
@@ -700,7 +704,11 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_restore_scan_timeout_total",
-        "Local DO class dirs whose sha256 scan or PRAGMA quick_check did not finish within the 5 s local scan budget before launch; the local dir is left untouched and the class is not launched (a degradable class is left out of the generation).",
+        "Local DO class dirs whose sha256 scan or PRAGMA quick_check did not finish within the local scan budget (5 s by default) during a launch or switch; the local dir is left untouched and the class is left out of the degraded generation. The background probe for a left-out class scans without this budget.",
+    );
+    r.declare_counter(
+        "of_host_do_restore_integrity_recheck_total",
+        "Background full integrity_check re-runs after launch for local DO databases kept on quick_check, by outcome (ok|damaged|unknown).",
     );
     r.declare_counter(
         "of_host_do_restore_scan_skipped_total",
@@ -1277,6 +1285,15 @@ mod tests {
                 "{name} missing/wrong type in /metrics"
             );
         }
+    }
+
+    #[test]
+    fn do_degrade_redegrade_streak_series_is_exported() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_do_degrade_redegrade_streak gauge"),
+            "degrade re-degrade streak gauge missing/wrong type"
+        );
     }
 
     #[test]

@@ -177,6 +177,8 @@ COPY facade/dist /usr/share/of/facade/dist
 # `disk` service payload referenced by the manifest's `diskServices`
 # (facade-relative, canonicalised by params_json_from_manifest).
 COPY facade/kitesurf-public /usr/share/of/facade/kitesurf-public
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 
 USER of
 WORKDIR /data
