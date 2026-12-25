@@ -131,7 +131,11 @@ fn volume_free_bytes(path: &Path) -> Option<u64> {
     } else {
         stat.f_bsize
     };
-    (stat.f_bavail as u64).checked_mul(fragment)
+    // `fsblkcnt_t` is u32 on macOS and u64 on Linux, so the cast is only
+    // redundant on some targets.
+    #[allow(clippy::unnecessary_cast)]
+    let available = stat.f_bavail as u64;
+    available.checked_mul(fragment)
 }
 
 #[cfg(not(unix))]
