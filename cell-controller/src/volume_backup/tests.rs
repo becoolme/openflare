@@ -321,6 +321,7 @@ impl Harness {
             None,
             None,
             None,
+            None,
             seen,
             executed,
             None,

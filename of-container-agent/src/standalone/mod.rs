@@ -29,6 +29,7 @@ pub mod health;
 pub mod inputs;
 pub mod ipam;
 pub mod logs;
+pub mod migration_prepare;
 pub mod model;
 mod mounts;
 pub mod naming;
@@ -270,6 +271,9 @@ async fn serve<F: FirewallApi>(
     if let Err(error) = volume_backup::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "volume backup support marker not written");
     }
+    if let Err(error) = migration_prepare::write_marker(&config.standalone_dir) {
+        tracing::warn!(%error, "container migration prepare support marker not written");
+    }
     // The restore marker means both halves are actually available here: the
     // code path and a readable operator-provisioned identity directory. It is
     // re-synchronized below because either process can start first and because
@@ -291,6 +295,7 @@ async fn serve<F: FirewallApi>(
         runner.tick_backups(Instant::now()).await;
         runner.tick_restores(Instant::now()).await;
         runner.tick_execs(Instant::now()).await;
+        runner.tick_migration_prepares(Instant::now()).await;
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             _ = tokio::time::sleep(interval) => {}

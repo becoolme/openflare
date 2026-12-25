@@ -1,0 +1,16 @@
+{
+  "containerId": "ct_01",
+  "deadlineUnixMs": 1767225600000,
+  "image": "ghcr.io/acme/api:2026.03",
+  "imageCredentialRef": "reg_01",
+  "imageDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "migrationId": "mig_01",
+  "opId": "op_migprep_01",
+  "tenant": "tn_01",
+  "volumes": [
+    {
+      "name": "data",
+      "volumeId": "vol_01"
+    }
+  ]
+}

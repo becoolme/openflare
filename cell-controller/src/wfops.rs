@@ -753,6 +753,7 @@ pub async fn wfops_tick(
     volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
     volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
     container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
+    migration_prepare_exec: Option<&crate::migration_prepare::MigrationPrepareExecutor>,
     do_predeploy_exec: Option<&crate::do_predeploy::DoPreDeployExecutor>,
     do_export_exec: Option<&crate::do_export::DoExportExecutor>,
     seen: &mut crate::execset::SeenSet,
@@ -1018,6 +1019,15 @@ pub async fn wfops_tick(
                         Some(x) => match x.execute(op).await {
                             crate::container_exec::ContainerExecExecution::Terminal(a) => a,
                             crate::container_exec::ContainerExecExecution::Defer => continue,
+                        },
+                        None => continue,
+                    }
+                }
+                k if crate::migration_prepare::is_migration_prepare_kind(k) => {
+                    match migration_prepare_exec {
+                        Some(x) => match x.execute(op).await {
+                            crate::migration_prepare::MigrationPrepareExecution::Terminal(a) => a,
+                            crate::migration_prepare::MigrationPrepareExecution::Defer => continue,
                         },
                         None => continue,
                     }

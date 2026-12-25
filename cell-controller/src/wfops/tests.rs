@@ -130,6 +130,7 @@ async fn ae_query_spawns_outside_the_tick() {
         None,
         None,
         None,
+        None,
         &mut seen,
         &mut executed,
         None,

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+pub(crate) mod migration;
 mod paths;
 mod standalone;
 pub(crate) use paths::{mount_paths_overlap, normalize_mount_path};

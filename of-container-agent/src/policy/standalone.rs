@@ -620,6 +620,15 @@ pub(crate) fn assert_restore_helper_create(
     body: &Value,
     expected: &RestoreHelperCreateExpectation,
 ) -> Result<(), PolicyError> {
+    assert_volume_helper_create(body, expected, RESTORE_HELPER_ROLE, &RESTORE_HELPER_CAP_ADD)
+}
+
+pub(super) fn assert_volume_helper_create(
+    body: &Value,
+    expected: &RestoreHelperCreateExpectation,
+    role: &str,
+    capabilities: &[&str],
+) -> Result<(), PolicyError> {
     let top = body
         .as_object()
         .ok_or_else(|| reject("create body must be an object"))?;
@@ -657,7 +666,7 @@ pub(crate) fn assert_restore_helper_create(
         ("openflare.tenant", expected.tenant.as_str()),
         ("openflare.env", expected.network_id.as_str()),
         ("openflare.container", expected.container.as_str()),
-        ("openflare.role", RESTORE_HELPER_ROLE),
+        ("openflare.role", role),
         ("openflare.volume", expected.volume.as_str()),
         (RESTORE_HELPER_LABEL_OP, expected.op.as_str()),
     ];
@@ -690,11 +699,10 @@ pub(crate) fn assert_restore_helper_create(
     if string_list(host.get("CapDrop").unwrap_or(&Value::Null), "CapDrop")? != ["ALL"] {
         return Err(reject("CapDrop must be exactly [ALL]"));
     }
-    if string_list(host.get("CapAdd").unwrap_or(&Value::Null), "CapAdd")?
-        != RESTORE_HELPER_CAP_ADD.map(str::to_string)
-    {
+    let expected_caps: Vec<String> = capabilities.iter().map(|cap| cap.to_string()).collect();
+    if string_list(host.get("CapAdd").unwrap_or(&Value::Null), "CapAdd")? != expected_caps {
         return Err(reject(
-            "restore helper capabilities must be exactly the file-copy set",
+            "volume helper capabilities must exactly match their purpose",
         ));
     }
     if string_list(

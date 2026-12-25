@@ -1,0 +1,104 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.cellOp.containerMigrationPrepare.errorCodes",
+  "version": 1,
+  "owner": "containers",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "fixtures/of-wire/migration-prepare-ack-failed.json"
+  },
+  "adapter": "migration-prepare-error-codes",
+  "evidenceTest": "cell-controller/tests/migration_prepare_wire.rs#migration_prepare_error_codes_match_contract",
+  "errorCodes": [
+    {
+      "code": "E_MIGRATION_PREPARE_INVALID",
+      "classification": "permanent",
+      "meaning": "the prepare payload or runner result is invalid"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_TIMEOUT",
+      "classification": "retryable",
+      "meaning": "the prepare operation exceeded its deadline"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_IO",
+      "classification": "retryable",
+      "meaning": "local runner I/O failed"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_RUNNER",
+      "classification": "retryable",
+      "meaning": "runner infrastructure failed before evidence could be proven"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_REGISTRY_CREDENTIAL",
+      "classification": "retryable",
+      "meaning": "the migration-scoped registry credential could not be resolved"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_IMAGE_PULL",
+      "classification": "retryable",
+      "meaning": "the digest-pinned image pull failed"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY",
+      "classification": "conflict",
+      "meaning": "a target volume contains data"
+    },
+    {
+      "code": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
+      "classification": "conflict",
+      "meaning": "a target volume is occupied or not owned as expected"
+    }
+  ],
+  "cases": [
+    {
+      "id": "invalid",
+      "input": "E_MIGRATION_PREPARE_INVALID",
+      "accept": true,
+      "classification": "permanent"
+    },
+    {
+      "id": "timeout",
+      "input": "E_MIGRATION_PREPARE_TIMEOUT",
+      "accept": true,
+      "classification": "retryable"
+    },
+    {
+      "id": "io",
+      "input": "E_MIGRATION_PREPARE_IO",
+      "accept": true,
+      "classification": "retryable"
+    },
+    {
+      "id": "runner",
+      "input": "E_MIGRATION_PREPARE_RUNNER",
+      "accept": true,
+      "classification": "retryable"
+    },
+    {
+      "id": "registry-credential",
+      "input": "E_MIGRATION_PREPARE_REGISTRY_CREDENTIAL",
+      "accept": true,
+      "classification": "retryable"
+    },
+    {
+      "id": "image-pull",
+      "input": "E_MIGRATION_PREPARE_IMAGE_PULL",
+      "accept": true,
+      "classification": "retryable"
+    },
+    {
+      "id": "target-volume-non-empty",
+      "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_NON_EMPTY",
+      "accept": true,
+      "classification": "conflict"
+    },
+    {
+      "id": "target-volume-conflict",
+      "input": "E_MIGRATION_PREPARE_TARGET_VOLUME_CONFLICT",
+      "accept": true,
+      "classification": "conflict"
+    }
+  ]
+}
