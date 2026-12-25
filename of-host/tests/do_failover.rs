@@ -714,7 +714,7 @@ fn failover_fence_reserves_target_and_waits_out_old_lease() {
 
     let a_expires = b.record(&sc_b).unwrap().unwrap().expires_at_ms;
     let out = mig.failover_fence(&sc_b, "pod-b", epoch_a.0).unwrap();
-    assert_eq!(out.fenced_epoch, epoch_a.0);
+    assert_eq!(out.fenced_epoch, Some(epoch_a.0));
     assert_eq!(out.previous_holder, "pod-a");
     assert!(!out.already_fenced);
 
@@ -941,4 +941,368 @@ async fn failover_fence_http_route_status_codes_and_idempotency() {
     // A different target is refused while the reservation holds.
     let (code, _) = call(key(epoch), epoch, "pod-c").await;
     assert_eq!(code, StatusCode::CONFLICT);
+}
+
+// ---------- control-plane cell form ----------
+
+fn cell_holder(cell: &str, nanos: u64) -> String {
+    format!(
+        "{cell}:host-{}:1:{nanos}",
+        cell.strip_prefix("cell-").unwrap_or(cell)
+    )
+}
+
+/// The controller form needs no epoch or target id: it fences whichever
+/// epoch the lost cell currently owns and reserves the serving host's exact
+/// placement holder. A live holder on any other cell is never fenced.
+#[test]
+fn failover_fence_for_cell_fences_current_epoch_and_refuses_other_cells() {
+    let tmp = tmpdir("cell-form");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let lost = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-a", 10),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let target = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-b", 20),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let sc = scope(tmp.join("class"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = lost.acquire(&sc).unwrap();
+    let mig = migrator(&store, target, &tmp);
+
+    let err = mig.failover_fence_for_cell(&sc, "cell-c").unwrap_err();
+    assert!(err.to_string().contains("another cell"), "{err}");
+    assert_eq!(
+        lost.record(&sc).unwrap().unwrap().holder,
+        cell_holder("cell-a", 10)
+    );
+
+    let out = mig.failover_fence_for_cell(&sc, "cell-a").unwrap();
+    assert_eq!(out.fenced_epoch, Some(lease.epoch.0));
+    assert_eq!(out.previous_holder, cell_holder("cell-a", 10));
+    assert!(!out.already_fenced);
+    assert!(!out.no_record);
+    let rec = mig.placement.record(&sc).unwrap().unwrap();
+    assert!(rec.holder.is_empty());
+    assert_eq!(
+        rec.reserved_for.as_deref(),
+        Some(cell_holder("cell-b", 20).as_str())
+    );
+    assert_eq!(rec.epoch, lease.epoch.0);
+
+    // The serving host never fences its own cell, even when the record is
+    // already a dead-marker.
+    let err = mig.failover_fence_for_cell(&sc, "cell-b").unwrap_err();
+    assert!(err.to_string().contains("own cell"), "{err}");
+}
+
+/// No placement record means exactly that: success with `no_record` and no
+/// object-store write. Inventing a record could resurrect a class the lost
+/// cell never owned.
+#[test]
+fn failover_fence_for_cell_missing_record_writes_nothing() {
+    let tmp = tmpdir("cell-form-no-record");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let target = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-b", 20),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk);
+    let sc = scope(tmp.join("missing"));
+    let mig = migrator(&store, target, &tmp);
+
+    let out = mig.failover_fence_for_cell(&sc, "cell-a").unwrap();
+    assert_eq!(out.fenced_epoch, None);
+    assert!(!out.already_fenced);
+    assert!(out.no_record);
+    assert!(mig.placement.record(&sc).unwrap().is_none());
+}
+
+/// A reservation written by an earlier process of the target cell is
+/// re-driven to the current process identity. An unexpired reservation for
+/// another cell is never stolen.
+#[test]
+fn failover_fence_for_cell_renews_same_cell_reservation_after_restart() {
+    let tmp = tmpdir("cell-form-renew");
+    let (now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let lost = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-a", 10),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let before_restart = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-b", 20),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let sc = scope(tmp.join("class"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = lost.acquire(&sc).unwrap();
+    let mig_old = migrator(&store, before_restart, &tmp);
+    let first = mig_old.failover_fence_for_cell(&sc, "cell-a").unwrap();
+    assert_eq!(first.fenced_epoch, Some(lease.epoch.0));
+    assert_eq!(
+        mig_old
+            .placement
+            .record(&sc)
+            .unwrap()
+            .unwrap()
+            .reserved_for
+            .as_deref(),
+        Some(cell_holder("cell-b", 20).as_str())
+    );
+
+    // Simulate a host restart: same cell, new process/start nanos. Replaying
+    // the same cell-scoped op must re-reserve for the live process.
+    now.store(T0 + 2_000, Ordering::SeqCst);
+    let after_restart = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-b", 30),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let mig_new = migrator(&store, after_restart, &tmp);
+    let second = mig_new.failover_fence_for_cell(&sc, "cell-a").unwrap();
+    assert!(second.already_fenced);
+    assert_eq!(second.fenced_epoch, Some(lease.epoch.0));
+    let rec = mig_new.placement.record(&sc).unwrap().unwrap();
+    assert_eq!(
+        rec.reserved_for.as_deref(),
+        Some(cell_holder("cell-b", 30).as_str())
+    );
+
+    // The exact current holder remains idempotent.
+    let third = mig_new.failover_fence_for_cell(&sc, "cell-a").unwrap();
+    assert!(third.already_fenced);
+    assert_eq!(
+        mig_new
+            .placement
+            .record(&sc)
+            .unwrap()
+            .unwrap()
+            .reserved_for
+            .as_deref(),
+        Some(cell_holder("cell-b", 30).as_str())
+    );
+
+    // A reservation for a different cell is still ownership while unexpired.
+    // Let cell-b's reservation lapse first; even then the exact failover
+    // primitive may replace it, but once cell-c wins the CAS cell-b must not
+    // steal that newer live reservation.
+    now.store(T0 + 80_000, Ordering::SeqCst);
+    let other = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-c", 40),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    other
+        .fence_for_failover(
+            &sc,
+            PlacementEpoch(lease.epoch.0),
+            &cell_holder("cell-c", 40),
+            60_000,
+        )
+        .unwrap();
+    let err = mig_new.failover_fence_for_cell(&sc, "cell-a").unwrap_err();
+    assert!(err.to_string().contains("another cell"), "{err}");
+    assert_eq!(
+        mig_new
+            .placement
+            .record(&sc)
+            .unwrap()
+            .unwrap()
+            .reserved_for
+            .as_deref(),
+        Some(cell_holder("cell-c", 40).as_str())
+    );
+}
+
+/// The CAS primitive itself carries the no-steal rule on every retry, not
+/// just in the migrator's first read: a live reservation for one cell is
+/// never overwritten merely because the caller knows the epoch.
+#[test]
+fn failover_fence_primitive_never_steals_an_unexpired_reservation() {
+    let tmp = tmpdir("fence-no-steal");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let lost = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-a", 10),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let sc = scope(tmp.join("class"));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = lost.acquire(&sc).unwrap();
+    let winner = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-c", 30),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    winner
+        .fence_for_failover(&sc, lease.epoch, &cell_holder("cell-c", 30), 60_000)
+        .unwrap();
+
+    let loser = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-b", 20),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let err = loser
+        .fence_for_failover(&sc, lease.epoch, &cell_holder("cell-b", 20), 60_000)
+        .unwrap_err();
+    assert!(err.to_string().contains("another target"), "{err}");
+    assert_eq!(
+        loser.record(&sc).unwrap().unwrap().reserved_for.as_deref(),
+        Some(cell_holder("cell-c", 30).as_str())
+    );
+
+    // Exact re-drive by the winner remains idempotent.
+    winner
+        .fence_for_failover(&sc, lease.epoch, &cell_holder("cell-c", 30), 60_000)
+        .unwrap();
+}
+
+/// `POST /v1/do/failover-fence` controller form: distinct idempotency key,
+/// no epoch/target input, null epochs for a missing record, and host-local
+/// previous-holder identity confined to the host response/log path.
+#[tokio::test]
+async fn failover_fence_http_controller_form_statuses_idempotency_and_no_record() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use of_host::do_migration::admin::{router, AdminState};
+    use of_host::supervisor::{DoStorageView, TenantRegistry};
+    use tower::ServiceExt;
+
+    let tmp = tmpdir("fence-http-cell");
+    let (_now, clk) = clock();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let lost = ManifestDoPlacement::new(
+        store.clone(),
+        &cell_holder("cell-a", 10),
+        LEASE_MS,
+        MARGIN_MS,
+    )
+    .with_clock(clk.clone());
+    let sc = scope(tmp.join("w").join(CK));
+    std::fs::create_dir_all(&sc.class_dir).unwrap();
+    let lease = lost.acquire(&sc).unwrap();
+    let epoch = lease.epoch.0;
+    let missing_key = "d".repeat(64);
+
+    let registry = TenantRegistry::new();
+    registry
+        .get_or_create("team")
+        .set_do_storage_view(Some(DoStorageView {
+            tenant_dir: tmp.clone(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w".to_string(),
+                vec![CK.into(), missing_key.clone()],
+            )]),
+        }));
+    let serving_holder = cell_holder("cell-b", 20);
+    let serving = ManifestDoPlacement::new(store.clone(), &serving_holder, LEASE_MS, MARGIN_MS)
+        .with_clock(clk.clone());
+    let app = router(AdminState {
+        migrator: Arc::new(migrator(&store, serving, &tmp)),
+        registry,
+        seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    });
+
+    let call = |key: String, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::post("/v1/do/failover-fence")
+                        .header("content-type", "application/json")
+                        .header("x-of-do-migrate-key", key)
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (code, json)
+        }
+    };
+    let body = |class: &str, lost_cell: &str| {
+        serde_json::json!({
+            "tenantId": "team", "workerId": "w", "uniqueKey": class,
+            "expectHolderCell": lost_cell, "reserveForSelf": true,
+        })
+    };
+    let idem = |class: &str, lost_cell: &str| format!("team:w:{class}:cell:{lost_cell}");
+
+    let (code, _) = call("wrong".into(), body(CK, "cell-a")).await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "controller idempotency mismatch"
+    );
+    let (code, _) = call(idem(CK, "cell-a"), body(CK, "Cell-A")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "cell shape");
+    let mut mixed = body(CK, "cell-a");
+    mixed["expectEpoch"] = serde_json::json!(epoch);
+    mixed["reservedFor"] = serde_json::json!("pod-b");
+    let (code, _) = call(idem(CK, "cell-a"), mixed).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "forms are exclusive");
+    let (code, _) = call(idem(CK, "cell-b"), body(CK, "cell-b")).await;
+    assert_eq!(
+        code,
+        StatusCode::CONFLICT,
+        "serving cell is never the lost cell"
+    );
+
+    let (code, j) = call(idem(CK, "cell-a"), body(CK, "cell-a")).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["fencedEpoch"], epoch);
+    assert_eq!(j["targetEpoch"], epoch + 1);
+    assert_eq!(j["alreadyFenced"], false);
+    assert_eq!(j["noRecord"], false);
+    assert_eq!(j["reservedFor"], serving_holder);
+    assert_eq!(j["previousHolder"], cell_holder("cell-a", 10));
+
+    let (code, j) = call(idem(CK, "cell-a"), body(CK, "cell-a")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(j["alreadyFenced"], true);
+    assert_eq!(j["noRecord"], false);
+
+    let (code, j) = call(idem(&missing_key, "cell-a"), body(&missing_key, "cell-a")).await;
+    assert_eq!(code, StatusCode::OK, "{j}");
+    assert_eq!(j["fencedEpoch"], serde_json::Value::Null);
+    assert_eq!(j["targetEpoch"], serde_json::Value::Null);
+    assert_eq!(j["alreadyFenced"], false);
+    assert_eq!(j["noRecord"], true);
 }

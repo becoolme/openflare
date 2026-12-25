@@ -13,8 +13,8 @@
 
 use crate::prod::ObjstoreToml;
 use crate::storagepurge::StoragePurgeConfig;
+use of_objstore::store_fingerprint::{fingerprint_parts, normalize_endpoint, normalize_prefix};
 use of_provider::config::KvrocksConfig;
-use sha2::{Digest, Sha256};
 
 /// Compute the storage-domain fingerprint for a loaded controller config.
 ///
@@ -63,52 +63,8 @@ fn kvrocks_endpoint(cfg: &KvrocksConfig) -> Option<String> {
     normalize_endpoint(&raw)
 }
 
-/// Normalize an endpoint URL to `scheme://host[:port][/path]`:
-/// lower-case scheme and host, default port omitted, userinfo/query/fragment
-/// dropped, and trailing slashes removed. This makes semantically identical
-/// endpoints hash identically and guarantees credentials (including an
-/// accidental URL userinfo) never influence or leak into the fingerprint.
-fn normalize_endpoint(raw: &str) -> Option<String> {
-    let url = url::Url::parse(raw.trim()).ok()?;
-    let host = match url.host()? {
-        url::Host::Domain(domain) => domain.to_ascii_lowercase(),
-        url::Host::Ipv4(ip) => ip.to_string(),
-        url::Host::Ipv6(ip) => format!("[{ip}]"),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    let mut out = format!("{}://{}", url.scheme().to_ascii_lowercase(), host);
-    if let Some(port) = url.port() {
-        out.push(':');
-        out.push_str(&port.to_string());
-    }
-    let path = url.path().trim_end_matches('/');
-    if !path.is_empty() {
-        if !path.starts_with('/') {
-            out.push('/');
-        }
-        out.push_str(path);
-    }
-    Some(out)
-}
-
-/// Object keys are built with the S3 store trimming `/` from the prefix;
-/// normalize the same way so `team` and `/team/` mean one storage domain.
-fn normalize_prefix(prefix: &str) -> String {
-    prefix.trim_matches('/').to_string()
-}
-
 fn fingerprint(endpoint: &str, bucket: &str, prefix: &str, kv_endpoint: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(endpoint.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(bucket.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(prefix.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(kv_endpoint.as_bytes());
-    hex::encode(hasher.finalize())
+    fingerprint_parts(&[endpoint, bucket, prefix, kv_endpoint])
 }
 
 #[cfg(test)]

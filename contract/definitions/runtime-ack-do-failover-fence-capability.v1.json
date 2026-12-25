@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.ack.doFailoverFence",
+  "version": 1,
+  "owner": "durable-objects",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/ack.rs#AckCapabilities"
+  },
+  "adapter": "ack-capabilities-serde",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_failover_capability_wire_shape",
+  "cases": [
+    {
+      "id": "true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true
+    },
+    {
+      "id": "false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": null
+      },
+      "accept": false
+    },
+    {
+      "id": "string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": "true"
+      },
+      "accept": false
+    },
+    {
+      "id": "number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": 1
+      },
+      "accept": false
+    },
+    {
+      "id": "array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doFailoverFence": []
+      },
+      "accept": false
+    }
+  ]
+}

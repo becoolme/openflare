@@ -238,6 +238,12 @@ struct ControllerState {
     edge_security_v2_pods: BTreeMap<String, bool>,
     /// The edge security v2 bit carried by the last ACK.
     edge_security_v2_acked: bool,
+    /// Latest placement-store descriptor each live pod reported.
+    do_placement_store_pods:
+        BTreeMap<String, Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>>,
+    /// The placement-store descriptor carried by the last ACK.
+    do_placement_store_acked:
+        Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// Result of one convergence pass over the pod set.

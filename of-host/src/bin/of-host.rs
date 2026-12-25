@@ -787,7 +787,9 @@ async fn run_async(
                 "egress CA trust store unavailable — tenant HTTPS fetch() will fail TLS verification (install ca-certificates in the runtime image)"
             );
         }
-        status.write().unwrap().egress_trust_store_ok = ts.ok();
+        let mut inner = status.write().unwrap();
+        inner.egress_trust_store_ok = ts.ok();
+        inner.do_placement_store = of_host::do_placement_store::capability_for_host(&config);
     }
     // Keep a retired tenant's agent available for the same worst-case
     // workerd drain budget used at host shutdown. Container cleanup inside

@@ -306,6 +306,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pod_exclusions.clone(),
     );
 
+    // Cross-cell failover fencing is a short object-store CAS relay. The
+    // bit is still masked by the host-probed placement-store capability in
+    // every ACK: a loopback executor alone never proves shared placement.
+    let do_failover_exec = cell_controller::do_failover::production_executor(
+        &config.pods,
+        std::time::Duration::from_secs(15),
+        pod_exclusions.clone(),
+    );
+
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
         assets: true,
@@ -467,6 +476,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // delivered ⇒ report not-capable (fail closed).
         do_pre_deploy_restore: do_predeploy_exec.is_some(),
         do_export: do_export_exec.is_some(),
+        // Executor wired; the controller additionally requires a uniform
+        // host-reported doPlacementStore before this bit reaches the wire.
+        do_failover_fence: do_failover_exec.is_some(),
+        // Derived per-ACK from the hosts' readyz reports, never from this
+        // controller's lookalike [objstore] section.
+        do_placement_store: None,
         // Shared external storage domain: an S3 `[objstore]` plus an external
         // Kvrocks; local silo/KV cells report omitted (can never share).
         storage_domain: cell_controller::storage_domain::from_config(&config),
@@ -843,6 +858,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && migration_prepare_exec_ops.is_none()
                 && container_exec_exec.is_none()
                 && do_predeploy_exec.is_none()
+                && do_failover_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -903,6 +919,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                     do_predeploy_exec.as_ref(),
                     do_export_exec.as_ref(),
+                    do_failover_exec.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),

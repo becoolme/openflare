@@ -128,6 +128,7 @@ async fn ae_query_spawns_outside_the_tick() {
         crate::wfops::StandaloneCellOps::default(),
         None,
         None,
+        None,
         &mut seen,
         &mut executed,
         None,
@@ -972,6 +973,7 @@ connection: close
             migration_prepare: Some(&migration_exec),
             ..Default::default()
         },
+        None,
         None,
         None,
         &mut seen,

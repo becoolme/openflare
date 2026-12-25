@@ -71,6 +71,11 @@ pub struct DegradedDo {
 pub struct PodCapabilities {
     /// Edge security policies with the v2 fields.
     pub edge_security_v2: bool,
+    /// Shared Durable Object placement store this host writes. Absent for
+    /// local/fs placement; older hosts omit the field entirely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub do_placement_store:
+        Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// `/readyz` payload — the controller's probe contract
@@ -143,6 +148,10 @@ pub struct HostStatusInner {
     /// egress can verify certs). Diagnostics only — never gates
     /// readiness (inbound traffic does not depend on the CA bundle).
     pub egress_trust_store_ok: bool,
+    /// Shared placement store configuration of this host, when it uses
+    /// cross-cell S3 placement. Static for the process lifetime.
+    pub do_placement_store:
+        Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
 }
 
 /// Shared handle — converge writes, readyz reads.
@@ -430,6 +439,7 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         workers,
         capabilities: PodCapabilities {
             edge_security_v2: true,
+            do_placement_store: inner.do_placement_store.clone(),
         },
     }
 }
@@ -592,5 +602,37 @@ pub fn write_status_file(
     // harmless, and a durable write here is two F_FULLFSYNCs per tick.
     if let Err(e) = of_securefs::atomic_write_ephemeral(&path, &body, 0o600) {
         tracing::warn!(error = %e, "host-status.json write failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readyz_reports_placement_store_with_camel_case_and_omits_local() {
+        let registry = Arc::new(crate::supervisor::TenantRegistry::new());
+        let status = new_status();
+        let store = snapshot_protocol::cell_capabilities::DoPlacementStoreCapability {
+            fingerprint: "a".repeat(64),
+            snapshots_enabled: true,
+            wal_enabled: false,
+        };
+        status.write().unwrap().do_placement_store = Some(store);
+        let view = readyz_view(&status, &registry);
+        let wire = serde_json::to_value(&view).unwrap();
+        assert_eq!(
+            wire["capabilities"]["doPlacementStore"],
+            serde_json::json!({
+                "fingerprint": "a".repeat(64),
+                "snapshotsEnabled": true,
+                "walEnabled": false
+            })
+        );
+        assert!(wire["capabilities"].get("do_placement_store").is_none());
+
+        status.write().unwrap().do_placement_store = None;
+        let wire = serde_json::to_value(readyz_view(&status, &registry)).unwrap();
+        assert!(wire["capabilities"].get("doPlacementStore").is_none());
     }
 }

@@ -31,8 +31,10 @@ use of_objstore::{ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod capability;
 mod gc;
 mod pins;
+pub use capability::{capability_for_host, capability_from_config, holder_cell, holder_in_cell};
 pub use pins::{pin_matches, PreDeployPin, PreDeployPinPolicy};
 
 /// Object key for the placement record of a class.
@@ -173,6 +175,12 @@ pub struct SnapRef {
     pub at_ms: u64,
     #[serde(default)]
     pub kind: SnapKind,
+}
+
+#[derive(Clone, Copy)]
+enum ReservationReplacement<'a> {
+    Exact,
+    SameCell(&'a str),
 }
 
 pub struct ManifestDoPlacement {
@@ -738,7 +746,14 @@ impl ManifestDoPlacement {
         reserved_for: &str,
         reserve_ms: u64,
     ) -> Result<(), PlacementError> {
-        self.fence_inner(scope, epoch, reserved_for, reserve_ms, false)
+        self.fence_inner(
+            scope,
+            epoch,
+            reserved_for,
+            reserve_ms,
+            false,
+            ReservationReplacement::Exact,
+        )
     }
 
     /// DO failover stage 5: like [`Self::fence_for_migration`], but the
@@ -755,7 +770,36 @@ impl ManifestDoPlacement {
         reserved_for: &str,
         reserve_ms: u64,
     ) -> Result<(), PlacementError> {
-        self.fence_inner(scope, epoch, reserved_for, reserve_ms, true)
+        self.fence_inner(
+            scope,
+            epoch,
+            reserved_for,
+            reserve_ms,
+            true,
+            ReservationReplacement::Exact,
+        )
+    }
+
+    /// Failover fence used by the control-plane form. An unexpired
+    /// reservation may be retargeted only within `serving_cell`, which lets a
+    /// restarted target process renew its cell's fence without ever stealing
+    /// another cell's reservation.
+    pub fn fence_for_failover_same_cell(
+        &self,
+        scope: &PlacementScope,
+        epoch: PlacementEpoch,
+        reserved_for: &str,
+        reserve_ms: u64,
+        serving_cell: &str,
+    ) -> Result<(), PlacementError> {
+        self.fence_inner(
+            scope,
+            epoch,
+            reserved_for,
+            reserve_ms,
+            true,
+            ReservationReplacement::SameCell(serving_cell),
+        )
     }
 
     fn fence_inner(
@@ -765,6 +809,7 @@ impl ManifestDoPlacement {
         reserved_for: &str,
         reserve_ms: u64,
         keep_expiry: bool,
+        reservation_replacement: ReservationReplacement<'_>,
     ) -> Result<(), PlacementError> {
         let now = (self.now_ms)();
         for _ in 0..self.retries {
@@ -781,6 +826,29 @@ impl ManifestDoPlacement {
                     "record at epoch {} != fence target {}",
                     rec.epoch, epoch.0
                 )));
+            }
+            // The reservation check belongs inside the CAS retry loop: an
+            // intervening writer changes the etag, the loop re-reads, and it
+            // must still refuse to steal a live reservation. Expired
+            // reservations are not ownership claims. Exact fencing never
+            // retargets; the controller form may retarget only inside one
+            // cell so a restarted target process can renew its reservation.
+            if rec.holder.is_empty() && rec.reserve_until_ms > now {
+                if let Some(current_target) = rec.reserved_for.as_deref() {
+                    let may_replace = current_target == reserved_for
+                        || match reservation_replacement {
+                            ReservationReplacement::Exact => false,
+                            ReservationReplacement::SameCell(cell) => {
+                                holder_in_cell(current_target, cell)
+                                    && holder_in_cell(reserved_for, cell)
+                            }
+                        };
+                    if !may_replace {
+                        return Err(PlacementError::Precondition(
+                            "already fenced and reserved for another target".into(),
+                        ));
+                    }
+                }
             }
             // Failover keeps the (possibly already dead-marker) expiry
             // so the target waits out the old writer; the reservation

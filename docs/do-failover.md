@@ -5,9 +5,9 @@ opt-in and default OFF. Takeover after lease expiry is covered by tests and a
 drill (`of-host/tests/do_failover.rs`, `docs/do-failover-drill.md`); manual
 Pod exclusion (stage 2), automatic in-cell exclusion (`[pod_auto_failover]`,
 stage 3), the `of-host` liveness watchdog (`doLivenessMaxStallMs`, stage 4a)
-and the manual cross-cell fence (`of do-failover-fence`, stage 5) are
-implemented. Design only, not implemented: warm standby (stage 4b) and any
-automatic cross-cell failover.
+and the cross-cell fence (operator CLI plus the controller-driven cell-op
+relay, stage 5) are implemented. Design only, not implemented: warm standby
+(stage 4b) and any automatic cross-cell failover detection.
 
 ## Goal
 
@@ -23,7 +23,8 @@ object store.
   synchronous-durability mode, opt-in per class, is a separate design.
 - Moving single objects. Placement stays per class (`uniqueKey`), following
   the tenant's worker assignment.
-- Cross-cell failover. A lost cell is a control-plane decision (stage 5).
+- Automatic cross-cell failover detection. A lost cell remains an explicit
+  operator/control-plane decision (stage 5).
 - Putting the object store on the commit path, or a per-object ownership
   record like upstream workerd's cluster mode. See "Why not upstream cluster
   mode".
@@ -277,8 +278,11 @@ lineage").
      - Prerequisite groundwork to do first: a read-only WAL tail primitive in
        `do_wal.rs` (list segments after a given sequence, verify chain) with
        tests; then the warm dir lifecycle; then the controller hint.
-5. **Cross-cell failover. Manual only, done.** There is no automatic
-   cross-cell failover and none is planned in this change.
+5. **Cross-cell failover. Operator-declared only, done.** There is no
+   automatic lost-cell detection and none is planned in this change. An
+   operator/control-plane decision to declare a cell lost can now reach the
+   fence through the cell-op channel; the host fence itself remains
+   synchronous and explicit.
    - Operator command `of do-failover-fence --root <dir> --worker <name>
      --class <uniqueKey> [--tenant <id>] --expect-epoch <n> --reserved-for
      <targetHolderId>` (`--tenant` defaults to `local`), next to `do-snapshot` / `do-migrate`. It POSTs
@@ -303,10 +307,12 @@ lineage").
      respawning, gets `Reserved` until `reserve_ms` past that point (the
      reservation auto-releases, so an abandoned failover cannot wedge the
      class).
-   - HTTP statuses: 200 ok, 400 (idempotency header `x-of-do-migrate-key`
-     does not equal `tenant:worker:class:expectEpoch`, or bad `reservedFor`),
-     409 precondition (epoch moved, local holder, no record, other target),
-     503 store error, 500 internal.
+   - HTTP statuses: 200 ok (including `noRecord: true` in the controller
+     form when the class has no placement record and nothing was written),
+     400 (idempotency header `x-of-do-migrate-key` mismatch or bad form
+     fields), 409 precondition (epoch moved, local holder, no record in the
+     operator form, other target, or live foreign cell), 503 store error,
+     500 internal.
    - Fails closed: `--expect-epoch` must equal the record's epoch (a record
      already at a live `N+1` is never fenced); `--reserved-for` is required
      (no self-reserve default for a lost source); a class held by the host
@@ -321,6 +327,38 @@ lineage").
      supervisor does not.
    - The `holder` id is the `ManifestDoPlacement` holder of the target host
      (its placement identity), not the cell name.
+   - Controller-driven form: the control plane cannot know either a target
+     process holder id or the current placement epoch. It therefore sends
+     `DO_FAILOVER_FENCE` with payload `{workerId,classKey,lostCellId}` on the
+     cell-op channel. The target cell-controller validates the op against
+     its installed signed desired snapshot, resolves the tenant id there,
+     and rendezvous-picks a non-excluded loopback pod just like delivery.
+     It POSTs `/v1/do/failover-fence` with
+     `{tenantId,workerId,uniqueKey,expectHolderCell:lostCellId,
+     reserveForSelf:true}` and idempotency key
+     `{tenantId}:{workerId}:{uniqueKey}:cell:{lostCellId}`.
+   - For that form the host fences only a live holder whose id belongs to
+     `<lostCellId>:` at whatever epoch it currently holds, refuses to fence
+     the serving host's own cell or steal another cell's unexpired
+     reservation, and reserves `epoch+1` for the serving host's own exact
+     holder. An unexpired reservation for an earlier process of the same
+     cell is renewed for the current process; exact replay is a no-write
+     idempotent success. A missing record returns
+     `{fencedEpoch:null,targetEpoch:null,noRecord:true}` and writes nothing.
+   - The cell op ACK carries only the public epochs and booleans
+     (`fencedEpoch`, `targetEpoch`, `alreadyFenced`, `noRecord`). Host
+     holder identity remains in the host audit log/response and is not sent
+     to the control plane. Negative mappings are typed as `precondition`
+     (409), `store` (503) or `internal` with endpoint, bucket, credential
+     and holder details stripped.
+   - A cell advertises `doFailoverFence` only when the relay exists and
+     every live pod proves the same shared placement store. The cell ACK
+     separately reports `doPlacementStore` as a credential-independent
+     sha256 fingerprint of the normalized endpoint/bucket/prefix plus the
+     snapshot/WAL booleans; local placement, older hosts, missing probes or
+     mixed store fingerprints omit it and mask the failover bit. Mixed
+     snapshot/WAL support keeps the shared fingerprint but reports only the
+     behavior every live host supports.
    - Not covered: running it against a real two-cell deployment and the
      control plane's assignment move (both outside this repo's tests).
      The fence logic and the HTTP route (status codes, idempotency) are
@@ -386,6 +424,15 @@ right default. A zero-RPO mode, if added, should be opt-in per class.
   epoch refused) and
   `failover_fence_refuses_local_holder_missing_record_and_moved_on`; the route:
   `failover_fence_http_route_status_codes_and_idempotency`.
+- Controller-driven cross-cell fence (stage 5): same-cell holder fencing and
+  foreign-cell refusal (`failover_fence_for_cell_fences_current_epoch_and_refuses_other_cells`),
+  restart renewal (`failover_fence_for_cell_renews_same_cell_reservation_after_restart`),
+  missing records (`failover_fence_for_cell_missing_record_writes_nothing`),
+  and the HTTP form/idempotency/null-epoch contract
+  (`failover_fence_http_controller_form_statuses_idempotency_and_no_record`).
+  The cell-op relay, typed ACK mapping and journaled redelivery are in
+  `cell-controller/src/do_failover.rs`; capability aggregation is in
+  `cell-controller/tests/do_placement_capability.rs`.
 - Liveness watchdog (stage 4a, `supervisor::tests::do_liveness_*`): off by
   default renews as before; healthy renews; workerd stall withholds renewal
   and the writer survives before `kill_due`; recovery resumes renewal; a failed
