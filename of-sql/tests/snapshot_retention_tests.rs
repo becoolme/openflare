@@ -315,3 +315,19 @@ fn byte_budget_bounds_legacy_retained_baselines() {
     assert!(!has(&store, &seg::snap_key(D1, db, 1, 2)));
     assert!(!has(&store, &seg::snap_key(D1, db, 1, 1)));
 }
+
+/// The new service config key defaults to the documented budget and accepts an override.
+#[test]
+fn persistence_config_exposes_retained_snapshot_budget() {
+    let default_cfg: of_sql::service::PersistenceConfig =
+        serde_json::from_str(r#"{"backend":"none","allowDevBackend":true}"#).unwrap();
+    assert_eq!(
+        default_cfg.retained_snapshot_max_bytes,
+        of_sql::persist::DEFAULT_RETAINED_SNAPSHOT_MAX_BYTES
+    );
+    let override_cfg: of_sql::service::PersistenceConfig = serde_json::from_str(
+        r#"{"backend":"none","allowDevBackend":true,"retainedSnapshotMaxBytes":123456}"#,
+    )
+    .unwrap();
+    assert_eq!(override_cfg.retained_snapshot_max_bytes, 123_456);
+}
