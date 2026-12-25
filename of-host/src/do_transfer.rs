@@ -183,6 +183,61 @@ fn check_sibling_destination(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// True unless `path` is provably absent. An entry whose metadata
+/// cannot be read (anything but `NotFound`) counts as present, so a
+/// caller that must never replace an existing entry fails safe.
+fn entry_present(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Fsync both worker dirs of a handoff, source first.
+fn fsync_worker_dirs(src_worker_dir: &Path, dst_worker_dir: &Path) -> std::io::Result<()> {
+    crate::do_snapshot::fsync_dir(src_worker_dir)?;
+    crate::do_snapshot::fsync_dir(dst_worker_dir)
+}
+
+/// Best-effort directory fsync on an error path that already reports
+/// a failure: a further fsync error cannot change the outcome, but it
+/// is logged so the operator sees that the directory entries may not
+/// be durable.
+fn fsync_dir_logged(dir: &Path, stage: &'static str) {
+    if let Err(e) = crate::do_snapshot::fsync_dir(dir) {
+        tracing::error!(
+            dir = %dir.display(),
+            stage,
+            %e,
+            "do transfer: directory fsync failed on the error path"
+        );
+    }
+}
+
+/// Undo already-moved sibling renames, newest first, then fsync both
+/// worker dirs. Each step is best-effort because the caller is already
+/// failing the handoff, but every failure is logged: a sibling that
+/// cannot move back stays beside the destination worker and needs
+/// operator attention.
+fn rollback_sibling_moves(
+    moved: &[&(PathBuf, PathBuf)],
+    src_worker_dir: &Path,
+    dst_worker_dir: &Path,
+) {
+    for (src_sib, dst_sib) in moved.iter().rev() {
+        if let Err(e) = std::fs::rename(dst_sib, src_sib) {
+            tracing::error!(
+                from = %dst_sib.display(),
+                to = %src_sib.display(),
+                %e,
+                "do transfer rollback: sibling could not move back to the source worker"
+            );
+        }
+    }
+    fsync_dir_logged(src_worker_dir, "rollback");
+    fsync_dir_logged(dst_worker_dir, "rollback");
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffMove {
     /// Source dir (+ epoch siblings) renamed into the destination.
@@ -191,7 +246,10 @@ pub enum HandoffMove {
     /// provenance; it is renamed aside as `<key>.xfer-quarantine`
     /// (or the next `<key>.xfer-quarantine.<n>` generation when an
     /// earlier quarantine of the key is still retained) for the
-    /// stale-sweep to reclaim (never silently dual-served).
+    /// stale-sweep to reclaim (never silently dual-served). Also
+    /// returned when stranded source siblings of an earlier handoff
+    /// would collide with existing destination siblings: the orphans
+    /// are quarantined rather than renamed over the newer copies.
     Quarantined,
     /// No local source dir — cross-cell path; the snapshot restore
     /// owns the decision.
@@ -236,6 +294,14 @@ fn validate_src_worker(src_worker: &str) -> std::io::Result<()> {
 /// rename rolls the already-moved siblings back to the source worker —
 /// a failed handoff returns an error with the source intact, never a
 /// placed dir with a lost or orphaned replay marker / backup.
+///
+/// When the source class dir is already gone but the destination dir
+/// exists (an interrupted handoff from an older build), leftover source
+/// siblings are moved after it only if none of their destination names
+/// exists yet. Otherwise the destination owns newer sibling state and
+/// every source orphan is quarantined instead (`Quarantined`), so a
+/// stale `.epoch`, `.lease-epoch` or replay marker never replaces the
+/// destination's copy.
 pub fn move_class_dir(
     tenant_dir: &Path,
     src_worker: &str,
@@ -248,10 +314,11 @@ pub fn move_class_dir(
     let dst_worker_dir = dst_dir.parent().unwrap_or(tenant_dir);
     if !src_dir.is_dir() {
         // Crash recovery for a handoff interrupted after the class dir
-        // rename but before a remaining sibling moved: complete the
-        // leftover sibling moves so the replay-pending marker and epoch
-        // files end up beside the destination class dir instead of
-        // staying stranded under the source worker.
+        // rename but before a remaining sibling moved (the order older
+        // builds used): complete the leftover sibling moves so the
+        // replay-pending marker and epoch files end up beside the
+        // destination class dir instead of staying stranded under the
+        // source worker.
         if !src_dir.exists() && dst_dir.is_dir() {
             let leftovers: Vec<(PathBuf, PathBuf)> = sibling_paths(&src_worker_dir, class_key)
                 .into_iter()
@@ -262,30 +329,42 @@ pub fn move_class_dir(
                 })
                 .collect();
             if !leftovers.is_empty() {
-                for (src_sib, dst_sib) in &leftovers {
-                    check_sibling_destination(src_sib, dst_sib).map_err(HandoffError::Io)?;
+                // This branch runs on every launch that finds the
+                // source dir gone and the destination present, and the
+                // state it targets is mostly left by older builds, so
+                // the destination may have been serving for a while.
+                // A destination sibling that already exists is then
+                // newer than the stranded source copy: renaming over it
+                // would roll back `.epoch` fencing or put a stale
+                // replay marker next to newer data, and nothing could
+                // restore the overwritten file. Any such conflict means
+                // the destination owns its own sibling state, so none of
+                // the source orphans is moved; they are all kept aside
+                // as quarantine evidence instead (stricter than
+                // `check_sibling_destination`, which allows replacing a
+                // regular file).
+                if let Some((_, conflict)) = leftovers.iter().find(|(_, dst)| entry_present(dst)) {
+                    tracing::error!(
+                        from_worker = %src_worker,
+                        class = %class_key,
+                        conflict = %conflict.display(),
+                        "do transfer recovery: destination already holds a stranded sibling; quarantining the source orphans instead of overwriting"
+                    );
+                    quarantine_src(tenant_dir, src_worker, class_key).map_err(HandoffError::Io)?;
+                    return Ok(HandoffMove::Quarantined);
                 }
                 let mut moved: Vec<&(PathBuf, PathBuf)> = Vec::new();
-                let rollback = |moved: &[&(PathBuf, PathBuf)]| {
-                    for (src_sib, dst_sib) in moved.iter().rev() {
-                        let _ = std::fs::rename(dst_sib, src_sib);
-                    }
-                    let _ = crate::do_snapshot::fsync_dir(&src_worker_dir);
-                    let _ = crate::do_snapshot::fsync_dir(dst_worker_dir);
-                };
                 for pair in &leftovers {
                     match std::fs::rename(&pair.0, &pair.1) {
                         Ok(()) => moved.push(pair),
                         Err(e) => {
-                            rollback(&moved);
+                            rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir);
                             return Err(HandoffError::Io(e));
                         }
                     }
                 }
-                if let Err(e) = crate::do_snapshot::fsync_dir(&src_worker_dir)
-                    .and_then(|_| crate::do_snapshot::fsync_dir(dst_worker_dir))
-                {
-                    rollback(&moved);
+                if let Err(e) = fsync_worker_dirs(&src_worker_dir, dst_worker_dir) {
+                    rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir);
                     return Err(HandoffError::Io(e));
                 }
                 return Ok(HandoffMove::Moved);
@@ -337,49 +416,64 @@ pub fn move_class_dir(
         check_sibling_destination(src_sib, dst_sib).map_err(HandoffError::Io)?;
     }
     let mut moved: Vec<&(PathBuf, PathBuf)> = Vec::new();
-    let rollback_siblings = |moved: &[&(PathBuf, PathBuf)]| {
-        for (src_sib, dst_sib) in moved.iter().rev() {
-            let _ = std::fs::rename(dst_sib, src_sib);
-        }
-        let _ = crate::do_snapshot::fsync_dir(&src_worker_dir);
-        let _ = crate::do_snapshot::fsync_dir(dst_worker_dir);
-    };
     for pair in &siblings {
         match std::fs::rename(&pair.0, &pair.1) {
             Ok(()) => moved.push(pair),
             Err(e) => {
-                // Roll back best-effort: siblings already moved go
-                // back to the source worker so no sibling is stranded
-                // away from its dir, then surface the original error
-                // (fail closed — the caller retries / refuses).
-                rollback_siblings(&moved);
+                // Roll back: siblings already moved go back to the
+                // source worker so no sibling is stranded away from
+                // its dir, then surface the original error (fail
+                // closed — the caller retries / refuses).
+                rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir);
                 return Err(HandoffError::Io(e));
             }
         }
     }
     // Make the sibling renames durable BEFORE moving the class dir, so
     // a power loss cannot persist the class-dir rename ahead of them.
-    if let Err(e) = crate::do_snapshot::fsync_dir(&src_worker_dir)
-        .and_then(|_| crate::do_snapshot::fsync_dir(dst_worker_dir))
-    {
-        rollback_siblings(&moved);
+    if let Err(e) = fsync_worker_dirs(&src_worker_dir, dst_worker_dir) {
+        rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir);
         return Err(HandoffError::Io(e));
     }
     if let Err(e) = std::fs::rename(&src_dir, dst_dir) {
-        rollback_siblings(&moved);
+        rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir);
         return Err(HandoffError::Io(e));
     }
-    if let Err(e) = crate::do_snapshot::fsync_dir(&src_worker_dir)
-        .and_then(|_| crate::do_snapshot::fsync_dir(dst_worker_dir))
-    {
+    if let Err(e) = fsync_worker_dirs(&src_worker_dir, dst_worker_dir) {
         // A retry must not observe the destination dir and skip this
         // durability barrier: roll the dir and siblings back to the
         // source when possible so the whole move is retried.
-        if std::fs::rename(dst_dir, &src_dir).is_ok() {
-            rollback_siblings(&moved);
-        } else {
-            let _ = crate::do_snapshot::fsync_dir(&src_worker_dir);
-            let _ = crate::do_snapshot::fsync_dir(dst_worker_dir);
+        match std::fs::rename(dst_dir, &src_dir) {
+            Ok(()) => rollback_sibling_moves(&moved, &src_worker_dir, dst_worker_dir),
+            Err(back) => {
+                // The class dir is stuck at the destination. A retry
+                // would see the source gone and return `NoLocalSource`
+                // without this barrier, so retry the two-dir fsync once
+                // here. When it succeeds the move is complete and
+                // durable. When it fails too, the handoff still errors:
+                // the next attempt launches the destination without the
+                // barrier, and a power loss before the kernel flushes
+                // the entries can at worst revert the class-dir rename.
+                // That leaves the dir at the source with its siblings
+                // already durable at the destination (they were synced
+                // above), which the normal path then moves again.
+                tracing::error!(
+                    from_worker = %src_worker,
+                    class = %class_key,
+                    %e,
+                    rename_back = %back,
+                    "do transfer: final directory fsync failed and the class dir could not move back; retrying the fsync once"
+                );
+                match fsync_worker_dirs(&src_worker_dir, dst_worker_dir) {
+                    Ok(()) => return Ok(HandoffMove::Moved),
+                    Err(retry) => tracing::error!(
+                        from_worker = %src_worker,
+                        class = %class_key,
+                        %retry,
+                        "do transfer: final directory fsync retry failed; the move may not be durable"
+                    ),
+                }
+            }
         }
         return Err(HandoffError::Io(e));
     }
@@ -547,15 +641,29 @@ pub fn quarantine_src(
     let quarantine = src_worker_dir.join(&qname);
     if src_dir.is_dir() {
         std::fs::rename(&src_dir, &quarantine)?;
+    } else {
+        // Siblings only (the class dir already left, e.g. stranded
+        // handoff siblings): an empty anchor dir reserves this
+        // generation, so a later quarantine of the key cannot reuse
+        // the name and overwrite these `-sib-` entries, and gives the
+        // stale sweep a quarantine dir to expire them with.
+        std::fs::create_dir(&quarantine)?;
     }
     for sib in siblings {
-        let _ = std::fs::rename(
-            &sib,
-            src_worker_dir.join(format!(
-                "{qname}-sib-{}",
-                sib.file_name().and_then(|n| n.to_str()).unwrap_or("x")
-            )),
-        );
+        let to = src_worker_dir.join(format!(
+            "{qname}-sib-{}",
+            sib.file_name().and_then(|n| n.to_str()).unwrap_or("x")
+        ));
+        if let Err(e) = std::fs::rename(&sib, &to) {
+            // Best-effort like the marker: the sibling stays under its
+            // own name, so a later handoff or quarantine sees it again.
+            tracing::error!(
+                from = %sib.display(),
+                to = %to.display(),
+                %e,
+                "do transfer quarantine: sibling could not be moved aside"
+            );
+        }
     }
     mark_quarantine(&src_worker_dir, &qname);
     Ok(())
@@ -670,6 +778,84 @@ mod tests {
             std::fs::read(&dst_marker).unwrap(),
             b"{\"snap_epoch\":5}",
             "pending marker ends up beside the destination class dir"
+        );
+    }
+
+    /// Recovery must never rename a stranded source sibling over an
+    /// existing destination sibling: the destination copy is newer (a
+    /// rolled-back `.epoch` undoes fencing, a stale replay marker would
+    /// replay an old chain over newer data). Any conflict quarantines
+    /// every source orphan, including the non-conflicting
+    /// `.lease-epoch`, and leaves the destination untouched.
+    #[test]
+    fn move_class_dir_recovery_keeps_newer_destination_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("do");
+        let key = "a".repeat(64);
+        let src_worker = tenant.join("w1");
+        let dst_worker = tenant.join("w2");
+        let dst = dst_worker.join(&key);
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("obj1.sqlite"), b"newer-db").unwrap();
+        std::fs::create_dir_all(&src_worker).unwrap();
+        let sibling = |worker: &PathBuf, suffix: &str| worker.join(format!("{key}{suffix}"));
+        // The destination has been serving: its own epoch and marker.
+        std::fs::write(sibling(&dst_worker, ".epoch"), b"9").unwrap();
+        std::fs::write(sibling(&dst_worker, ".wal-replay-pending"), b"newer").unwrap();
+        // Stale copies stranded at the source by an older build.
+        std::fs::write(sibling(&src_worker, ".epoch"), b"3").unwrap();
+        std::fs::write(sibling(&src_worker, ".wal-replay-pending"), b"stale").unwrap();
+        std::fs::write(sibling(&src_worker, ".lease-epoch"), b"3").unwrap();
+
+        let moved = move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+        assert_eq!(moved, HandoffMove::Quarantined);
+        assert_eq!(
+            std::fs::read(sibling(&dst_worker, ".epoch")).unwrap(),
+            b"9",
+            "destination epoch is not rolled back"
+        );
+        assert_eq!(
+            std::fs::read(sibling(&dst_worker, ".wal-replay-pending")).unwrap(),
+            b"newer",
+            "destination replay marker is not replaced"
+        );
+        assert!(
+            !sibling(&dst_worker, ".lease-epoch").exists(),
+            "no source orphan moves once any sibling conflicts"
+        );
+        assert_eq!(std::fs::read(dst.join("obj1.sqlite")).unwrap(), b"newer-db");
+        let qname = format!("{key}{QUARANTINE_SUFFIX}");
+        assert!(
+            src_worker.join(&qname).is_dir(),
+            "an anchor dir reserves the generation for the sweep"
+        );
+        assert!(src_worker
+            .join(format!("{qname}{QUARANTINE_SINCE_SUFFIX}"))
+            .is_file());
+        for (suffix, body) in [
+            (".epoch", &b"3"[..]),
+            (".wal-replay-pending", &b"stale"[..]),
+            (".lease-epoch", &b"3"[..]),
+        ] {
+            assert!(
+                !sibling(&src_worker, suffix).exists(),
+                "{suffix} left its stranded name"
+            );
+            assert_eq!(
+                std::fs::read(src_worker.join(format!("{qname}-sib-{key}{suffix}"))).unwrap(),
+                body,
+                "{suffix} is kept as quarantine evidence"
+            );
+        }
+
+        // Nothing is left to recover: the next launch is a plain
+        // `NoLocalSource` and the destination still keeps its copies.
+        let again = move_class_dir(&tenant, "w1", &key, &dst).unwrap();
+        assert_eq!(again, HandoffMove::NoLocalSource);
+        assert_eq!(std::fs::read(sibling(&dst_worker, ".epoch")).unwrap(), b"9");
+        assert_eq!(
+            std::fs::read(sibling(&dst_worker, ".wal-replay-pending")).unwrap(),
+            b"newer"
         );
     }
 
