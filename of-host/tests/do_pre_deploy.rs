@@ -5,7 +5,7 @@ use of_host::do_migration::{
     admin::{router, AdminState},
     Migrator,
 };
-use of_host::do_placement::{DoPlacement, PlacementEpoch, PlacementScope};
+use of_host::do_placement::{DoPlacement, PlacementEpoch, PlacementError, PlacementScope};
 use of_host::do_placement_store::{
     pin_matches, ManifestDoPlacement, PreDeployPinPolicy, SnapKind, SnapRef,
 };
@@ -575,6 +575,56 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
     );
 }
 
+#[test]
+fn stale_predeploy_pin_cas_is_refused_after_lease_moves() {
+    let fx = Fx::new("stale-pin-cas");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let snap = upload_snapshot(
+        &fx.store,
+        &fx.plc,
+        &fx.scope,
+        lease.epoch,
+        9_999,
+        &fx.dir.path().join("snap-tmp"),
+        SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    fx.clock.fetch_add(70_000, Ordering::SeqCst);
+    let clk2 = fx.clock.clone();
+    let other = ManifestDoPlacement::new(fx.store.clone(), "cell-other", 60_000, 5_000)
+        .with_clock(Arc::new(move || clk2.load(Ordering::SeqCst)));
+    let lease2 = other.acquire(&fx.scope).unwrap();
+    assert!(lease2.epoch > lease.epoch);
+    let err = fx
+        .plc
+        .pin_committed_pre_deploy_snapshot(
+            &fx.scope,
+            lease.epoch,
+            &snap,
+            "v-old",
+            "v-new",
+            PreDeployPinPolicy {
+                keep: 3,
+                retention_ms: 60_000,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PlacementError::Fenced { current, .. } if current == lease2.epoch.0
+    ));
+    assert!(
+        other
+            .record(&fx.scope)
+            .unwrap()
+            .unwrap()
+            .pre_deploy_pins
+            .is_empty(),
+        "a stale deploy must not pin onto the successor's record"
+    );
+}
+
 #[tokio::test]
 async fn low_free_space_skips_new_predeploy_pin_without_copying() {
     let fx = Fx::new("low-disk");
@@ -643,6 +693,33 @@ async fn failed_predeploy_midstage_leaves_no_staging_entry() {
     assert!(
         left.is_empty(),
         "failed pre-deploy upload leaked staging: {left:?}"
+    );
+}
+
+#[test]
+fn panicking_snapshot_attempt_still_removes_staging() {
+    let fx = Fx::new("predeploy-panic-cleanup");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let tmp_root = fx.dir.path().join("panic-stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let panic_hook = || panic!("forced panic after the image was staged");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = upload_snapshot(
+            &fx.store,
+            &fx.plc,
+            &fx.scope,
+            lease.epoch,
+            8_888,
+            &tmp_root,
+            SnapKind::Periodic,
+            Some(&panic_hook),
+        );
+    }));
+    assert!(caught.is_err(), "the injected hook must panic");
+    let left: Vec<_> = std::fs::read_dir(&tmp_root).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "panic during snapshot upload leaked staging: {left:?}"
     );
 }
 

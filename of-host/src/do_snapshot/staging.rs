@@ -46,8 +46,33 @@ fn tree_size(path: &Path) -> u64 {
 /// root. Call only before any snapshot can start in this process. Returns the
 /// number of removed entries and their approximate recursive bytes.
 pub fn sweep_stale_snapshot_temps(root: &Path) -> SnapshotStagingSweep {
+    // A leftover symlink must never redirect the wholesale sweep into a
+    // directory outside the dedicated staging root. Startup removes only a
+    // real directory's entries; a non-directory or unreadable root is one
+    // failed sweep item so the operator gets the warning instead of silence.
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return SnapshotStagingSweep::default()
+        }
+        Err(_) => {
+            return SnapshotStagingSweep {
+                failed: 1,
+                ..SnapshotStagingSweep::default()
+            }
+        }
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return SnapshotStagingSweep {
+            failed: 1,
+            ..SnapshotStagingSweep::default()
+        };
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
-        return SnapshotStagingSweep::default();
+        return SnapshotStagingSweep {
+            failed: 1,
+            ..SnapshotStagingSweep::default()
+        };
     };
     let mut swept = SnapshotStagingSweep::default();
     for entry in entries {
@@ -130,5 +155,21 @@ mod tests {
             sweep_stale_snapshot_temps(&root.path().join("missing")),
             SnapshotStagingSweep::default()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_sweep_refuses_a_symlinked_staging_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let victim = outside.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let root = dir.path().join("do-snap-tmp");
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        let swept = sweep_stale_snapshot_temps(&root);
+        assert_eq!(swept.entries, 0);
+        assert_eq!(swept.failed, 1);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     }
 }

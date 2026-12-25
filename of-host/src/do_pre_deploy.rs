@@ -190,6 +190,7 @@ fn pin_snapshot(
 ) -> PreDeployClassOutcome {
     match ctx.placement.pin_committed_pre_deploy_snapshot(
         &plan.scope,
+        plan.epoch,
         snap,
         &plan.replaced_version,
         &plan.version,
