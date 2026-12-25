@@ -389,25 +389,38 @@ with an unchanged worker version takes no pre-deploy snapshot.
   Bounded pins, expired pins, and the usual two-snapshot rotation are cleaned
   up by later commits; a class purge removes the whole class prefix, pins
   included.
-- **Rapid deploys.** If a verified snapshot of the class was committed within
-  the reuse window (default 60 seconds), that snapshot is pinned again
-  instead of copying the class a second time.
+- **Rapid and unchanged deploys.** If a verified snapshot of the class was
+  committed within the reuse window (default 60 seconds), that snapshot is
+  pinned again instead of copying the class a second time. Outside the window,
+  the newest pin can still be reused when the source-file hashes recorded with
+  it prove that the complete class directory, including SQLite WAL/journal
+  sidecars, has not changed since that pin. Any write, missing fingerprint or
+  unreadable file falls back to a fresh copy.
 - **Unused classes.** A class that has never stored data has nothing to copy.
   It counts as `outcome="empty"` and does not stop a strict deploy.
-- **Time limit and strict mode.** The step has a time limit (default 60
-  seconds). By default, a failure or timeout logs a warning, bumps
-  `of_host_do_pre_deploy_snapshots_total{outcome="failed"|"timeout"}`, and
-  continues the deploy. With `preDeployStrict = true` the deploy is stopped
-  and the old generation keeps serving (with the usual bounded retry).
-  `of_host_do_pre_deploy_snapshot_seconds` measures the added deploy time per
-  class.
-- **Cost.** Each pre-deploy snapshot is a full copy of the class's SQLite files
-  in the object store while its pin is active, in addition to the two newest
-  snapshots. With the defaults, up to 3 extra copies per class for 24 hours;
-  size disk scratch space and object storage for that (for example, a 1 GB
-  class can hold up to about 3 GB of pinned pre-deploy copies plus its normal
-  snapshot retention). The staging copy on local disk is removed after every
-  attempt.
+- **Time limit, free space and strict mode.** The step has a time limit
+  (default 60 seconds). A fresh copy starts only while the snapshot staging
+  volume has at least `preDeployFreeFloorBytes` free (default 2 GiB; `0`
+  disables the floor); reuse is attempted first because it does not need a
+  local copy. By default, a failure, timeout or low-disk skip logs a warning,
+  bumps `of_host_do_pre_deploy_snapshots_total` with outcome `failed`,
+  `timeout` or `skipped_low_disk`, and continues the deploy. With
+  `preDeployStrict = true` the deploy is stopped and the old generation keeps
+  serving (with the usual bounded retry). `of_host_do_pre_deploy_snapshot_seconds`
+  measures the added deploy time per class.
+- **Cost and observability.** Each fresh pre-deploy snapshot is a full copy
+  of the class's SQLite files in the object store while its pin is active, in
+  addition to the two newest snapshots. Reusing an unchanged pin avoids the
+  extra copy, so back-to-back deploys of a class whose data does not change do
+  not multiply storage. With the defaults, up to 3 extra copies per class for
+  24 hours remain possible when the data does change; size disk scratch space
+  and object storage for that. Unchanged detection adds read-only source-file
+  hashing inside the same deploy time limit. The staging copy on local disk is
+  removed after every attempt, and any crash orphan under `do-snap-tmp` is
+  swept at host startup. `of_host_do_snapshot_class_bytes` reports the latest
+  committed baseline bytes per class, `of_host_do_pre_deploy_pin_bytes` the
+  retained pin bytes per class, and `of_host_do_snapshot_staging_bytes` the
+  bytes currently present in the staging root.
 - **Limits.** The old generation keeps writing between the snapshot and the
   switch, so those writes are in the live database but not in the pre-deploy
   snapshot. Restoring a pre-deploy snapshot also discards every write made
@@ -512,10 +525,11 @@ Settings live in `[doSnapshots]` of `of-host.toml`:
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `preDeployTimeoutMs` | `60000` | `1`-`600000` | Time limit for the pre-deploy snapshot step in ms. |
-| `preDeployStrict` | `false` | boolean | Stop the deploy and keep the old generation serving on failure/timeout instead of continuing. |
+| `preDeployStrict` | `false` | boolean | Stop the deploy and keep the old generation serving on failure/timeout/low-disk skip instead of continuing. |
 | `preDeployKeep` | `3` | `1`-`32` | Number of pre-deploy deploys pinned per class. |
 | `preDeployRetentionMs` | `86400000` (24h) | `1000`-`2592000000` | Pin lifetime per pre-deploy snapshot. |
-| `preDeployReuseMs` | `60000` | `0`-`3600000` | Reuse a committed snapshot younger than this instead of copying; `0` disables reuse. |
+| `preDeployReuseMs` | `60000` | `0`-`3600000` | Reuse a committed snapshot younger than this instead of copying; older pins are reused only when source hashes prove the class unchanged; `0` disables reuse. |
+| `preDeployFreeFloorBytes` | `2147483648` (2 GiB) | `0`-`1099511627776` | Free bytes required on the snapshot staging volume before a fresh pre-deploy copy; `0` disables the floor. |
 
 The pre-deploy snapshots are per class, and the step's timeout covers the
 whole step across the classes of one deploy; classes not reached are reported
@@ -668,6 +682,12 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-25: Durable Object snapshot staging under `do-snap-tmp` is swept at
+  host startup and removed after every snapshot attempt. Unchanged pre-deploy
+  pins can be reused beyond the rapid-deploy window when source-file hashes
+  match, fresh pins start only above the new `preDeployFreeFloorBytes` floor
+  (default 2 GiB), and per-class snapshot/pin
+  plus staging bytes are exported as metrics.
 - 2026-12-23: The cold-start hold now fails fast with the retryable `503`
   `host_starting` (and `Retry-After: 1`) when the owning tenant cannot
   plausibly serve before the request's deadline (assembly or non-retryable

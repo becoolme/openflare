@@ -149,10 +149,13 @@ impl ManifestDoPlacement {
     }
 
     /// Pin an already-committed snapshot (rapid-deploy reuse) without
-    /// copying or committing again.
+    /// copying or committing again. The pin CAS is fenced on the caller's
+    /// current lease epoch: a deploy that lost the class between planning
+    /// and pinning must not mutate the successor's placement record.
     pub fn pin_committed_pre_deploy_snapshot(
         &self,
         scope: &PlacementScope,
+        at_epoch: PlacementEpoch,
         snap: &SnapRef,
         replaced_version: &str,
         version: &str,
@@ -167,6 +170,12 @@ impl ManifestDoPlacement {
             let Some((mut rec, etag)) = self.get(scope)? else {
                 return Err(PlacementError::Precondition("no placement record".into()));
             };
+            if rec.epoch != at_epoch.0 || rec.holder != self.holder {
+                return Err(PlacementError::Fenced {
+                    current: rec.epoch,
+                    until_ms: 0,
+                });
+            }
             let now = self.now_ms();
             let pin = make_pin(snap, replaced_version, version, now, policy);
             prune_and_add_pin(&mut rec, pin, policy, now);

@@ -31,6 +31,8 @@ use std::sync::Arc;
 mod local_check;
 mod pre_deploy;
 mod replaced_backup;
+mod source_marks;
+mod staging;
 use local_check::classify_local;
 #[cfg(test)]
 pub(crate) use local_check::local_restore_state;
@@ -41,6 +43,9 @@ use replaced_backup::{
     fresh_replaced_backup_path, prune_replaced_backups, REPLACED_BAK_KEEP,
     REPLACED_BAK_MAX_TOTAL_BYTES,
 };
+pub(crate) use source_marks::source_matches_marks;
+pub use staging::{log_staging_sweep, sweep_stale_snapshot_temps, SnapshotStagingSweep};
+pub(crate) use staging::{record_staging_bytes_metric, StagingCleanup};
 
 #[derive(Debug)]
 pub enum DoSnapOp {
@@ -121,16 +126,14 @@ pub fn upload_snapshot(
     let stage_n = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stage = tmp_root.join(format!("snap-{}-{seq}-{stage_n}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
-    let res = upload_staged(
-        store, placement, scope, epoch, seq, &stage, kind, image_hook,
-    );
     // The stage is a full scratch copy of the class — it must never
-    // outlive the attempt, success OR failure. `seq = now_ms` mints a
-    // fresh name per attempt, so removing it only on success leaks one
-    // more copy per failed upload: fastest exactly when the disk is
-    // already filling up.
-    let _ = std::fs::remove_dir_all(&stage);
-    res
+    // outlive the attempt, success OR failure. The guard, rather than a
+    // cleanup statement after the call, also covers a panic unwinding
+    // out of the upload before that statement could run.
+    let _cleanup = StagingCleanup::new(&stage);
+    upload_staged(
+        store, placement, scope, epoch, seq, &stage, kind, image_hook,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1536,6 +1539,7 @@ mod tests {
             epoch,
             seq,
             files,
+            source_marks: Vec::new(),
         };
         let snap = SnapRef {
             manifest_key: snap_manifest_key(&key, epoch, seq),

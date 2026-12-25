@@ -81,6 +81,16 @@ struct PdFx {
 }
 
 fn pd_fixture(tag: &str, strict: bool, timeout_ms: u64, damaged: bool) -> PdFx {
+    pd_fixture_with_floor(tag, strict, timeout_ms, damaged, 0)
+}
+
+fn pd_fixture_with_floor(
+    tag: &str,
+    strict: bool,
+    timeout_ms: u64,
+    damaged: bool,
+    free_floor_bytes: u64,
+) -> PdFx {
     let dir = tempfile::tempdir().unwrap();
     let tenant_dir = dir.path().join("do-t");
     let class_dir = tenant_dir.join("w").join(PD_KEY);
@@ -122,6 +132,7 @@ fn pd_fixture(tag: &str, strict: bool, timeout_ms: u64, damaged: bool) -> PdFx {
             pre_deploy_keep: 3,
             pre_deploy_retention_ms: 24 * 3600 * 1000,
             pre_deploy_reuse_ms: 60_000,
+            pre_deploy_free_floor_bytes: free_floor_bytes,
             wal: None,
         })),
         ..Default::default()
@@ -323,6 +334,58 @@ async fn pre_deploy_failure_stops_deploy_in_strict_mode_and_old_keeps_serving() 
     );
     assert!(fx.actor.retry_at.is_some(), "bounded retry armed");
     assert!(fx.actor.runtime.endpoint_slot("w").is_some());
+}
+
+#[tokio::test]
+async fn low_disk_pre_deploy_skip_continues_deploy_in_default_mode() {
+    let tag = "pd-default-low-disk";
+    let before = pre_deploy_metric(tag, "skipped_low_disk");
+    let mut fx = pd_fixture_with_floor(tag, false, 60_000, false, u64::MAX);
+    let new_spec = fx.new_spec.clone();
+    fx.actor
+        .launch_after_preflight(Box::new(new_spec.clone()), &new_spec);
+    let ev = next_pre_deploy_done(&mut fx.actor).await;
+    fx.actor.on_ev(ev);
+    assert_eq!(pre_deploy_metric(tag, "skipped_low_disk") - before, 1.0);
+    assert!(
+        fx.plc
+            .record(&fx.scope)
+            .unwrap()
+            .unwrap()
+            .pre_deploy_pins
+            .is_empty(),
+        "low-disk skip does not create or refresh a pin"
+    );
+    assert!(
+        fx.actor.runtime.switch_gate.active(),
+        "non-strict low-disk skip continues the deploy"
+    );
+    assert!(fx.actor.active.is_none());
+    assert_eq!(fx.actor.draining.len(), 1);
+}
+
+#[tokio::test]
+async fn low_disk_pre_deploy_skip_stops_deploy_in_strict_mode() {
+    let tag = "pd-strict-low-disk";
+    let before = pre_deploy_metric(tag, "skipped_low_disk");
+    let mut fx = pd_fixture_with_floor(tag, true, 60_000, false, u64::MAX);
+    let new_spec = fx.new_spec.clone();
+    fx.actor
+        .launch_after_preflight(Box::new(new_spec.clone()), &new_spec);
+    let ev = next_pre_deploy_done(&mut fx.actor).await;
+    fx.actor.on_ev(ev);
+    assert_eq!(pre_deploy_metric(tag, "skipped_low_disk") - before, 1.0);
+    assert_eq!(fx.actor.active.as_ref().map(|g| g.id), Some(fx.old_id));
+    assert!(fx.actor.draining.is_empty());
+    assert!(!fx.actor.runtime.switch_gate.active());
+    assert!(fx.actor.runtime.serving());
+    assert!(fx
+        .actor
+        .runtime
+        .last_error()
+        .as_deref()
+        .is_some_and(|e| e.starts_with("pre-deploy-snapshot")));
+    assert!(fx.actor.retry_at.is_some());
 }
 
 #[tokio::test]

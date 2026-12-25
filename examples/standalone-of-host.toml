@@ -82,6 +82,7 @@ jitterMs = 30000
 # preDeployKeep = 3
 # preDeployRetentionMs = 86400000
 # preDeployReuseMs = 60000
+# preDeployFreeFloorBytes = 2147483648
 
 [supervisor]
 readyTimeoutMs = 10000

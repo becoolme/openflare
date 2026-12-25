@@ -506,26 +506,14 @@ async fn run_async(
     deps.log_hub = log_hub.clone();
     deps.placement = placement.clone();
     // P3c-2: snapshot surface (same store + concrete manifest impl)
-    // + migration coordinator shared with the control listener.
+    // + migration coordinator shared with the control listener. Sweep staging
+    // unconditionally: no snapshot can be running this early in startup.
+    let snap_tmp_root = config.work_dir.join("do-snap-tmp");
+    let swept = of_host::do_snapshot::sweep_stale_snapshot_temps(&snap_tmp_root);
+    of_host::do_snapshot::log_staging_sweep(&snap_tmp_root, swept);
     let (do_snap_ctx, do_migrator) = match &do_pair {
         Some((store, manifest)) => {
-            let snap_cfg =
-                config
-                    .do_snapshots
-                    .clone()
-                    .unwrap_or(of_host::config::DoSnapshotsConfig {
-                        interval_ms: 300_000,
-                        jitter_ms: 30_000,
-                        departing_max_ms: 15 * 60_000,
-                        xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
-                        departing_retry_base_ms: 2_000,
-                        departing_retry_cap_ms: 60_000,
-                        pre_deploy_timeout_ms: 60_000,
-                        pre_deploy_strict: false,
-                        pre_deploy_keep: 3,
-                        pre_deploy_retention_ms: 24 * 3600 * 1000,
-                        pre_deploy_reuse_ms: 60_000,
-                    });
+            let snap_cfg = config.do_snapshots.clone().unwrap_or_default();
             // WAL1: [doWal] — resolve clamps; out-of-range values
             // fall back to defaults with a warning (fail closed).
             let (wal_cfg, wal_warns) = config
@@ -566,7 +554,7 @@ async fn run_async(
             let ctx = std::sync::Arc::new(of_host::supervisor::DoSnapCtx {
                 store: store.clone(),
                 placement: manifest.clone(),
-                tmp_root: config.work_dir.join("do-snap-tmp"),
+                tmp_root: snap_tmp_root,
                 wal,
                 interval_ms: snap_cfg.interval_ms(),
                 jitter_ms: snap_cfg.jitter_ms(),
@@ -579,6 +567,7 @@ async fn run_async(
                 pre_deploy_keep: snap_cfg.pre_deploy_keep(),
                 pre_deploy_retention_ms: snap_cfg.pre_deploy_retention_ms(),
                 pre_deploy_reuse_ms: snap_cfg.pre_deploy_reuse_ms(),
+                pre_deploy_free_floor_bytes: snap_cfg.pre_deploy_free_floor_bytes(),
             });
             // P3c-2-r1: stage timeout is DERIVED from the lease
             // params (the fenced writer's worst-case stop-write

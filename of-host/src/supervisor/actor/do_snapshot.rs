@@ -27,6 +27,7 @@ impl Actor {
         let Some(snap) = self.deps.do_snap.clone() else {
             return;
         };
+        crate::do_snapshot::record_staging_bytes_metric(&snap.tmp_root);
         if self.pre_deploy.is_some() {
             return;
         }
@@ -264,6 +265,11 @@ impl Actor {
                     "of_host_do_snapshots_total",
                     &[("tenant", &self.tenant_id), ("outcome", "ok")],
                     1.0,
+                );
+                r_m.set(
+                    "of_host_do_snapshot_class_bytes",
+                    &[("tenant", &self.tenant_id), ("class", class_key)],
+                    r.bytes as f64,
                 );
                 r_m.observe(
                     "of_host_do_snapshot_bytes",

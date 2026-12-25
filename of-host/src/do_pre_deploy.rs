@@ -5,10 +5,12 @@
 //! supervisor dispatches it off-actor before the serialized switch
 //! opens). Each class is snapshotted under its old lease epoch; a
 //! recent committed snapshot is reused by pinning it instead of
-//! copying. Success pins the snapshot on the placement record; failures
-//! and timeouts return results to the actor, which counts/logs them and
-//! either continues (default) or keeps the old generation serving
-//! (strict).
+//! copying, and an older pin is reused when source-file hashes prove
+//! the class unchanged. A fresh copy starts only above the configured
+//! staging-volume free-space floor. Success pins the snapshot on the
+//! placement record; failures, timeouts and low-disk skips return
+//! results to the actor, which counts/logs them and either continues
+//! (default) or keeps the old generation serving (strict).
 //!
 //! Restore is an explicit operator action: the chosen pinned snapshot is
 //! restored only after the class is stopped and fenced, the replaced
@@ -25,6 +27,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -51,6 +54,14 @@ pub enum PreDeployClassOutcome {
     /// The class never stored anything: workerd creates the class
     /// directory on the first object, so there is nothing to copy.
     Empty,
+    /// The staging volume is below the configured free-space floor (or its
+    /// free space cannot be measured), so no fresh copy starts. Reuse is
+    /// attempted before this check, so this
+    /// outcome means even the reuse path could not prove the class unchanged.
+    SkippedLowDisk {
+        free_bytes: Option<u64>,
+        floor_bytes: u64,
+    },
     Failed(String),
     Timeout,
 }
@@ -70,7 +81,9 @@ impl PreDeployClassResult {
     pub fn is_failure(&self) -> bool {
         matches!(
             self.outcome,
-            PreDeployClassOutcome::Failed(_) | PreDeployClassOutcome::Timeout
+            PreDeployClassOutcome::SkippedLowDisk { .. }
+                | PreDeployClassOutcome::Failed(_)
+                | PreDeployClassOutcome::Timeout
         )
     }
 }
@@ -80,6 +93,155 @@ fn policy_from_ctx(ctx: &DoSnapCtx) -> PreDeployPinPolicy {
         keep: ctx.pre_deploy_keep.max(1),
         retention_ms: ctx.pre_deploy_retention_ms,
     }
+}
+
+#[cfg(unix)]
+fn volume_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut cursor = Some(path);
+    let mut existing = None;
+    while let Some(p) = cursor {
+        match p.try_exists() {
+            Ok(true) => {
+                existing = Some(p);
+                break;
+            }
+            Ok(false) => cursor = p.parent(),
+            // An unreadable existing path is not proof that the parent is on
+            // the same volume (the path itself may be the data-volume mount).
+            // Treat measurement as unavailable instead of charging the floor
+            // to the wrong filesystem.
+            Err(_) => return None,
+        }
+    }
+    let path = existing?;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` points at
+    // writable memory sized for `statvfs`; the return code is checked before
+    // the structure is read.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned success, so the kernel initialized the struct.
+    let stat = unsafe { stat.assume_init() };
+    let fragment = if stat.f_frsize != 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    // `fsblkcnt_t` is u32 on macOS and u64 on Linux, so the cast is only
+    // redundant on some targets.
+    #[allow(clippy::unnecessary_cast)]
+    let available = stat.f_bavail as u64;
+    available.checked_mul(fragment)
+}
+
+#[cfg(not(unix))]
+fn volume_free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn reuse_manifest(
+    ctx: &DoSnapCtx,
+    plan: &PreDeployClassPlan,
+    snap: &SnapRef,
+    why: &'static str,
+) -> Option<of_sql::do_snap::SnapshotMeta> {
+    let obj = match of_objstore::block_on_store(ctx.store.get(&snap.manifest_key)) {
+        Ok(Some(obj)) => obj,
+        Ok(None) => {
+            tracing::warn!(
+                tenant = %plan.scope.tenant,
+                class = %plan.scope.class_key,
+                "{why} manifest missing during pre-deploy reuse check; taking a fresh snapshot"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                tenant = %plan.scope.tenant,
+                class = %plan.scope.class_key,
+                %e,
+                "{why} manifest unreadable during pre-deploy reuse check; taking a fresh snapshot"
+            );
+            return None;
+        }
+    };
+    let meta: of_sql::do_snap::SnapshotMeta = match serde_json::from_slice(&obj.body) {
+        Ok(meta) => meta,
+        Err(e) => {
+            tracing::warn!(
+                tenant = %plan.scope.tenant,
+                class = %plan.scope.class_key,
+                %e,
+                "{why} manifest corrupt during pre-deploy reuse check; taking a fresh snapshot"
+            );
+            return None;
+        }
+    };
+    if let Err(e) = of_sql::do_snap::validate_snapshot_meta(&meta) {
+        tracing::warn!(
+            tenant = %plan.scope.tenant,
+            class = %plan.scope.class_key,
+            %e,
+            "{why} manifest invalid during pre-deploy reuse check; taking a fresh snapshot"
+        );
+        return None;
+    }
+    (meta.epoch == snap.epoch && meta.seq == snap.seq).then_some(meta)
+}
+
+fn pin_snapshot(
+    ctx: &DoSnapCtx,
+    plan: &PreDeployClassPlan,
+    snap: &SnapRef,
+    policy: PreDeployPinPolicy,
+) -> PreDeployClassOutcome {
+    match ctx.placement.pin_committed_pre_deploy_snapshot(
+        &plan.scope,
+        plan.epoch,
+        snap,
+        &plan.replaced_version,
+        &plan.version,
+        policy,
+    ) {
+        Ok(()) => PreDeployClassOutcome::Reused { snap: snap.clone() },
+        Err(e) => PreDeployClassOutcome::Failed(e.to_string()),
+    }
+}
+
+fn record_class_bytes(scope: &PlacementScope, bytes: u64) {
+    crate::metrics::registry().set(
+        "of_host_do_snapshot_class_bytes",
+        &[
+            ("tenant", scope.tenant.as_str()),
+            ("class", scope.class_key.as_str()),
+        ],
+        bytes as f64,
+    );
+}
+
+fn record_pin_bytes(ctx: &DoSnapCtx, scope: &PlacementScope) {
+    let Ok(Some(rec)) = ctx.placement.record(scope) else {
+        return;
+    };
+    // Count every pin still present on the placement record, including an
+    // expired one awaiting the next commit's pruning: its objects still occupy
+    // snapshot storage until that pruning runs.
+    let bytes = rec
+        .pre_deploy_pins
+        .iter()
+        .fold(0u64, |sum, p| sum.saturating_add(p.snapshot.bytes));
+    crate::metrics::registry().set(
+        "of_host_do_pre_deploy_pin_bytes",
+        &[
+            ("tenant", scope.tenant.as_str()),
+            ("class", scope.class_key.as_str()),
+        ],
+        bytes as f64,
+    );
 }
 
 fn snapshot_one(
@@ -122,48 +284,64 @@ fn snapshot_one(
     if rec.snapshot.is_none() && matches!(plan.scope.class_dir.try_exists(), Ok(false)) {
         return (PreDeployClassOutcome::Empty, false);
     }
-    let reuse_window = ctx.pre_deploy_reuse_ms;
     if let Some(cur) = &rec.snapshot {
-        let fresh = reuse_window > 0 && now_ms.saturating_sub(cur.at_ms) <= reuse_window;
-        if fresh {
-            // Reuse only a snapshot whose manifest is still present;
-            // otherwise fall through to a fresh copy instead of pinning
-            // a ref a restore could never load.
-            let present = match of_objstore::block_on_store(ctx.store.get(&cur.manifest_key)) {
-                Ok(Some(_)) => true,
-                Ok(None) => {
-                    tracing::warn!(
-                        tenant = %plan.scope.tenant,
-                        class = %plan.scope.class_key,
-                        "recent snapshot manifest missing during pre-deploy reuse check; taking a fresh snapshot"
-                    );
-                    false
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        tenant = %plan.scope.tenant,
-                        class = %plan.scope.class_key,
-                        %e,
-                        "recent snapshot manifest unreadable during pre-deploy reuse check; taking a fresh snapshot"
-                    );
-                    false
-                }
-            };
-            if present {
+        record_class_bytes(&plan.scope, cur.bytes);
+    }
+    let reuse_window = ctx.pre_deploy_reuse_ms;
+    if reuse_window > 0 {
+        // Preserve the original rapid-deploy rule: a verified snapshot inside
+        // the time window is pinned without proving the live files unchanged.
+        if let Some(cur) = &rec.snapshot {
+            let fresh = now_ms.saturating_sub(cur.at_ms) <= reuse_window;
+            if fresh && reuse_manifest(ctx, plan, cur, "recent snapshot").is_some() {
                 if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
                     return (PreDeployClassOutcome::Timeout, false);
                 }
-                return match ctx.placement.pin_committed_pre_deploy_snapshot(
-                    &plan.scope,
-                    cur,
-                    &plan.replaced_version,
-                    &plan.version,
-                    policy,
-                ) {
-                    Ok(()) => (PreDeployClassOutcome::Reused { snap: cur.clone() }, false),
-                    Err(e) => (PreDeployClassOutcome::Failed(e.to_string()), false),
-                };
+                return (pin_snapshot(ctx, plan, cur, policy), false);
             }
+        }
+        // Outside that window, reuse is still safe when the newest pin's
+        // source fingerprints prove the complete live file set is unchanged.
+        // The hashes cover data-bearing SQLite sidecars too; any missing mark,
+        // extra file, read error or write falls through to a full snapshot.
+        if let Some(pin) = rec
+            .pre_deploy_pins
+            .iter()
+            .rev()
+            .find(|p| p.expires_at_ms > now_ms)
+        {
+            let snap = pin.snapshot.clone();
+            if let Some(meta) = reuse_manifest(ctx, plan, &snap, "pinned snapshot") {
+                let unchanged = crate::do_snapshot::source_matches_marks(
+                    &plan.scope.class_dir,
+                    &meta,
+                    Some(deadline),
+                    Some(cancel),
+                );
+                if unchanged {
+                    if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        return (PreDeployClassOutcome::Timeout, false);
+                    }
+                    return (pin_snapshot(ctx, plan, &snap, policy), false);
+                }
+            }
+        }
+    }
+    let floor = ctx.pre_deploy_free_floor_bytes;
+    if floor > 0 {
+        let free_bytes = volume_free_bytes(&ctx.tmp_root);
+        let below_floor = match free_bytes {
+            Some(free) => free < floor,
+            None => true,
+        };
+        if below_floor {
+            return (
+                PreDeployClassOutcome::SkippedLowDisk {
+                    free_bytes,
+                    floor_bytes: floor,
+                },
+                false,
+            );
         }
     }
     let seq = match &rec.snapshot {
@@ -202,7 +380,10 @@ fn snapshot_one(
             .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
     );
     let outcome = match res {
-        Ok(snap) => PreDeployClassOutcome::Committed { snap },
+        Ok(snap) => {
+            record_class_bytes(&plan.scope, snap.bytes);
+            PreDeployClassOutcome::Committed { snap }
+        }
         Err(crate::do_snapshot::DoSnapOp::Timeout) => PreDeployClassOutcome::Timeout,
         Err(e) => PreDeployClassOutcome::Failed(e.to_string()),
     };
@@ -227,6 +408,7 @@ pub fn run_pre_deploy_snapshots(
         } else {
             snapshot_one(ctx, plan, ctx.placement.now_ms(), deadline, cancel)
         };
+        record_pin_bytes(ctx, &plan.scope);
         out.push(PreDeployClassResult {
             scope: plan.scope.clone(),
             outcome,

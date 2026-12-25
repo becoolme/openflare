@@ -83,6 +83,7 @@ fn put_snapshot(
         epoch: EPOCH,
         seq: SEQ,
         files: metas,
+        source_marks: Vec::new(),
     };
     let manifest_key = snap_manifest_key(CK, EPOCH, SEQ);
     put_bytes(store, &manifest_key, &serde_json::to_vec(&meta).unwrap());

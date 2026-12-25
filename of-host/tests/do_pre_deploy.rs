@@ -5,7 +5,7 @@ use of_host::do_migration::{
     admin::{router, AdminState},
     Migrator,
 };
-use of_host::do_placement::{DoPlacement, PlacementEpoch, PlacementScope};
+use of_host::do_placement::{DoPlacement, PlacementEpoch, PlacementError, PlacementScope};
 use of_host::do_placement_store::{
     pin_matches, ManifestDoPlacement, PreDeployPinPolicy, SnapKind, SnapRef,
 };
@@ -74,12 +74,11 @@ impl Fx {
                 .with_clock(Arc::new(move || clk.load(Ordering::SeqCst))),
         );
         let scope = PlacementScope {
-            tenant: "ten".into(),
+            tenant: format!("ten-{tag}"),
             worker: "w".into(),
             class_key: key,
             class_dir,
         };
-        let _ = tag;
         Fx {
             dir,
             store,
@@ -107,9 +106,38 @@ impl Fx {
             pre_deploy_keep: 3,
             pre_deploy_retention_ms: 24 * 3600 * 1000,
             pre_deploy_reuse_ms: reuse_ms,
+            pre_deploy_free_floor_bytes: 0,
             wal: None,
         }
     }
+}
+
+fn gauge_value(metric: &str, tenant: &str, class: &str) -> Option<f64> {
+    let tenant = format!("tenant=\"{tenant}\"");
+    let class = format!("class=\"{class}\"");
+    of_host::metrics::registry()
+        .render()
+        .lines()
+        .find_map(|line| {
+            if line.starts_with(metric) && line.contains(&tenant) && line.contains(&class) {
+                line.rsplit_once(' ')?.1.parse().ok()
+            } else {
+                None
+            }
+        })
+}
+
+async fn object_keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
+    let mut keys: Vec<String> = store
+        .list(prefix)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    keys.sort();
+    keys
 }
 
 async fn predeploy_upload(
@@ -307,6 +335,20 @@ async fn pre_deploy_pins_are_bounded_expire_and_survive_restart_and_lease_change
         .pre_deploy_pins
         .iter()
         .any(|p| p.snapshot.seq == snaps[0].seq));
+    let retained_bytes = rec
+        .pre_deploy_pins
+        .iter()
+        .map(|p| p.snapshot.bytes)
+        .sum::<u64>();
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(retained_bytes as f64),
+        "post-commit GC publishes the retained pin bytes"
+    );
 
     // Recreate the placement client (host restart) with a new clock and
     // then fence/acquire under a different holder/epoch: pins survive.
@@ -365,6 +407,29 @@ async fn pre_deploy_pins_are_bounded_expire_and_survive_restart_and_lease_change
         .pre_deploy_pins
         .iter()
         .any(|p| p.snapshot.manifest_key == newer.manifest_key));
+    assert_eq!(
+        gauge_value(
+            "of_host_do_snapshot_class_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(newer.bytes as f64),
+        "a direct snapshot commit publishes the latest baseline bytes"
+    );
+    let retained_bytes = rec4
+        .pre_deploy_pins
+        .iter()
+        .map(|p| p.snapshot.bytes)
+        .sum::<u64>();
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(retained_bytes as f64),
+        "expiry pruning refreshes the pin-bytes gauge"
+    );
     assert!(
         fx.store
             .get(&snaps[0].manifest_key)
@@ -402,11 +467,7 @@ async fn recent_verified_snapshot_is_reused_by_pinning_instead_of_copying() {
         None,
     )
     .unwrap();
-    let before_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let before_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     let ctx = fx.snap_ctx(false, 60_000, 60_000);
     let plan = PreDeployClassPlan {
         scope: fx.scope.clone(),
@@ -438,19 +499,295 @@ async fn recent_verified_snapshot_is_reused_by_pinning_instead_of_copying() {
         rec.pre_deploy_pins[0].snapshot.manifest_key,
         recent.manifest_key
     );
-    let after_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let after_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     assert_eq!(
-        before_children.common_prefixes, after_children.common_prefixes,
-        "no copy or new epoch directory was created"
+        before_keys, after_keys,
+        "rapid reuse must not write any new snapshot object"
     );
     // The restored reuse pin is a real snapshot and restores.
     let mut target = fx.scope.clone();
     target.class_dir = fx.dir.path().join("restored-reuse");
     assert!(restore_snapshot(&fx.store, &recent, &target, false, None).unwrap());
+}
+
+#[tokio::test]
+async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
+    let fx = Fx::new("unchanged-reuse");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let first = predeploy_upload(
+        &fx,
+        lease.epoch,
+        1_000,
+        "version-v1",
+        "version-v2",
+        3,
+        24 * 3600 * 1000,
+    )
+    .await;
+    let before_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let mut reuse_ctx = fx.snap_ctx(false, 60_000, 60_000);
+    // Reuse is deliberately attempted before the floor: it needs no local
+    // full copy, so even a volume below the floor must not multiply pins.
+    reuse_ctx.pre_deploy_free_floor_bytes = u64::MAX;
+    let plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "version-v2".into(),
+        version: "version-v3".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &reuse_ctx,
+        &[plan.clone()],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Reused { snap } => {
+            assert_eq!(snap.manifest_key, first.manifest_key);
+        }
+        other => panic!("unchanged class must reuse its pin: {other:?}"),
+    }
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert_eq!(
+        rec.pre_deploy_pins.len(),
+        1,
+        "reuse refreshes the pin in place"
+    );
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(first.bytes as f64),
+        "the retained-pin bytes gauge is published for this class"
+    );
+    let after_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
+    assert_eq!(
+        before_keys, after_keys,
+        "unchanged reuse must not write any new snapshot object"
+    );
+
+    // A second unchanged deploy reuses the refreshed pin in place as well:
+    // back-to-back deploys still converge on the one original copy.
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let second_plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "version-v3".into(),
+        version: "version-v4".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &reuse_ctx,
+        &[second_plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Reused { snap } => {
+            assert_eq!(snap.manifest_key, first.manifest_key);
+        }
+        other => panic!("repeated unchanged deploy must reuse its pin: {other:?}"),
+    }
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert_eq!(
+        rec.pre_deploy_pins.len(),
+        1,
+        "repeated reuse still refreshes the one pin in place"
+    );
+    assert_eq!(
+        object_keys(&fx.store, &format!("do/{KEY}/")).await,
+        before_keys,
+        "repeated unchanged reuse must not write any new snapshot object"
+    );
+
+    // A real write invalidates the physical source fingerprint, so the next
+    // deploy falls back to a fresh full snapshot rather than over-reusing.
+    make_db(&fx.db, "changed-after-first-pin");
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let mut fresh_ctx = fx.snap_ctx(false, 60_000, 60_000);
+    // A positive but satisfied floor still permits the needed fresh copy.
+    fresh_ctx.pre_deploy_free_floor_bytes = 1;
+    let results = run_pre_deploy_snapshots(
+        &fresh_ctx,
+        &[plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    let fresh_bytes = match &results[0].outcome {
+        PreDeployClassOutcome::Committed { snap } => {
+            assert_ne!(snap.manifest_key, first.manifest_key);
+            snap.bytes
+        }
+        other => panic!("changed class must take a fresh snapshot: {other:?}"),
+    };
+    assert_eq!(
+        gauge_value(
+            "of_host_do_snapshot_class_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(fresh_bytes as f64),
+        "a fresh pre-deploy commit updates the per-class baseline bytes gauge"
+    );
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some((first.bytes + fresh_bytes) as f64),
+        "the pin bytes gauge counts every retained pin"
+    );
+}
+
+#[test]
+fn stale_predeploy_pin_cas_is_refused_after_lease_moves() {
+    let fx = Fx::new("stale-pin-cas");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let snap = upload_snapshot(
+        &fx.store,
+        &fx.plc,
+        &fx.scope,
+        lease.epoch,
+        9_999,
+        &fx.dir.path().join("snap-tmp"),
+        SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    fx.clock.fetch_add(70_000, Ordering::SeqCst);
+    let clk2 = fx.clock.clone();
+    let other = ManifestDoPlacement::new(fx.store.clone(), "cell-other", 60_000, 5_000)
+        .with_clock(Arc::new(move || clk2.load(Ordering::SeqCst)));
+    let lease2 = other.acquire(&fx.scope).unwrap();
+    assert!(lease2.epoch > lease.epoch);
+    let err = fx
+        .plc
+        .pin_committed_pre_deploy_snapshot(
+            &fx.scope,
+            lease.epoch,
+            &snap,
+            "v-old",
+            "v-new",
+            PreDeployPinPolicy {
+                keep: 3,
+                retention_ms: 60_000,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        PlacementError::Fenced { current, .. } if current == lease2.epoch.0
+    ));
+    assert!(
+        other
+            .record(&fx.scope)
+            .unwrap()
+            .unwrap()
+            .pre_deploy_pins
+            .is_empty(),
+        "a stale deploy must not pin onto the successor's record"
+    );
+}
+
+#[tokio::test]
+async fn low_free_space_skips_new_predeploy_pin_without_copying() {
+    let fx = Fx::new("low-disk");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let mut ctx = fx.snap_ctx(false, 60_000, 60_000);
+    ctx.pre_deploy_free_floor_bytes = u64::MAX;
+    let plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "v-old".into(),
+        version: "v-new".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &ctx,
+        &[plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::SkippedLowDisk {
+            free_bytes,
+            floor_bytes,
+        } => {
+            assert_eq!(*floor_bytes, u64::MAX);
+            assert!(free_bytes.is_some(), "unix test volume must be measurable");
+        }
+        other => panic!("expected a low-disk skip, got {other:?}"),
+    }
+    assert!(
+        results[0].is_failure(),
+        "strict mode treats the skip as failed"
+    );
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert!(rec.snapshot.is_none(), "the skipped copy must not commit");
+    assert!(rec.pre_deploy_pins.is_empty());
+}
+
+#[tokio::test]
+async fn failed_predeploy_midstage_leaves_no_staging_entry() {
+    let fx = Fx::new("predeploy-midstage-fail");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let tmp_root = fx.dir.path().join("predeploy-stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    // A file named like a database that SQLite cannot open fails during the
+    // local backup itself, after the staging directory has been created.
+    std::fs::write(&fx.db, b"not a sqlite database").unwrap();
+    let result = upload_snapshot_pre_deploy(
+        &fx.store,
+        &fx.plc,
+        &fx.scope,
+        lease.epoch,
+        7_777,
+        &tmp_root,
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+        "v-old",
+        "v-new",
+        PreDeployPinPolicy {
+            keep: 3,
+            retention_ms: 60_000,
+        },
+        None,
+    );
+    assert!(result.is_err(), "mid-stage backup failure must surface");
+    let left: Vec<_> = std::fs::read_dir(&tmp_root).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "failed pre-deploy upload leaked staging: {left:?}"
+    );
+}
+
+#[test]
+fn panicking_snapshot_attempt_still_removes_staging() {
+    let fx = Fx::new("predeploy-panic-cleanup");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let tmp_root = fx.dir.path().join("panic-stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    let panic_hook = || panic!("forced panic after the image was staged");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = upload_snapshot(
+            &fx.store,
+            &fx.plc,
+            &fx.scope,
+            lease.epoch,
+            8_888,
+            &tmp_root,
+            SnapKind::Periodic,
+            Some(&panic_hook),
+        );
+    }));
+    assert!(caught.is_err(), "the injected hook must panic");
+    let left: Vec<_> = std::fs::read_dir(&tmp_root).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "panic during snapshot upload leaked staging: {left:?}"
+    );
 }
 
 #[tokio::test]
@@ -464,7 +801,8 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
     let snap = predeploy_upload(&fx, lease.epoch, 42, "v1", "v2", 3, 24 * 3600 * 1000).await;
     make_db(&fx.db, "changed-after-snapshot");
     let registry = TenantRegistry::new();
-    let rt = registry.get_or_create("ten");
+    let tenant = fx.scope.tenant.clone();
+    let rt = registry.get_or_create(&tenant);
     rt.set_do_storage_view(Some(DoStorageView {
         tenant_dir: fx.tenant_dir.clone(),
         worker_classes: BTreeMap::from([("w".to_string(), vec![KEY.to_string()])]),
@@ -487,7 +825,8 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
         Request::post("/v1/do/pre-deploy-snapshots")
             .header("content-type", "application/json")
             .body(Body::from(
-                serde_json::json!({"tenantId":"ten","workerId":"w","uniqueKey":KEY}).to_string(),
+                serde_json::json!({"tenantId":tenant.clone(),"workerId":"w","uniqueKey":KEY})
+                    .to_string(),
             ))
             .unwrap()
     };
@@ -508,7 +847,7 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
     let restore_body = |confirm: bool| {
         Body::from(
             serde_json::json!({
-                "tenantId":"ten","workerId":"w","uniqueKey":KEY,
+                "tenantId":tenant.clone(),"workerId":"w","uniqueKey":KEY,
                 "epoch": snap.epoch, "seq": snap.seq, "confirm": confirm,
             })
             .to_string(),
