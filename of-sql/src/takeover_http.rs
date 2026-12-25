@@ -343,20 +343,30 @@ fn run_job(
         .begin_writer_takeover(ResourceKind::D1, db)
         .map_err(|e| format!("writer takeover gate: {e}"))?;
     guard.gated = true;
-    run_gated_job(persister, db_root, db, expected_epoch, evicted)
+    run_gated_job(registry, persister, db_root, db, expected_epoch, evicted)
 }
 
 fn run_gated_job(
+    registry: &Arc<EngineRegistry>,
     persister: &Arc<crate::persist::Persister>,
     db_root: &std::path::Path,
     db: &str,
     expected_epoch: u64,
     evicted: Option<Arc<crate::engine::RusqliteEngine>>,
 ) -> Result<serde_json::Value, String> {
-    run_gated_job_with_drain(persister, db_root, db, expected_epoch, evicted, DRAIN)
+    run_gated_job_with_drain(
+        registry,
+        persister,
+        db_root,
+        db,
+        expected_epoch,
+        evicted,
+        DRAIN,
+    )
 }
 
 fn run_gated_job_with_drain(
+    registry: &Arc<EngineRegistry>,
     persister: &Arc<crate::persist::Persister>,
     db_root: &std::path::Path,
     db: &str,
@@ -375,11 +385,16 @@ fn run_gated_job_with_drain(
             std::thread::sleep(Duration::from_millis(25));
         }
         if Arc::strong_count(&engine) > 1 {
+            registry.restore_writer_takeover_engine(ResourceKind::D1, db, engine);
             return Err("live writer did not drain; takeover aborted before lease release".into());
         }
-        let lease = engine.prepare_takeover_lease().map_err(|e| {
-            format!("live writer shutdown preparation failed; takeover aborted before lease release: {e}")
-        })?;
+        let lease = match engine.prepare_takeover_lease() {
+            Ok(lease) => lease,
+            Err(e) => {
+                registry.restore_writer_takeover_engine(ResourceKind::D1, db, engine);
+                return Err(format!("live writer shutdown preparation failed; takeover aborted before lease release: {e}"));
+            }
+        };
         // The last Arc close releases the writer flock. The registry gate is
         // still held, so no in-process cold open can race the rebuild lock.
         drop(engine);
@@ -690,6 +705,7 @@ mod tests {
             .expect("serving writer");
         let persister = registry.persister_for(ResourceKind::D1).unwrap();
         let err = run_gated_job_with_drain(
+            &registry,
             &persister,
             &root,
             DB,
@@ -700,15 +716,16 @@ mod tests {
         .expect_err("a still-referenced writer must stop the takeover before destructive steps");
         assert!(err.contains("did not drain"), "{err}");
 
-        // The failed job did not release or fence the live writer: the
-        // in-flight client can finish its write, and once that last Arc is
-        // gone a cold open serves the same database again.
+        // The failed job did not release or fence the live writer. Because no
+        // destructive step ran, the evicted engine is put back into the
+        // registry and new requests keep using it instead of hitting a flock
+        // conflict with the in-flight Arc.
         assert!(!engine.is_fenced());
         write(&engine, "INSERT INTO t VALUES (1)");
         assert_eq!(read_count(&engine), 1);
-        drop(engine);
         registry.end_writer_takeover(ResourceKind::D1, DB);
         let reopened = registry.get(ResourceKind::D1, DB).unwrap();
+        assert!(Arc::ptr_eq(&reopened, &engine));
         assert_eq!(read_count(&reopened), 1);
     }
 
@@ -736,6 +753,7 @@ mod tests {
             .unwrap()
             .expect("serving writer");
         let err = run_gated_job_with_drain(
+            &registry,
             &persister,
             &root,
             DB,
@@ -768,24 +786,24 @@ mod tests {
         let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
         let engine = registry.get(ResourceKind::D1, DB).unwrap();
         write(&engine, "CREATE TABLE t(v INTEGER)");
-        write(&engine, "INSERT INTO t VALUES (1)");
+        // Fill and flush the bounded in-memory timeline tail before fault
+        // injection. Materialization only reads objects after that, so the
+        // single injected write failure lands exactly on the promotion
+        // baseline snapshot upload rather than on best-effort history.
+        for v in 0..crate::timeline::FLUSH_COMMITS - 1 {
+            write(&engine, &format!("INSERT INTO t VALUES ({v})"));
+        }
         drop(engine);
-
-        // Materialization only reads objects. The next write is the promotion
-        // baseline snapshot upload; forcing it to fail must stop before the
-        // online path releases the lease it captured from the evicted writer.
-        // MemoryStore pops this vector, so the chronological first failure is
-        // its last element: one best-effort timeline flush write, then the
-        // promotion baseline snapshot write whose failure is under test.
-        mem.inject_put_failures(vec![
-            StoreError::unavailable(true, "injected snapshot upload failure"),
-            StoreError::unavailable(true, "injected timeline flush failure"),
-        ]);
+        mem.inject_put_failures(vec![StoreError::unavailable(
+            true,
+            "injected snapshot upload failure",
+        )]);
         let evicted = registry
             .begin_writer_takeover(ResourceKind::D1, DB)
             .unwrap()
             .expect("serving writer");
         let err = run_gated_job_with_drain(
+            &registry,
             &persister,
             &root,
             DB,
@@ -798,12 +816,18 @@ mod tests {
         registry.end_writer_takeover(ResourceKind::D1, DB);
 
         let manifest = persister.read_manifest_doc(DB).unwrap().unwrap();
-        assert_eq!((manifest.epoch, manifest.lsn), (1, 2));
+        assert_eq!(
+            (manifest.epoch, manifest.lsn),
+            (1, crate::timeline::FLUSH_COMMITS as u64)
+        );
         assert!(manifest.expires_at_ms > clock.now_ms());
         let reopened = registry.get(ResourceKind::D1, DB).unwrap();
-        assert_eq!(read_count(&reopened), 1);
-        write(&reopened, "INSERT INTO t VALUES (2)");
-        assert_eq!(read_count(&reopened), 2);
+        assert_eq!(
+            read_count(&reopened),
+            crate::timeline::FLUSH_COMMITS as i64 - 1
+        );
+        write(&reopened, "INSERT INTO t VALUES (100)");
+        assert_eq!(read_count(&reopened), crate::timeline::FLUSH_COMMITS as i64);
     }
 
     #[test]
@@ -823,6 +847,7 @@ mod tests {
             .unwrap()
             .expect("serving writer");
         let outcome = run_gated_job_with_drain(
+            &registry,
             &persister,
             &root,
             DB,

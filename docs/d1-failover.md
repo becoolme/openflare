@@ -89,6 +89,13 @@ to the new writer.
      in-memory job id is gone; the cell fails the op promptly instead of
      polling forever, and retrying the op uses the same manifest resume rule.
      Cell outcomes are counted by `of_cell_d1_takeover_total{outcome=...}`.
+     Rebuilds use a dedicated small concurrency limit rather than the general
+     writer-request permits, and the status route evicts only the oldest
+     terminal results when its bounded job table fills. Before replacing a
+     live local image the endpoint drains in-flight writers, closes the file,
+     and takes the writer lock; the old lease is not released until the new
+     image is ready for its promotion CAS, so an early failure leaves the
+     existing database able to serve again.
    - RPO: because every acknowledged writer commit is uploaded before the
      writer acknowledges it, takeover from the object-store head preserves all
      acknowledged writes. Only writes that were in flight and never

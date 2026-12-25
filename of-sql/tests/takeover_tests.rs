@@ -553,6 +553,10 @@ fn takeover_resume_on_a_different_holder_fails_manifest_changed() {
         ),
         "{err:?}"
     );
+    assert!(
+        !tmp.path().join("work-b").exists(),
+        "a foreign promotion holder must be rejected before materialization"
+    );
 }
 
 #[test]

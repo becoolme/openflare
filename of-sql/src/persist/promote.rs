@@ -54,7 +54,10 @@ impl Persister {
     /// The hook runs after the generation and manifest have been validated and
     /// the new baseline snapshot is durable, immediately before the first
     /// promotion CAS. It is consumed once even when a CAS race retries the
-    /// promotion.
+    /// promotion. A hook that itself writes the manifest (the online path's
+    /// old-lease release) invalidates the etag read for that first attempt;
+    /// the normal precondition retry then re-reads it before the committing
+    /// CAS.
     pub(crate) fn promote_takeover_generation_with_before_cas(
         &self,
         database_id: &str,

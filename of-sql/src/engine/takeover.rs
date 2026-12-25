@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::RusqliteEngine;
+use super::{EngineKey, EngineRegistry, RusqliteEngine};
 
 impl RusqliteEngine {
     /// Snapshot the lease state an evicted writer takeover must release later.
@@ -72,5 +72,27 @@ impl RusqliteEngine {
             .persist
             .as_ref()
             .map(|slot| (slot.persister.clone(), slot.handle.clone())))
+    }
+}
+
+impl EngineRegistry {
+    /// Put back a writer whose takeover was abandoned before the engine was
+    /// fenced or closed. The takeover gate is still held here, so no cold open
+    /// can have replaced it; a concurrent DROP wins and the evicted Arc is not
+    /// resurrected.
+    pub(crate) fn restore_writer_takeover_engine(
+        &self,
+        kind: crate::paths::ResourceKind,
+        database_id: &str,
+        engine: Arc<RusqliteEngine>,
+    ) {
+        let key: EngineKey = (kind, database_id.into());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.restoring.contains(&key)
+            && !state.tombstones.contains(&key)
+            && !state.engines.contains_key(&key)
+        {
+            state.engines.insert(key, engine);
+        }
     }
 }

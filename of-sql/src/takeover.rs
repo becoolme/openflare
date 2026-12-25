@@ -101,6 +101,17 @@ pub fn preflight(
             actual: manifest.epoch,
         });
     }
+    // The promotion marker alone is not a resume permission: only the holder
+    // that CASed the unfinished promotion may complete its local adoption.
+    // Reject another holder before paying for the object-store rebuild. The
+    // promotion path checks the same condition again after materialization.
+    if resume_candidate && manifest.holder != persister.config().holder {
+        return Err(PersistError::ManifestChanged {
+            expected_epoch,
+            expected_lsn: manifest.lsn,
+        }
+        .into());
+    }
     Ok(())
 }
 
