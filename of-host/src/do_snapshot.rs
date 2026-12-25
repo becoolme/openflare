@@ -132,10 +132,9 @@ pub fn upload_snapshot(
     let stage = tmp_root.join(format!("snap-{}-{seq}-{stage_n}", scope.class_key));
     let _ = std::fs::remove_dir_all(&stage);
     // The stage is a full scratch copy of the class — it must never
-    // outlive the attempt, success OR failure. `seq = now_ms` mints a
-    // fresh name per attempt, so removing it only on success leaks one
-    // more copy per failed upload: fastest exactly when the disk is
-    // already filling up.
+    // outlive the attempt, success OR failure. The guard, rather than a
+    // cleanup statement after the call, also covers a panic unwinding
+    // out of the upload before that statement could run.
     let _cleanup = StagingCleanup::new(&stage);
     upload_staged(
         store, placement, scope, epoch, seq, &stage, kind, image_hook,

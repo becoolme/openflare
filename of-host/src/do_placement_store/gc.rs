@@ -9,6 +9,21 @@ use super::{
 };
 use of_objstore::StoreError;
 
+fn record_pin_bytes_metric(scope: &PlacementScope, rec: &super::PlacementRecord) {
+    let bytes = rec
+        .pre_deploy_pins
+        .iter()
+        .fold(0u64, |sum, p| sum.saturating_add(p.snapshot.bytes));
+    crate::metrics::registry().set(
+        "of_host_do_pre_deploy_pin_bytes",
+        &[
+            ("tenant", scope.tenant.as_str()),
+            ("class", scope.class_key.as_str()),
+        ],
+        bytes as f64,
+    );
+}
+
 impl ManifestDoPlacement {
     /// The per-delete guard for `gc_superseded_snapshots` (the same
     /// re-check shape as `do_wal::gc_segments`' `holds_lease`).
@@ -97,6 +112,11 @@ impl ManifestDoPlacement {
                 }
             }
         }
+        // The pin gauge follows the freshest record read even when this
+        // commit was already superseded: expiry pruning lands in this CAS,
+        // so updating only the pre-deploy driver would leave stale bytes
+        // visible long after the pins disappeared.
+        record_pin_bytes_metric(scope, &rec);
         let accepted = rec.accepted_baseline;
         if !Self::rec_names_commit(&rec, &self.holder, cur, fenced) {
             return; // superseded already — the newer commit GCs

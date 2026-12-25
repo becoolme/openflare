@@ -127,6 +127,19 @@ fn gauge_value(metric: &str, tenant: &str, class: &str) -> Option<f64> {
         })
 }
 
+async fn object_keys(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
+    let mut keys: Vec<String> = store
+        .list(prefix)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.key)
+        .collect();
+    keys.sort();
+    keys
+}
+
 async fn predeploy_upload(
     fx: &Fx,
     epoch: PlacementEpoch,
@@ -322,6 +335,20 @@ async fn pre_deploy_pins_are_bounded_expire_and_survive_restart_and_lease_change
         .pre_deploy_pins
         .iter()
         .any(|p| p.snapshot.seq == snaps[0].seq));
+    let retained_bytes = rec
+        .pre_deploy_pins
+        .iter()
+        .map(|p| p.snapshot.bytes)
+        .sum::<u64>();
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(retained_bytes as f64),
+        "post-commit GC publishes the retained pin bytes"
+    );
 
     // Recreate the placement client (host restart) with a new clock and
     // then fence/acquire under a different holder/epoch: pins survive.
@@ -380,6 +407,20 @@ async fn pre_deploy_pins_are_bounded_expire_and_survive_restart_and_lease_change
         .pre_deploy_pins
         .iter()
         .any(|p| p.snapshot.manifest_key == newer.manifest_key));
+    let retained_bytes = rec4
+        .pre_deploy_pins
+        .iter()
+        .map(|p| p.snapshot.bytes)
+        .sum::<u64>();
+    assert_eq!(
+        gauge_value(
+            "of_host_do_pre_deploy_pin_bytes",
+            &fx.scope.tenant,
+            &fx.scope.class_key
+        ),
+        Some(retained_bytes as f64),
+        "expiry pruning refreshes the pin-bytes gauge"
+    );
     assert!(
         fx.store
             .get(&snaps[0].manifest_key)
@@ -417,11 +458,7 @@ async fn recent_verified_snapshot_is_reused_by_pinning_instead_of_copying() {
         None,
     )
     .unwrap();
-    let before_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let before_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     let ctx = fx.snap_ctx(false, 60_000, 60_000);
     let plan = PreDeployClassPlan {
         scope: fx.scope.clone(),
@@ -453,14 +490,10 @@ async fn recent_verified_snapshot_is_reused_by_pinning_instead_of_copying() {
         rec.pre_deploy_pins[0].snapshot.manifest_key,
         recent.manifest_key
     );
-    let after_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let after_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     assert_eq!(
-        before_children.common_prefixes, after_children.common_prefixes,
-        "no copy or new epoch directory was created"
+        before_keys, after_keys,
+        "rapid reuse must not write any new snapshot object"
     );
     // The restored reuse pin is a real snapshot and restores.
     let mut target = fx.scope.clone();
@@ -482,11 +515,7 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
         24 * 3600 * 1000,
     )
     .await;
-    let before_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let before_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     fx.clock.fetch_add(120_000, Ordering::SeqCst);
     let mut reuse_ctx = fx.snap_ctx(false, 60_000, 60_000);
     // Reuse is deliberately attempted before the floor: it needs no local
@@ -525,14 +554,10 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
         Some(first.bytes as f64),
         "the retained-pin bytes gauge is published for this class"
     );
-    let after_children = fx
-        .store
-        .list_children(&format!("do/{KEY}/"), "/")
-        .await
-        .unwrap();
+    let after_keys = object_keys(&fx.store, &format!("do/{KEY}/")).await;
     assert_eq!(
-        before_children.common_prefixes, after_children.common_prefixes,
-        "unchanged reuse must not materialise another full snapshot copy"
+        before_keys, after_keys,
+        "unchanged reuse must not write any new snapshot object"
     );
 
     // A real write invalidates the physical source fingerprint, so the next

@@ -101,11 +101,18 @@ fn volume_free_bytes(path: &Path) -> Option<u64> {
     let mut cursor = Some(path);
     let mut existing = None;
     while let Some(p) = cursor {
-        if matches!(p.try_exists(), Ok(true)) {
-            existing = Some(p);
-            break;
+        match p.try_exists() {
+            Ok(true) => {
+                existing = Some(p);
+                break;
+            }
+            Ok(false) => cursor = p.parent(),
+            // An unreadable existing path is not proof that the parent is on
+            // the same volume (the path itself may be the data-volume mount).
+            // Treat measurement as unavailable instead of charging the floor
+            // to the wrong filesystem.
+            Err(_) => return None,
         }
-        cursor = p.parent();
     }
     let path = existing?;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -120,9 +127,9 @@ fn volume_free_bytes(path: &Path) -> Option<u64> {
     // SAFETY: statvfs returned success, so the kernel initialized the struct.
     let stat = unsafe { stat.assume_init() };
     let fragment = if stat.f_frsize != 0 {
-        stat.f_frsize as u64
+        stat.f_frsize
     } else {
-        stat.f_bsize as u64
+        stat.f_bsize
     };
     (stat.f_bavail as u64).checked_mul(fragment)
 }
