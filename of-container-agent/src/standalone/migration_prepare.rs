@@ -312,9 +312,6 @@ impl PrepareRequest {
                 return Err("duplicate volume identity".into());
             }
         }
-        if self.deadline_unix_ms <= unix_ms() {
-            return Err("deadline already passed".into());
-        }
         Ok(())
     }
 }
@@ -808,6 +805,9 @@ pub async fn run<D: DockerApi>(
     standalone_dir: &Path,
     helper_config: &volume_restore::HelperConfig,
 ) -> Result<PrepareSuccess, (String, String)> {
+    if request.deadline_unix_ms <= unix_ms() {
+        return Err((E_TIMEOUT.into(), "request deadline passed".into()));
+    }
     request
         .validate()
         .map_err(|error| (E_INVALID.into(), error))?;

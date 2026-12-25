@@ -443,6 +443,26 @@ async fn migration_prepare_concurrency_is_bounded() {
 }
 
 #[tokio::test]
+async fn migration_prepare_expired_request_is_timeout_not_invalid() {
+    let mut h = Harness::new();
+    h.runner.inputs = migration_inputs();
+    let mut request = migration_prepare_request("op_mig_expired");
+    request.deadline_unix_ms = migration_prepare::unix_ms().saturating_sub(1);
+    let dir = drop_migration_prepare_request(&h, &request);
+    let result = settle_migration_prepare(&mut h, &dir, "op_mig_expired").await;
+    assert_eq!(result.status, "FAILED");
+    assert_eq!(result.code.as_deref(), Some(migration_prepare::E_TIMEOUT));
+    assert!(
+        !h.docker
+            .state()
+            .calls
+            .iter()
+            .any(|call| call.starts_with("force-pull")),
+        "an expired request pulled an image"
+    );
+}
+
+#[tokio::test]
 async fn migration_prepare_invalid_payload_never_pulls() {
     let mut h = Harness::new();
     let mut request = migration_prepare_request("op_mig_invalid");
