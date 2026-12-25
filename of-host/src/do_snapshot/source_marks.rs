@@ -3,8 +3,9 @@
 //! The backup image in a snapshot is not byte-comparable with the live class
 //! directory (SQLite online backup folds WAL state into the image). These
 //! marks therefore hash the live source files and their data-bearing SQLite
-//! sidecars just after the image is taken. A later deploy may reuse the pin
-//! only when the complete file set and every hash still match exactly. Any
+//! sidecars both before and after the image is taken; only an equal pair is
+//! attached. A later deploy may reuse the pin only when the complete file set
+//! and every hash still match exactly. Any
 //! missing mark, read error, extra file or mismatch returns `false`, which is
 //! always safe: the caller falls back to the existing full snapshot path.
 
@@ -108,25 +109,58 @@ fn capture_mark(
     })
 }
 
-/// Attach all-or-nothing source marks to a freshly staged snapshot manifest.
-/// A partial vector would be indistinguishable from a complete one, so any
-/// unreadable file (or the deadline) leaves the manifest unmarked and simply
-/// disables unchanged reuse for that snapshot.
+fn is_sqlite_data_name(name: &str) -> bool {
+    name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db")
+}
+
+/// Capture marks for the complete live data-file set, independent of a
+/// snapshot manifest. `None` means unusable for any reason (race, unreadable
+/// file, deadline or unsafe shape) and merely disables unchanged reuse.
+pub(crate) fn capture_source_marks(
+    class_dir: &Path,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<SnapSourceMark>> {
+    let files = collect_data_files(class_dir)?;
+    let mut marks = Vec::with_capacity(files.len());
+    for rel in files {
+        marks.push(capture_mark(
+            class_dir,
+            &rel,
+            is_sqlite_data_name(&rel),
+            deadline,
+            cancel,
+        )?);
+    }
+    Some(marks)
+}
+
+/// Attach source marks only when the post-image capture is byte-for-byte the
+/// same physical state captured before the image began. A write during the
+/// backup can otherwise leave the live hash ahead of the snapshot image while
+/// still looking stable to a capture made only after the copy. Any unreadable
+/// file (or the deadline) leaves the manifest unmarked and simply disables
+/// unchanged reuse for that snapshot.
 pub(crate) fn attach_source_marks(
     class_dir: &Path,
     meta: &mut SnapshotMeta,
+    before: Option<Vec<SnapSourceMark>>,
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) {
-    let mut marks = Vec::with_capacity(meta.files.len());
+    let mut after = Vec::with_capacity(meta.files.len());
     for file in &meta.files {
         let Some(mark) = capture_mark(class_dir, &file.path, file.sqlite, deadline, cancel) else {
             meta.source_marks.clear();
             return;
         };
-        marks.push(mark);
+        after.push(mark);
     }
-    meta.source_marks = marks;
+    if before.as_deref() == Some(after.as_slice()) {
+        meta.source_marks = after;
+    } else {
+        meta.source_marks.clear();
+    }
 }
 
 fn is_sidecar_name(name: &str) -> bool {
@@ -238,13 +272,39 @@ mod tests {
             files: vec![meta_file],
             source_marks: Vec::new(),
         };
-        attach_source_marks(dir.path(), &mut meta, None, None);
+        let before = capture_source_marks(dir.path(), None, None);
+        attach_source_marks(dir.path(), &mut meta, before, None, None);
         assert!(source_matches_marks(dir.path(), &meta, None, None));
         std::fs::write(&file, b"two").unwrap();
         assert!(!source_matches_marks(dir.path(), &meta, None, None));
         std::fs::write(&file, b"one").unwrap();
         assert!(source_matches_marks(dir.path(), &meta, None, None));
         std::fs::write(dir.path().join("extra.sqlite"), b"x").unwrap();
+        assert!(!source_matches_marks(dir.path(), &meta, None, None));
+    }
+
+    #[test]
+    fn a_write_during_the_image_disables_reuse_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("obj.sqlite");
+        std::fs::write(&file, b"one").unwrap();
+        let before = capture_source_marks(dir.path(), None, None);
+        std::fs::write(&file, b"two").unwrap();
+        let mut meta = SnapshotMeta {
+            v: 1,
+            created_ms: 0,
+            epoch: 1,
+            seq: 1,
+            files: vec![of_sql::do_snap::SnapFile {
+                path: "obj.sqlite".into(),
+                sha256: String::new(),
+                size: 3,
+                sqlite: true,
+            }],
+            source_marks: Vec::new(),
+        };
+        attach_source_marks(dir.path(), &mut meta, before, None, None);
+        assert!(meta.source_marks.is_empty());
         assert!(!source_matches_marks(dir.path(), &meta, None, None));
     }
 }

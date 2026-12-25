@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 pub struct SnapshotStagingSweep {
     pub entries: usize,
     pub bytes: u64,
+    /// Entries that could not be read or removed. The sweep is best-effort;
+    /// startup continues and the caller logs this count as a warning.
+    pub failed: usize,
 }
 
 /// Metadata-only recursive size. Symlinks contribute only their own metadata
@@ -47,7 +50,11 @@ pub fn sweep_stale_snapshot_temps(root: &Path) -> SnapshotStagingSweep {
         return SnapshotStagingSweep::default();
     };
     let mut swept = SnapshotStagingSweep::default();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            swept.failed += 1;
+            continue;
+        };
         let path = entry.path();
         let bytes = tree_size(&path);
         let gone = match entry.file_type() {
@@ -58,9 +65,30 @@ pub fn sweep_stale_snapshot_temps(root: &Path) -> SnapshotStagingSweep {
         if gone {
             swept.entries += 1;
             swept.bytes = swept.bytes.saturating_add(bytes);
+        } else {
+            swept.failed += 1;
         }
     }
     swept
+}
+
+/// Log the startup sweep outcome, including a warning when entries remain
+/// because they could not be removed.
+pub fn log_staging_sweep(root: &Path, swept: SnapshotStagingSweep) {
+    if swept.entries > 0 {
+        tracing::info!(
+            entries = swept.entries,
+            bytes = swept.bytes,
+            "do snapshot: removed stale staging entries"
+        );
+    }
+    if swept.failed > 0 {
+        tracing::warn!(
+            entries = swept.failed,
+            root = %root.display(),
+            "do snapshot: some stale staging entries could not be removed"
+        );
+    }
 }
 
 /// Publish the current recursive staging bytes at most once every few seconds

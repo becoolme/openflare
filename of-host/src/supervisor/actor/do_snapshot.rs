@@ -273,7 +273,7 @@ impl Actor {
                 );
                 r_m.observe(
                     "of_host_do_snapshot_bytes",
-                    &[("tenant", &self.tenant_id), ("class", class_key)],
+                    &[("tenant", &self.tenant_id)],
                     r.bytes as f64,
                 );
                 r_m.observe(

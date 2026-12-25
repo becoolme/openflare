@@ -39,7 +39,7 @@ pub(crate) use local_check::spawn_recheck as spawn_integrity_recheck;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 pub(crate) use source_marks::source_matches_marks;
 pub(crate) use staging::record_staging_bytes_metric;
-pub use staging::{sweep_stale_snapshot_temps, SnapshotStagingSweep};
+pub use staging::{log_staging_sweep, sweep_stale_snapshot_temps, SnapshotStagingSweep};
 
 #[derive(Debug)]
 pub enum DoSnapOp {

@@ -368,7 +368,7 @@ impl Actor {
                             .is_some_and(|c| c.pre_deploy_strict),
                         ?free_bytes,
                         floor_bytes,
-                        "do pre-deploy snapshot skipped; staging volume is below the free-space floor"
+                        "do pre-deploy snapshot skipped; staging free space is below the floor or unavailable"
                     );
                 }
                 PreDeployClassOutcome::Failed(err) => {

@@ -506,7 +506,11 @@ async fn run_async(
     deps.log_hub = log_hub.clone();
     deps.placement = placement.clone();
     // P3c-2: snapshot surface (same store + concrete manifest impl)
-    // + migration coordinator shared with the control listener.
+    // + migration coordinator shared with the control listener. Sweep staging
+    // unconditionally: no snapshot can be running this early in startup.
+    let snap_tmp_root = config.work_dir.join("do-snap-tmp");
+    let swept = of_host::do_snapshot::sweep_stale_snapshot_temps(&snap_tmp_root);
+    of_host::do_snapshot::log_staging_sweep(&snap_tmp_root, swept);
     let (do_snap_ctx, do_migrator) = match &do_pair {
         Some((store, manifest)) => {
             let snap_cfg = config.do_snapshots.clone().unwrap_or_default();
@@ -547,17 +551,6 @@ async fn run_async(
                     }),
                 ))
             });
-            let snap_tmp_root = config.work_dir.join("do-snap-tmp");
-            // No snapshot can be running this early in startup, so every
-            // entry left in the dedicated staging root is crash orphanage.
-            let swept = of_host::do_snapshot::sweep_stale_snapshot_temps(&snap_tmp_root);
-            if swept.entries > 0 {
-                tracing::info!(
-                    entries = swept.entries,
-                    bytes = swept.bytes,
-                    "do snapshot: removed stale staging entries"
-                );
-            }
             let ctx = std::sync::Arc::new(of_host::supervisor::DoSnapCtx {
                 store: store.clone(),
                 placement: manifest.clone(),

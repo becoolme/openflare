@@ -51,7 +51,6 @@ fn read_value(path: &Path) -> String {
 struct Fx {
     dir: tempfile::TempDir,
     store: Arc<dyn ObjectStore>,
-    mem: Arc<MemoryStore>,
     clock: Arc<AtomicU64>,
     plc: Arc<ManifestDoPlacement>,
     scope: PlacementScope,
@@ -67,8 +66,7 @@ impl Fx {
         let class_dir = tenant_dir.join("w").join(&key);
         let db = class_dir.join("obj1.sqlite");
         make_db(&db, "original");
-        let mem = Arc::new(MemoryStore::new());
-        let store: Arc<dyn ObjectStore> = mem.clone();
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
         let clock = Arc::new(AtomicU64::new(wall_ms()));
         let clk = clock.clone();
         let plc = Arc::new(
@@ -85,7 +83,6 @@ impl Fx {
         Fx {
             dir,
             store,
-            mem,
             clock,
             plc,
             scope,
@@ -477,7 +474,10 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
         .await
         .unwrap();
     fx.clock.fetch_add(120_000, Ordering::SeqCst);
-    let ctx = fx.snap_ctx(false, 60_000, 60_000);
+    let mut reuse_ctx = fx.snap_ctx(false, 60_000, 60_000);
+    // Reuse is deliberately attempted before the floor: it needs no local
+    // full copy, so even a volume below the floor must not multiply pins.
+    reuse_ctx.pre_deploy_free_floor_bytes = u64::MAX;
     let plan = PreDeployClassPlan {
         scope: fx.scope.clone(),
         epoch: lease.epoch,
@@ -485,7 +485,7 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
         version: "version-v3".into(),
     };
     let results = run_pre_deploy_snapshots(
-        &ctx,
+        &reuse_ctx,
         &[plan.clone()],
         Instant::now() + Duration::from_secs(30),
         &AtomicBool::new(false),
@@ -516,8 +516,9 @@ async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
     // deploy falls back to a fresh full snapshot rather than over-reusing.
     make_db(&fx.db, "changed-after-first-pin");
     fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let fresh_ctx = fx.snap_ctx(false, 60_000, 60_000);
     let results = run_pre_deploy_snapshots(
-        &ctx,
+        &fresh_ctx,
         &[plan],
         Instant::now() + Duration::from_secs(30),
         &AtomicBool::new(false),
@@ -568,16 +569,14 @@ async fn low_free_space_skips_new_predeploy_pin_without_copying() {
 }
 
 #[tokio::test]
-async fn failed_predeploy_upload_leaves_no_staging_entry() {
-    let fx = Fx::new("predeploy-upload-fail");
+async fn failed_predeploy_midstage_leaves_no_staging_entry() {
+    let fx = Fx::new("predeploy-midstage-fail");
     let lease = fx.plc.acquire(&fx.scope).unwrap();
     let tmp_root = fx.dir.path().join("predeploy-stage");
     std::fs::create_dir_all(&tmp_root).unwrap();
-    fx.mem
-        .inject_put_failures(vec![of_objstore::StoreError::unavailable(
-            false,
-            "injected put failure",
-        )]);
+    // A file named like a database that SQLite cannot open fails during the
+    // local backup itself, after the staging directory has been created.
+    std::fs::write(&fx.db, b"not a sqlite database").unwrap();
     let result = upload_snapshot_pre_deploy(
         &fx.store,
         &fx.plc,
@@ -595,7 +594,7 @@ async fn failed_predeploy_upload_leaves_no_staging_entry() {
         },
         None,
     );
-    assert!(result.is_err(), "injected store failure must surface");
+    assert!(result.is_err(), "mid-stage backup failure must surface");
     let left: Vec<_> = std::fs::read_dir(&tmp_root).unwrap().collect();
     assert!(
         left.is_empty(),

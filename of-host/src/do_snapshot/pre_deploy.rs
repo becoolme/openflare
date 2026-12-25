@@ -96,6 +96,8 @@ fn upload_staged(
     policy: PreDeployPinPolicy,
     image_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<SnapRef, DoSnapOp> {
+    let before_marks =
+        super::source_marks::capture_source_marks(&scope.class_dir, Some(deadline), Some(cancel));
     let left = remaining(deadline, cancel)?;
     let backup_budget = of_sql::do_snap::SNAP_BACKUP_DEADLINE.min(left);
     let mut meta = do_snap::snapshot_dir_with_deadline(
@@ -110,12 +112,14 @@ fn upload_staged(
     if let Some(h) = image_hook {
         h();
     }
-    // Fingerprint the live source as close behind the image as possible. A
-    // later unchanged deploy can then reuse this pin instead of materialising
-    // another full copy; a missing mark only preserves the old copy behavior.
+    // Reuse marks are attached only when the live physical state is the same
+    // before and after the image. Otherwise a write during the copy could be
+    // fingerprinted without being present in the snapshot image. A missing
+    // mark only preserves the old copy behavior.
     super::source_marks::attach_source_marks(
         &scope.class_dir,
         &mut meta,
+        before_marks,
         Some(deadline),
         Some(cancel),
     );

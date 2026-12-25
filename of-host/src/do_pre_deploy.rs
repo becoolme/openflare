@@ -54,8 +54,9 @@ pub enum PreDeployClassOutcome {
     /// The class never stored anything: workerd creates the class
     /// directory on the first object, so there is nothing to copy.
     Empty,
-    /// The staging volume is below the configured free-space floor, so no
-    /// fresh copy starts. Reuse is attempted before this check, so this
+    /// The staging volume is below the configured free-space floor (or its
+    /// free space cannot be measured), so no fresh copy starts. Reuse is
+    /// attempted before this check, so this
     /// outcome means even the reuse path could not prove the class unchanged.
     SkippedLowDisk {
         free_bytes: Option<u64>,
