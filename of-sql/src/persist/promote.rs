@@ -22,10 +22,11 @@ impl Persister {
     /// 4. adopt the generation as this writer's local `db.sqlite` plus the
     ///    `.of-lsn` sidecar, so a later claim needs no restore.
     ///
-    /// A crash after step 3 is resumable: a rerun observes the promoted
-    /// manifest (same lsn, same snapshot sha256, same epoch span) and only
-    /// completes step 4. A writer still holding the old epoch cannot commit
-    /// after step 3 because its manifest CAS carries the old etag.
+    /// A crash after step 3 is resumable: a rerun from the same holder
+    /// observes the promoted manifest (same lsn, same snapshot sha256, same
+    /// epoch span) and only completes step 4. A different holder does not
+    /// resume it. A writer still holding the old epoch cannot commit after
+    /// step 3 because its manifest CAS carries the old etag.
     pub fn promote_from_generation(
         &self,
         database_id: &str,
@@ -39,6 +40,7 @@ impl Persister {
             expected_lsn,
             generation,
             true,
+            None,
         )
     }
 
@@ -48,19 +50,32 @@ impl Persister {
     /// follower path it must not treat `prompted_epoch == expected_epoch` as a
     /// resume: doing so would reuse an epoch that another writer may already
     /// have adopted instead of fencing it with `expected_epoch + 1`.
-    pub(crate) fn promote_takeover_generation(
+    ///
+    /// The hook runs after the generation and manifest have been validated and
+    /// the new baseline snapshot is durable, immediately before the first
+    /// promotion CAS. It is consumed once even when a CAS race retries the
+    /// promotion.
+    pub(crate) fn promote_takeover_generation_with_before_cas(
         &self,
         database_id: &str,
         expected_epoch: u64,
         expected_lsn: u64,
         generation: &Path,
+        before_cas: impl FnOnce(),
     ) -> Result<PromotedWriter, PersistError> {
+        let mut once = Some(before_cas);
+        let mut call = move || {
+            if let Some(hook) = once.take() {
+                hook();
+            }
+        };
         self.promote_from_generation_impl(
             database_id,
             expected_epoch,
             expected_lsn,
             generation,
             false,
+            Some(&mut call),
         )
     }
 
@@ -71,6 +86,7 @@ impl Persister {
         expected_lsn: u64,
         generation: &Path,
         allow_current_epoch_resume: bool,
+        mut before_cas: Option<&mut dyn FnMut()>,
     ) -> Result<PromotedWriter, PersistError> {
         let meta = std::fs::metadata(generation).map_err(|e| {
             PersistError::InvalidGeneration(format!(
@@ -120,6 +136,7 @@ impl Persister {
             let resume_epoch_matches = prompted_epoch == expected_epoch.saturating_add(1)
                 || (allow_current_epoch_resume && prompted_epoch == expected_epoch);
             let same_promotion = m.lsn == expected_lsn
+                && m.holder == self.cfg.holder
                 && m.promotion.as_deref() == Some(generation_sha.as_str())
                 && resume_epoch_matches
                 && m.snapshot
@@ -201,6 +218,9 @@ impl Persister {
                 first_lsn: expected_lsn + 1,
             });
 
+            if let Some(call) = before_cas.as_deref_mut() {
+                call();
+            }
             match self.write_manifest_im(database_id, &etag, &next) {
                 Ok(new_etag) => {
                     let db_file = self.adopt_generation(database_id, generation, expected_lsn)?;

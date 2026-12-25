@@ -22,7 +22,7 @@ use tokio::sync::Semaphore;
 use crate::engine::EngineRegistry;
 use crate::paths::ResourceKind;
 use crate::service::ServiceAuth;
-use crate::takeover::{preflight, takeover_from_store, TakeoverOutcome};
+use crate::takeover::{preflight, takeover_from_store_with_before_cas, TakeoverOutcome};
 use crate::wire::{read_body, AppState, BodyReadError};
 
 pub const MAX_BODY: usize = 4 * 1024;
@@ -41,19 +41,49 @@ struct TakeoverState {
     db_root: std::path::PathBuf,
     jobs: Arc<Mutex<HashMap<(String, String), JobStatus>>>,
     preauth: Arc<Semaphore>,
+    /// Dedicated rebuild concurrency. Takeover downloads can run for minutes,
+    /// so they must not hold the general writer-request permits that foreground
+    /// queries need.
+    job_permits: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
 enum JobStatus {
     Running,
-    Done(serde_json::Value),
-    Failed(String),
+    Done {
+        outcome: serde_json::Value,
+        finished_at: Instant,
+    },
+    Failed {
+        error: String,
+        finished_at: Instant,
+    },
+}
+
+impl JobStatus {
+    fn finished_at(&self) -> Option<Instant> {
+        match self {
+            Self::Running => None,
+            Self::Done { finished_at, .. } | Self::Failed { finished_at, .. } => Some(*finished_at),
+        }
+    }
 }
 
 /// Router merged into the writer service. The service auth secret is required:
 /// this endpoint must never inherit the unit-test-only unauthenticated mode of
 /// the public wire router.
 pub fn router(app: AppState, auth: ServiceAuth, db_root: std::path::PathBuf) -> axum::Router {
+    router_with_state(TakeoverState {
+        app,
+        auth,
+        db_root,
+        jobs: Arc::new(Mutex::new(HashMap::new())),
+        preauth: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+        job_permits: Arc::new(Semaphore::new(MAX_RUNNING)),
+    })
+}
+
+fn router_with_state(state: TakeoverState) -> axum::Router {
     axum::Router::new()
         .route("/internal/dbs/{id}/takeover", post(start_takeover))
         .route(
@@ -61,13 +91,7 @@ pub fn router(app: AppState, auth: ServiceAuth, db_root: std::path::PathBuf) -> 
             get(takeover_status),
         )
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(TakeoverState {
-            app,
-            auth,
-            db_root,
-            jobs: Arc::new(Mutex::new(HashMap::new())),
-            preauth: Arc::new(Semaphore::new(MAX_CONCURRENT)),
-        })
+        .with_state(state)
 }
 
 fn err(status: StatusCode, code: &'static str, msg: &str) -> Response {
@@ -94,6 +118,36 @@ fn new_takeover_id() -> std::io::Result<String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
     Ok(hex::encode(random))
+}
+
+/// Make room for one new job by evicting the oldest terminal outcomes first.
+/// Running jobs are never dropped: their ids are the only way a client can
+/// observe an operation that may already have committed writer-side.
+fn evict_finished_for_insert(jobs: &mut HashMap<(String, String), JobStatus>) {
+    while jobs.len() >= STATUS_CAP {
+        let oldest = jobs
+            .iter()
+            .filter_map(|(key, status)| {
+                status
+                    .finished_at()
+                    .map(|finished_at| (key.clone(), finished_at))
+            })
+            .min_by_key(|(_, finished_at)| *finished_at)
+            .map(|(key, _)| key);
+        let Some(oldest) = oldest else {
+            break;
+        };
+        jobs.remove(&oldest);
+    }
+}
+
+fn insert_job(jobs: &mut HashMap<(String, String), JobStatus>, key: (String, String)) -> bool {
+    evict_finished_for_insert(jobs);
+    if jobs.len() >= STATUS_CAP {
+        return false;
+    }
+    jobs.insert(key, JobStatus::Running);
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,13 +246,13 @@ async fn start_takeover(
             )
         }
     };
-    let writer_permit = match state.app.permits.clone().try_acquire_owned() {
+    let job_permit = match state.job_permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return err(
                 StatusCode::TOO_MANY_REQUESTS,
-                "OF_TAKEOVER_OVERLOADED",
-                "of-sql is overloaded",
+                "OF_TAKEOVER_TOO_MANY_JOBS",
+                "too many takeover jobs",
             )
         }
     };
@@ -215,21 +269,13 @@ async fn start_takeover(
     };
     {
         let mut jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if jobs.len() >= STATUS_CAP {
-            jobs.retain(|_, status| matches!(status, JobStatus::Running));
-        }
-        let running = jobs
-            .values()
-            .filter(|status| matches!(status, JobStatus::Running))
-            .count();
-        if jobs.len() >= STATUS_CAP || running >= MAX_RUNNING {
+        if !insert_job(&mut jobs, (id.clone(), takeover_id.clone())) {
             return err(
                 StatusCode::TOO_MANY_REQUESTS,
                 "OF_TAKEOVER_TOO_MANY_JOBS",
                 "too many takeover jobs",
             );
         }
-        jobs.insert((id.clone(), takeover_id.clone()), JobStatus::Running);
     }
 
     let registry = state.app.registry.clone();
@@ -239,7 +285,7 @@ async fn start_takeover(
     let rid = takeover_id.clone();
     tokio::task::spawn_blocking(move || {
         let _inflight = inflight;
-        let _writer_permit = writer_permit;
+        let _job_permit = job_permit;
         let mut guard = JobGuard {
             registry: registry.clone(),
             db: db.clone(),
@@ -256,9 +302,13 @@ async fn start_takeover(
             parsed.expected_epoch,
             &mut guard,
         );
+        let finished_at = Instant::now();
         let status = match result {
-            Ok(outcome) => JobStatus::Done(outcome),
-            Err(error) => JobStatus::Failed(error),
+            Ok(outcome) => JobStatus::Done {
+                outcome,
+                finished_at,
+            },
+            Err(error) => JobStatus::Failed { error, finished_at },
         };
         jobs.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -303,19 +353,58 @@ fn run_gated_job(
     expected_epoch: u64,
     evicted: Option<Arc<crate::engine::RusqliteEngine>>,
 ) -> Result<serde_json::Value, String> {
-    if let Some(engine) = evicted {
-        // Stop writes immediately, flush the final timeline metadata, and give
-        // in-flight Arcs a bounded chance to close the SQLite file before the
-        // image replacement rename.
-        engine.release_lease();
-        let deadline = Instant::now() + DRAIN;
+    run_gated_job_with_drain(persister, db_root, db, expected_epoch, evicted, DRAIN)
+}
+
+fn run_gated_job_with_drain(
+    persister: &Arc<crate::persist::Persister>,
+    db_root: &std::path::Path,
+    db: &str,
+    expected_epoch: u64,
+    evicted: Option<Arc<crate::engine::RusqliteEngine>>,
+    drain: Duration,
+) -> Result<serde_json::Value, String> {
+    let lease = if let Some(engine) = evicted {
+        // Give in-flight Arcs a bounded chance to finish before the writer
+        // flock is probed. Unlike a plain eviction, timing out here is not a
+        // reason to continue: replacing the image under a still-open SQLite
+        // file would fail with LockBusy after the lease had already been
+        // released. No write is fenced before this drain succeeds.
+        let deadline = Instant::now() + drain;
         while Arc::strong_count(&engine) > 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(25));
         }
-    }
+        if Arc::strong_count(&engine) > 1 {
+            return Err("live writer did not drain; takeover aborted before lease release".into());
+        }
+        let lease = engine.prepare_takeover_lease().map_err(|e| {
+            format!("live writer shutdown preparation failed; takeover aborted before lease release: {e}")
+        })?;
+        // The last Arc close releases the writer flock. The registry gate is
+        // still held, so no in-process cold open can race the rebuild lock.
+        drop(engine);
+        lease
+    } else {
+        None
+    };
     let work_parent = crate::takeover::default_work_parent(db_root);
-    let outcome = takeover_from_store(persister, db, expected_epoch, &work_parent)
-        .map_err(|e| e.to_string())?;
+    let release_db = db.to_string();
+    let outcome = takeover_from_store_with_before_cas(
+        persister,
+        db,
+        expected_epoch,
+        &work_parent,
+        move || {
+            if let Some((lease_persister, mut handle)) = lease {
+                let now = lease_persister.clock().now_ms();
+                if let Err(e) = lease_persister.release(&release_db, &mut handle, now) {
+                    tracing::warn!(db = %release_db, error = %e,
+                        "takeover old lease release failed; promotion CAS remains the fence");
+                }
+            }
+        },
+    )
+    .map_err(|e| e.to_string())?;
     // Unlike the offline CLI, this endpoint is already inside the serving
     // writer process. Keep the lease held: a later cold open uses the same
     // persister holder, while a restarted old writer remains fenced for the
@@ -363,9 +452,15 @@ impl Drop for JobGuard {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let entry = jobs
                 .entry((self.db.clone(), self.rid.clone()))
-                .or_insert_with(|| JobStatus::Failed("takeover task panicked".into()));
+                .or_insert_with(|| JobStatus::Failed {
+                    error: "takeover task panicked".into(),
+                    finished_at: Instant::now(),
+                });
             if matches!(entry, JobStatus::Running) {
-                *entry = JobStatus::Failed("takeover task panicked".into());
+                *entry = JobStatus::Failed {
+                    error: "takeover task panicked".into(),
+                    finished_at: Instant::now(),
+                };
             }
         }
         if self.gated {
@@ -401,16 +496,389 @@ async fn takeover_status(
     let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     match jobs.get(&(id, takeover_id)) {
         Some(JobStatus::Running) => Json(json!({"status": "running"})).into_response(),
-        Some(JobStatus::Done(outcome)) => {
+        Some(JobStatus::Done { outcome, .. }) => {
             Json(json!({"status": "done", "outcome": outcome})).into_response()
         }
-        Some(JobStatus::Failed(message)) => {
-            Json(json!({"status": "failed", "error": message})).into_response()
+        Some(JobStatus::Failed { error, .. }) => {
+            Json(json!({"status": "failed", "error": error})).into_response()
         }
         None => err(
             StatusCode::NOT_FOUND,
             "OF_TAKEOVER_UNKNOWN_JOB",
             "unknown takeoverId",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::{Clock, TestClock};
+    use crate::engine::{PersisterPair, ResultsFormat, SqlStmt, TxnCtx};
+    use crate::paths::{k2_root_for, queue_root_for};
+    use crate::persist::{PersistConfig, Persister};
+    use of_objstore::{MemoryStore, ObjectStore, StoreError};
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    const DB: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    fn bare_state() -> TakeoverState {
+        let root = PathBuf::from("takeover-http-test");
+        TakeoverState {
+            app: AppState::new(root.clone(), [9u8; 32]),
+            auth: ServiceAuth::new(b"takeover-test-secret".to_vec()),
+            db_root: root,
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+            preauth: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            job_permits: Arc::new(Semaphore::new(MAX_RUNNING)),
+        }
+    }
+
+    fn signed_request(
+        auth: &ServiceAuth,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> axum::http::Request<axum::body::Body> {
+        let sig = auth.sign(method, path, &body, Some(0), Some(0));
+        axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header(crate::service::AUTH_HEADER, sig)
+            .header(crate::wire::EPOCH_HEADER, "0")
+            .header(crate::wire::SEQ_HEADER, "0")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    async fn response_json(res: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn stmt(sql: &str) -> SqlStmt {
+        SqlStmt {
+            sql: sql.into(),
+            params: None,
+        }
+    }
+
+    fn ctx() -> TxnCtx {
+        TxnCtx {
+            epoch: 1,
+            deadline: Instant::now() + Duration::from_secs(30),
+            dedup: None,
+            query_source: crate::qstats::QuerySource::Worker,
+        }
+    }
+
+    fn write(e: &crate::engine::RusqliteEngine, sql: &str) {
+        e.query_batch_sync(&[stmt(sql)], &ctx(), ResultsFormat::ArrayOfObjects)
+            .unwrap();
+    }
+
+    fn read_count(e: &crate::engine::RusqliteEngine) -> i64 {
+        let out = e
+            .query_batch_sync(
+                &[stmt("SELECT count(*) AS count FROM t")],
+                &ctx(),
+                ResultsFormat::ArrayOfObjects,
+            )
+            .unwrap();
+        out[0].results[0]["count"].as_i64().unwrap()
+    }
+
+    fn persister(
+        store: Arc<dyn ObjectStore>,
+        clock: Arc<TestClock>,
+        root: PathBuf,
+        holder: &str,
+    ) -> Arc<Persister> {
+        Arc::new(Persister::new(
+            store,
+            PersistConfig {
+                lease_ms: 10_000,
+                clock_skew_margin_ms: 500,
+                holder: holder.into(),
+                checkpoint_every_commits: 0,
+                retention_ms: 60_000,
+                snapshot_max_bytes: 1 << 30,
+            },
+            clock as Arc<dyn Clock>,
+            root,
+            ResourceKind::D1,
+        ))
+    }
+
+    fn persister_pair(
+        store: Arc<dyn ObjectStore>,
+        clock: Arc<TestClock>,
+        root: PathBuf,
+        holder: &str,
+    ) -> PersisterPair {
+        let d1 = persister(store, clock, root.clone(), holder);
+        let queue = Arc::new(Persister::new(
+            d1.store().clone(),
+            d1.config().clone(),
+            d1.clock().clone(),
+            queue_root_for(&root),
+            ResourceKind::Queue,
+        ));
+        let k2 = Arc::new(Persister::new(
+            d1.store().clone(),
+            d1.config().clone(),
+            d1.clock().clone(),
+            k2_root_for(&root),
+            ResourceKind::K2,
+        ));
+        PersisterPair { d1, queue, k2 }
+    }
+
+    #[tokio::test]
+    async fn finished_jobs_evict_oldest_first_and_late_poll_still_returns_outcome() {
+        let state = bare_state();
+        let jobs = state.jobs.clone();
+        let auth = state.auth.clone();
+        let app = router_with_state(state);
+        let base = Instant::now();
+        let newest_id = format!("{:064x}", STATUS_CAP - 1);
+        {
+            let mut guard = jobs.lock().unwrap();
+            for i in 0..STATUS_CAP {
+                guard.insert(
+                    (DB.into(), format!("{i:064x}")),
+                    JobStatus::Done {
+                        outcome: json!({"epoch": 8, "lsn": 42, "slot": i}),
+                        finished_at: base + Duration::from_millis(i as u64),
+                    },
+                );
+            }
+            assert!(insert_job(&mut guard, (DB.into(), "e".repeat(64))));
+            assert_eq!(guard.len(), STATUS_CAP);
+            assert!(!guard.contains_key(&(DB.into(), format!("{:064x}", 0))));
+            assert!(guard.contains_key(&(DB.into(), format!("{:064x}", 1))));
+            assert!(guard.contains_key(&(DB.into(), newest_id.clone())));
+        }
+
+        let path = format!("/internal/dbs/{DB}/takeover/{newest_id}");
+        let req = signed_request(&auth, "GET", &path, Vec::new());
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await;
+        assert_eq!(body["status"], "done");
+        assert_eq!(body["outcome"]["slot"], STATUS_CAP - 1);
+    }
+
+    #[test]
+    fn drain_failure_aborts_before_fencing_or_releasing_the_live_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let root = tmp.path().join("writer");
+        let pair = persister_pair(store, clock, root.clone(), "writer-a");
+        let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+        let engine = registry.get(ResourceKind::D1, DB).unwrap();
+        write(&engine, "CREATE TABLE t(v INTEGER)");
+
+        let evicted = registry
+            .begin_writer_takeover(ResourceKind::D1, DB)
+            .unwrap()
+            .expect("serving writer");
+        let persister = registry.persister_for(ResourceKind::D1).unwrap();
+        let err = run_gated_job_with_drain(
+            &persister,
+            &root,
+            DB,
+            1,
+            Some(evicted),
+            Duration::from_millis(30),
+        )
+        .expect_err("a still-referenced writer must stop the takeover before destructive steps");
+        assert!(err.contains("did not drain"), "{err}");
+
+        // The failed job did not release or fence the live writer: the
+        // in-flight client can finish its write, and once that last Arc is
+        // gone a cold open serves the same database again.
+        assert!(!engine.is_fenced());
+        write(&engine, "INSERT INTO t VALUES (1)");
+        assert_eq!(read_count(&engine), 1);
+        drop(engine);
+        registry.end_writer_takeover(ResourceKind::D1, DB);
+        let reopened = registry.get(ResourceKind::D1, DB).unwrap();
+        assert_eq!(read_count(&reopened), 1);
+    }
+
+    #[test]
+    fn shutdown_preparation_does_not_certify_an_intent_only_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let root = tmp.path().join("writer");
+        let pair = persister_pair(store, clock, root.clone(), "writer-a");
+        let persister = pair.d1.clone();
+        let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+        let engine = registry.get(ResourceKind::D1, DB).unwrap();
+        write(&engine, "CREATE TABLE t(v INTEGER)");
+        write(&engine, "INSERT INTO t VALUES (1)");
+        drop(engine);
+
+        // Simulate the crash/unknown-outcome window after the intent marker for
+        // lsn 3 was written but before its segment publish completed. Shutdown
+        // must preserve that evidence rather than folding the WAL and marking
+        // the file as clean at lsn 2.
+        persister.mark_intent(DB, 3).unwrap();
+        let evicted = registry
+            .begin_writer_takeover(ResourceKind::D1, DB)
+            .unwrap()
+            .expect("serving writer");
+        let err = run_gated_job_with_drain(
+            &persister,
+            &root,
+            DB,
+            1,
+            Some(evicted),
+            Duration::from_millis(30),
+        )
+        .expect_err("an intent-only commit must not be certified as clean local state");
+        assert!(err.contains("not trusted"), "{err}");
+        registry.end_writer_takeover(ResourceKind::D1, DB);
+
+        let db_file = crate::paths::derive_db_file(&root, DB).unwrap();
+        let sidecar: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(db_file.parent().unwrap().join(".of-lsn")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["lsn"], 3);
+        assert_eq!(sidecar["intent"], true);
+    }
+
+    #[test]
+    fn promotion_upload_failure_leaves_the_old_lease_unreleased() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStore> = mem.clone();
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let root = tmp.path().join("writer");
+        let pair = persister_pair(store, clock.clone(), root.clone(), "writer-a");
+        let persister = pair.d1.clone();
+        let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+        let engine = registry.get(ResourceKind::D1, DB).unwrap();
+        write(&engine, "CREATE TABLE t(v INTEGER)");
+        write(&engine, "INSERT INTO t VALUES (1)");
+        drop(engine);
+
+        // Materialization only reads objects. The next write is the promotion
+        // baseline snapshot upload; forcing it to fail must stop before the
+        // online path releases the lease it captured from the evicted writer.
+        // MemoryStore pops this vector, so the chronological first failure is
+        // its last element: one best-effort timeline flush write, then the
+        // promotion baseline snapshot write whose failure is under test.
+        mem.inject_put_failures(vec![
+            StoreError::unavailable(true, "injected snapshot upload failure"),
+            StoreError::unavailable(true, "injected timeline flush failure"),
+        ]);
+        let evicted = registry
+            .begin_writer_takeover(ResourceKind::D1, DB)
+            .unwrap()
+            .expect("serving writer");
+        let err = run_gated_job_with_drain(
+            &persister,
+            &root,
+            DB,
+            1,
+            Some(evicted),
+            Duration::from_millis(30),
+        )
+        .expect_err("the injected promotion upload failure must stop the takeover");
+        assert!(err.contains("injected snapshot upload failure"), "{err}");
+        registry.end_writer_takeover(ResourceKind::D1, DB);
+
+        let manifest = persister.read_manifest_doc(DB).unwrap().unwrap();
+        assert_eq!((manifest.epoch, manifest.lsn), (1, 2));
+        assert!(manifest.expires_at_ms > clock.now_ms());
+        let reopened = registry.get(ResourceKind::D1, DB).unwrap();
+        assert_eq!(read_count(&reopened), 1);
+        write(&reopened, "INSERT INTO t VALUES (2)");
+        assert_eq!(read_count(&reopened), 2);
+    }
+
+    #[test]
+    fn online_takeover_of_an_empty_live_writer_still_promotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let root = tmp.path().join("writer");
+        let pair = persister_pair(store, clock, root.clone(), "writer-a");
+        let persister = pair.d1.clone();
+        let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+        let engine = registry.get(ResourceKind::D1, DB).unwrap();
+        drop(engine);
+
+        let evicted = registry
+            .begin_writer_takeover(ResourceKind::D1, DB)
+            .unwrap()
+            .expect("serving writer");
+        let outcome = run_gated_job_with_drain(
+            &persister,
+            &root,
+            DB,
+            1,
+            Some(evicted),
+            Duration::from_millis(30),
+        )
+        .expect("an empty live writer has no local bytes that must be trusted");
+        registry.end_writer_takeover(ResourceKind::D1, DB);
+        assert_eq!(outcome["epoch"], 2);
+        assert_eq!(outcome["lsn"], 0);
+    }
+
+    #[tokio::test]
+    async fn takeover_jobs_do_not_consume_general_writer_permits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let clock = Arc::new(TestClock::new(1_000_000));
+        let root = tmp.path().join("writer");
+        let pair = persister_pair(store, clock, root.clone(), "writer-a");
+        let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+        let engine = registry.get(ResourceKind::D1, DB).unwrap();
+        write(&engine, "CREATE TABLE t(v INTEGER)");
+        drop(engine);
+
+        let mut app_state = AppState::new(root.clone(), [4u8; 32]).with_permits(1);
+        app_state.registry = registry;
+        let general_permit = app_state
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .expect("single general writer permit");
+        let auth = ServiceAuth::new(b"takeover-test-secret".to_vec());
+        let app = router(app_state, auth.clone(), root);
+
+        let path = format!("/internal/dbs/{DB}/takeover");
+        let body = br#"{"expectedEpoch":1}"#.to_vec();
+        let req = signed_request(&auth, "POST", &path, body);
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let accepted = response_json(res).await;
+        let takeover_id = accepted["takeoverId"].as_str().unwrap().to_string();
+        let poll_path = format!("{path}/{takeover_id}");
+
+        let mut terminal = serde_json::Value::Null;
+        for _ in 0..100 {
+            let req = signed_request(&auth, "GET", &poll_path, Vec::new());
+            let res = app.clone().oneshot(req).await.unwrap();
+            let status = response_json(res).await;
+            if status["status"] == "done" || status["status"] == "failed" {
+                terminal = status;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(terminal["status"], "done", "{terminal}");
+        drop(general_permit);
     }
 }

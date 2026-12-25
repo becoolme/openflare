@@ -17,6 +17,8 @@ use thiserror::Error;
 use crate::paths::{self, PathError};
 use crate::security;
 
+mod takeover;
+
 // ---------- wire types (aligned with the D1 protocol, section 2 table) ----------
 
 /// `Value = number | string | null | number[]` (number[] -> BLOB).

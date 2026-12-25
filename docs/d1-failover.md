@@ -70,8 +70,10 @@ to the new writer.
      rebuild without inventing a commit. The first write after takeover then
      starts at lsn 1 under the serving writer's epoch.
    - Like promotion, a crash between the manifest CAS and local adoption is
-     resumable: rerun the same command and the manifest's promotion marker
-     lets it finish adoption without taking another epoch.
+     resumable: rerun the same command with the same writer holder and the
+     manifest's promotion marker lets it finish adoption without taking
+     another epoch. A retry on a different holder fails as a manifest change
+     instead of adopting a lease it does not own.
    - The offline command takes the same writer flock as `of-sql serve` and
      refuses to replace an image a local writer still has open. After adoption
      it releases the new lease, like promotion, so a separate `of-sql serve`

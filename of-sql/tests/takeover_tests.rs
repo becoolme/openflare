@@ -512,6 +512,50 @@ fn takeover_resumes_local_adoption_after_a_crash_between_cas_and_install() {
 }
 
 #[test]
+fn takeover_resume_on_a_different_holder_fails_manifest_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-a"),
+        "writer-a",
+    );
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let first_persister = persister(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("writer-b"),
+        "takeover-b",
+    );
+    let first = takeover_from_store(&first_persister, DB, 1, &tmp.path().join("work-a")).unwrap();
+    assert!(!first.writer.resumed);
+    assert_eq!((first.writer.epoch, first.writer.lsn), (2, 2));
+
+    // The control plane retried the same operation on another node after the
+    // first node's ack was lost. The identical image and promotion marker are
+    // not enough: the lease in the manifest belongs to takeover-b, so this is
+    // not takeover-c's crash resume.
+    let retry_persister = persister(store, clock, tmp.path().join("writer-c"), "takeover-c");
+    let err = takeover_from_store(&retry_persister, DB, 1, &tmp.path().join("work-b"))
+        .expect_err("a different holder must not resume another writer's takeover");
+    assert!(
+        matches!(
+            err,
+            TakeoverError::Persist(PersistError::ManifestChanged {
+                expected_epoch: 1,
+                expected_lsn: 2,
+            })
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn takeover_of_an_empty_promoted_epoch_still_advances_the_epoch() {
     let tmp = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
@@ -809,4 +853,116 @@ async fn takeover_http_stale_epoch_is_refused_without_evicting_the_writer() {
     assert!(Arc::ptr_eq(&original, &again));
     write(&again, "INSERT INTO t VALUES (3)").unwrap();
     assert_eq!(read_count(&again), 3);
+}
+
+#[tokio::test]
+async fn failed_online_takeover_keeps_the_database_serving() {
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let pair = persister_pair(store, clock.clone(), root.clone(), "writer-a");
+    let registry = Arc::new(EngineRegistry::new(root.clone()).with_persisters(pair));
+    let serving = registry.get(D1, DB).unwrap();
+    write(&serving, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&serving, "INSERT INTO t VALUES (1)").unwrap();
+
+    let segment_key = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.starts_with(&format!("db/{DB}/")) && k.ends_with(".seg"))
+        .expect("published segment");
+    mem.corrupt(&segment_key, b"corrupt segment".to_vec());
+    // No request Arc remains, but the registry still holds the serving writer,
+    // so the endpoint takes the online eviction path before materialization.
+    drop(serving);
+
+    let mut app_state = of_sql::wire::AppState::new(root.clone(), [9u8; 32]);
+    app_state.registry = registry.clone();
+    let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
+    let app = of_sql::takeover_http::router(app_state, auth.clone(), root);
+    let path = format!("/internal/dbs/{DB}/takeover");
+    let body = br#"{"expectedEpoch":1}"#.to_vec();
+    let sig = auth.sign("POST", &path, &body, Some(0), Some(0));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .header(of_sql::service::AUTH_HEADER, sig)
+        .header(of_sql::wire::EPOCH_HEADER, "0")
+        .header(of_sql::wire::SEQ_HEADER, "0")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::ACCEPTED);
+    let accepted = response_json(res).await;
+    let poll_path = format!("{path}/{}", accepted["takeoverId"].as_str().unwrap());
+
+    let mut failed = serde_json::Value::Null;
+    for _ in 0..100 {
+        let sig = auth.sign("GET", &poll_path, b"", Some(0), Some(0));
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(&poll_path)
+            .header(of_sql::service::AUTH_HEADER, sig)
+            .header(of_sql::wire::EPOCH_HEADER, "0")
+            .header(of_sql::wire::SEQ_HEADER, "0")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = response_json(res).await;
+        if status["status"] == "failed" {
+            failed = status;
+            break;
+        }
+        if status["status"] == "done" {
+            panic!("corrupt object must not promote: {status}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("corrupt")),
+        "corrupt object did not fail the job: {failed}"
+    );
+
+    // Materialization failed before the old lease release or promotion CAS.
+    // Once the short job guard unwinds, the same writer root cold-opens and
+    // accepts writes again.
+    let reopened = {
+        let mut opened = None;
+        let mut last_error = None;
+        for _ in 0..100 {
+            match registry.get(D1, DB) {
+                Ok(engine) => {
+                    opened = Some(engine);
+                    break;
+                }
+                Err(err) => {
+                    last_error = Some(format!("{err:?}"));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        opened.unwrap_or_else(|| {
+            panic!("database did not serve again after failed takeover: {last_error:?}")
+        })
+    };
+    assert_eq!(reopened.lease_epoch(), 1);
+    assert_eq!(read_count(&reopened), 1);
+    write(&reopened, "INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(read_count(&reopened), 2);
+
+    let manifest = registry
+        .persister_for(D1)
+        .unwrap()
+        .read_manifest_doc(DB)
+        .unwrap()
+        .expect("manifest");
+    assert_eq!((manifest.epoch, manifest.lsn), (1, 3));
+    assert!(manifest.expires_at_ms > clock.now_ms());
 }

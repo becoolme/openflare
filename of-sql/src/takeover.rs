@@ -115,13 +115,31 @@ pub fn preflight(
 /// remain; removing that shared parent would race another database's takeover.
 ///
 /// Resumability matches `of-sql promote`: if the process dies after the CAS
-/// but before local adoption, rerunning with the same `expected_epoch` rebuilds
-/// the same image from the new baseline snapshot and completes only adoption.
+/// but before local adoption, rerunning with the same `expected_epoch` and the
+/// same writer holder rebuilds the same image from the new baseline snapshot
+/// and completes only adoption. A retry on another holder fails instead of
+/// adopting a lease it does not own.
 pub fn takeover_from_store(
     persister: &Persister,
     database_id: &str,
     expected_epoch: u64,
     work_parent: &Path,
+) -> Result<TakeoverOutcome, TakeoverError> {
+    takeover_from_store_with_before_cas(persister, database_id, expected_epoch, work_parent, || {})
+}
+
+/// [`takeover_from_store`] with one online-endpoint hook. The hook runs after
+/// the cheap manifest/local-lock checks, after the expensive object-store
+/// image has materialized and validated, and immediately before the first
+/// promotion CAS. The online endpoint uses it to release an evicted writer's
+/// old lease as late as possible: a rebuild that never reaches the CAS leaves
+/// that lease untouched.
+pub(crate) fn takeover_from_store_with_before_cas(
+    persister: &Persister,
+    database_id: &str,
+    expected_epoch: u64,
+    work_parent: &Path,
+    before_cas: impl FnOnce(),
 ) -> Result<TakeoverOutcome, TakeoverError> {
     preflight(persister, database_id, expected_epoch)?;
 
@@ -168,11 +186,12 @@ pub fn takeover_from_store(
         .current_db_path()?
         .ok_or_else(|| TakeoverError::LocalIo("materialized generation missing".into()))?;
 
-    let writer = persister.promote_takeover_generation(
+    let writer = persister.promote_takeover_generation_with_before_cas(
         database_id,
         expected_epoch,
         sync.to_lsn,
         &generation,
+        before_cas,
     )?;
     Ok(TakeoverOutcome {
         writer,
