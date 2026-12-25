@@ -9,6 +9,26 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// Remove one dedicated staging directory even if the snapshot attempt
+/// panics before returning its result. Removal remains best-effort: the
+/// startup sweep is the backstop for an unclean process exit or an I/O error
+/// here.
+pub(crate) struct StagingCleanup<'a> {
+    path: &'a Path,
+}
+
+impl<'a> StagingCleanup<'a> {
+    pub(crate) fn new(path: &'a Path) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for StagingCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path);
+    }
+}
+
 /// Result of the startup staging sweep.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotStagingSweep {

@@ -38,8 +38,8 @@ pub(crate) use local_check::local_restore_state;
 pub(crate) use local_check::spawn_recheck as spawn_integrity_recheck;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 pub(crate) use source_marks::source_matches_marks;
-pub(crate) use staging::record_staging_bytes_metric;
 pub use staging::{log_staging_sweep, sweep_stale_snapshot_temps, SnapshotStagingSweep};
+pub(crate) use staging::{record_staging_bytes_metric, StagingCleanup};
 
 #[derive(Debug)]
 pub enum DoSnapOp {
@@ -79,26 +79,6 @@ impl std::error::Error for DoSnapOp {}
 
 fn serr(e: of_objstore::StoreError) -> DoSnapOp {
     DoSnapOp::Store(e.to_string())
-}
-
-/// Remove one dedicated staging directory even if the snapshot attempt
-/// panics before returning its result. Removal remains best-effort: the
-/// startup sweep is the backstop for an unclean process exit or an I/O error
-/// here.
-pub(crate) struct StagingCleanup<'a> {
-    path: &'a Path,
-}
-
-impl<'a> StagingCleanup<'a> {
-    pub(crate) fn new(path: &'a Path) -> Self {
-        Self { path }
-    }
-}
-
-impl Drop for StagingCleanup<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.path);
-    }
 }
 
 /// Snapshot `class_dir` and commit it to the placement manifest under
