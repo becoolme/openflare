@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::docker::DockerApi;
 use super::inputs::Inputs;
-use super::model::Assignment;
+use super::model::{valid_identifier, Assignment};
 use super::{naming, volume_backup, volume_restore};
 
 pub const DIR: &str = "container-migrations";
@@ -290,13 +290,18 @@ pub fn digest_reference(image: &str, image_digest: &str) -> Result<String, Strin
 
 impl PrepareRequest {
     pub fn validate(&self) -> Result<(), String> {
+        // The op id names the local request/result files, so it keeps the
+        // stricter file-safe rule. The remaining identities follow the
+        // control-plane container-spec identifier charset (which allows `:`).
+        if !volume_backup::safe_id(&self.op_id) {
+            return Err("invalid opId".into());
+        }
         for (label, value) in [
-            ("opId", &self.op_id),
             ("migrationId", &self.migration_id),
             ("tenant", &self.tenant),
             ("containerId", &self.container_id),
         ] {
-            if !volume_backup::safe_id(value) {
+            if !valid_identifier(value) {
                 return Err(format!("invalid {label}"));
             }
         }
@@ -312,7 +317,7 @@ impl PrepareRequest {
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
         for volume in &self.volumes {
-            if !volume_backup::safe_id(&volume.volume_id) {
+            if !valid_identifier(&volume.volume_id) {
                 return Err("invalid volumeId".into());
             }
             if !valid_name(&volume.name) {
@@ -361,8 +366,15 @@ fn read_metadata(path: &Path) -> Result<KeyMetadata, String> {
             path.parent().unwrap_or(path),
             &metadata.recipient_public_key,
         ) != path
-        || !volume_backup::safe_id(&metadata.migration_id)
+        || !valid_identifier(&metadata.migration_id)
         || !volume_backup::safe_id(&metadata.op_id)
+        || !valid_identifier(&metadata.tenant)
+        || !valid_identifier(&metadata.container_id)
+        || metadata.volume_ids.len() > MAX_VOLUMES
+        || metadata
+            .volume_ids
+            .iter()
+            .any(|volume_id| !valid_identifier(volume_id))
     {
         return Err("migration key metadata is invalid".into());
     }
@@ -1034,6 +1046,27 @@ mod tests {
     }
 
     #[test]
+    fn request_identities_use_the_control_plane_identifier_charset() {
+        let mut request = PrepareRequest {
+            op_id: "op_1".into(),
+            migration_id: "mig:1".into(),
+            tenant: "team:v1".into(),
+            container_id: "ctr:v1".into(),
+            image: "ghcr.io/acme/api:1".into(),
+            image_digest: digest(),
+            image_credential_ref: None,
+            volumes: vec![PrepareVolume {
+                volume_id: "vol:1".into(),
+                name: "data".into(),
+            }],
+            deadline_unix_ms: unix_ms() + 60_000,
+        };
+        assert!(request.validate().is_ok());
+        request.tenant = "..".into();
+        assert!(request.validate().is_err());
+    }
+
+    #[test]
     fn error_codes_match_cell_contract() {
         let definition: serde_json::Value = serde_json::from_str(include_str!(
             "../../../contract/definitions/runtime-cell-op-container-migration-prepare-error-codes.v1.json"
@@ -1085,6 +1118,31 @@ mod tests {
         assert_eq!(sweep_keys(root.path(), None, &BTreeSet::new()), 1);
         assert!(!secret_path(&keys, &recipient).exists());
         assert!(!metadata_path(&keys, &recipient).exists());
+    }
+
+    #[test]
+    fn migration_key_metadata_accepts_the_control_plane_identifier_charset() {
+        let root = tempfile::tempdir().unwrap();
+        #[allow(deprecated)]
+        let identity = age::x25519::Identity::generate();
+        let keys = key_dir(root.path());
+        std::fs::create_dir_all(&keys).unwrap();
+        let metadata = KeyMetadata {
+            version: 1,
+            migration_id: "mig:1".into(),
+            op_id: "op_1".into(),
+            tenant: "team:v1".into(),
+            container_id: "ctr:v1".into(),
+            recipient_public_key: identity.to_public().to_string(),
+            volume_ids: vec!["vol:1".into()],
+            created_unix_ms: unix_ms(),
+            saw_target_assignment: false,
+        };
+        write_metadata(&keys, &metadata).unwrap();
+        assert_eq!(
+            read_metadata(&metadata_path(&keys, &metadata.recipient_public_key)).unwrap(),
+            metadata
+        );
     }
 
     #[test]

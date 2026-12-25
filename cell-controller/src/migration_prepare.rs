@@ -149,6 +149,19 @@ fn safe_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Identifier charset shared with the control-plane container spec:
+/// `[A-Za-z0-9_.:-]`, 1..=128. These values are not used as local file names;
+/// only the op id is, and it keeps the stricter `safe_id` rule.
+fn valid_control_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 fn valid_volume_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -273,7 +286,7 @@ impl PreparePayload {
             ("tenant", &self.tenant),
             ("containerId", &self.container_id),
         ] {
-            if !safe_id(value) {
+            if !valid_control_identifier(value) {
                 return Err(format!("invalid {label}"));
             }
         }
@@ -289,7 +302,7 @@ impl PreparePayload {
         let mut ids = std::collections::BTreeSet::new();
         let mut names = std::collections::BTreeSet::new();
         for volume in &self.volumes {
-            if !safe_id(&volume.volume_id) {
+            if !valid_control_identifier(&volume.volume_id) {
                 return Err("invalid volumeId".into());
             }
             if !valid_volume_name(&volume.name) {
@@ -1052,5 +1065,16 @@ mod tests {
         assert!(valid_credential_ref("registry:production"));
         assert!(valid_credential_ref("registry.prod"));
         assert!(!valid_credential_ref("registry/production"));
+    }
+
+    #[test]
+    fn payload_identities_use_the_control_plane_identifier_charset() {
+        let mut payload = payload();
+        payload.tenant = "team:v1".into();
+        payload.container_id = "ctr:v1".into();
+        payload.volumes[0].volume_id = "vol:1".into();
+        assert!(payload.validate().is_ok());
+        payload.tenant = "..".into();
+        assert!(payload.validate().is_err());
     }
 }
