@@ -102,3 +102,42 @@ async fn probe_bounds_a_stalled_response_body() {
         "probe stayed blocked on the stalled body"
     );
 }
+
+#[test]
+fn probe_init_matches_the_executor_config_fail_closed_surface() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_file = write_secret(&tmp);
+    for (promote_endpoint, auto_failover, expected) in [
+        (
+            Some("https://example.com".to_string()),
+            Vec::new(),
+            "d1sql.promote_endpoint",
+        ),
+        (
+            None,
+            vec![cell_controller::d1_auto::AutoFailoverConfig {
+                database_id: "not-a-database-id".into(),
+                writer_probe: "http://localhost:18702".into(),
+                writer_addr: "http://localhost:18703".into(),
+                promote_endpoint: "http://localhost:18704".into(),
+                failure_threshold: 1,
+                cooldown_secs: 30,
+                probe_interval_secs: 2,
+            }],
+            "d1sql.auto_failover.database_id",
+        ),
+    ] {
+        let err = cell_controller::d1capabilities::D1CapabilityProbe::new(
+            &cell_controller::d1ops::D1SqlConfig {
+                endpoint: "http://localhost:18701".into(),
+                auth_secret_file: secret_file.clone(),
+                timeout_secs: 2,
+                promote_endpoint,
+                auto_failover,
+            },
+        )
+        .err()
+        .expect("config that disables the shared D1 op executor must not probe as capable");
+        assert!(err.contains(expected), "unexpected error: {err}");
+    }
+}

@@ -6,7 +6,8 @@
 //! the opaque persistence-store fingerprint that of-sql computes for itself.
 
 use crate::controller::CellController;
-use crate::d1ops::{read_body_capped, validate_data_plane_endpoint, CappedBody, D1SqlConfig};
+use crate::d1config::validate_d1sql_config;
+use crate::d1ops::{read_body_capped, CappedBody, D1SqlConfig};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -33,8 +34,11 @@ pub struct D1CapabilityProbe {
 
 impl D1CapabilityProbe {
     pub fn new(config: &D1SqlConfig) -> Result<Self, String> {
-        let endpoint = validate_data_plane_endpoint(&config.endpoint)
-            .map_err(|e| format!("d1sql.endpoint {e}"))?;
+        // The op executor is one shared construction for every D1 op kind.
+        // If any `[d1sql]` data-plane section would make that executor fail,
+        // this cell cannot run TAKEOVER even though the probe itself uses only
+        // the local writer endpoint.
+        let (endpoint, _) = validate_d1sql_config(config)?;
         let secret = of_securefs::load_service_secret(
             std::path::Path::new(&config.auth_secret_file),
             of_securefs::SecretPurpose::ServiceHmac,

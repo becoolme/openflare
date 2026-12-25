@@ -111,12 +111,32 @@ async fn refreshed_d1_capabilities_ride_the_ack_and_retract_fail_closed() {
         "the newly proved takeover capability re-ACKs exactly once"
     );
 
+    let moved_store = "aa".repeat(32);
+    rig.controller
+        .set_d1_capabilities(true, Some(moved_store.clone()));
+    rig.tick().await;
+    rig.tick().await;
+    assert_eq!(
+        rig.acked(),
+        [
+            (false, None),
+            (true, Some(store)),
+            (true, Some(moved_store.clone()))
+        ],
+        "a changed persistence fingerprint re-ACKs even when takeover stays true"
+    );
+
     rig.controller.set_d1_capabilities(false, None);
     rig.tick().await;
     rig.tick().await;
     assert_eq!(
         rig.acked(),
-        [(false, None), (true, Some(store)), (false, None)],
+        [
+            (false, None),
+            (true, Some("ef".repeat(32))),
+            (true, Some(moved_store)),
+            (false, None)
+        ],
         "losing the endpoint proof retracts both fields"
     );
 }

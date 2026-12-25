@@ -91,4 +91,10 @@ fn production_cell_controller_probes_d1_takeover_capability_fail_closed() {
         source.contains("d1_capability_refresher.refresh(&mut controller).await;"),
         "production must refresh the probed bits before desired-state ACKs"
     );
+
+    let ofsql = include_str!("../../of-sql/src/bin/of-sql.rs");
+    assert!(
+        ofsql.contains("of_sql::service::persistence_store_fingerprint(&config.persistence)"),
+        "production of-sql must hand its real persistence fingerprint to the internal route"
+    );
 }

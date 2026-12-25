@@ -754,6 +754,7 @@ mod tests {
         b.s3.as_mut().unwrap().endpoint = "https://s3.internal/team?x=secret#frag".into();
         b.s3.as_mut().unwrap().access_key_file = "/rotated/access-key".into();
         b.s3.as_mut().unwrap().secret_key_file = "/rotated/secret-key".into();
+        b.s3.as_mut().unwrap().region = "rotated-signing-region".into();
 
         let fa = persistence_store_fingerprint(&a).expect("s3 fingerprint");
         let fb = persistence_store_fingerprint(&b).expect("s3 fingerprint");
