@@ -10,10 +10,13 @@
 //! - the hostname goes live: the request continues with the new table;
 //! - the hostname turns out to be unknown once a table is installed:
 //!   the usual definitive 404;
-//! - the owning tenant's launch is failing (assembly/launch failure
-//!   recorded, backing off, crashed, circuit open, draining or stopped):
-//!   fail fast with the retryable `host_starting` 503 instead of
-//!   waiting out the budget;
+//! - the owning tenant cannot plausibly serve before the request's
+//!   deadline (assembly or non-retryable launch failure recorded,
+//!   next retry due after the deadline, circuit open, draining or
+//!   stopped): fail fast with the retryable `host_starting` 503
+//!   instead of waiting out the budget. A launch waiting out a DO
+//!   lease/handoff or a crash with a retry due before the deadline
+//!   keeps holding;
 //! - `ingress.coldStartHoldMs` runs out: the retryable `host_starting`
 //!   503, as before.
 //!
@@ -203,20 +206,22 @@ pub(super) async fn resolve_routes(
         Probe::Unknown => return Err(IngressError::UnknownHost),
         Probe::Starting(tenant) => tenant,
     };
-    if let Some(tenant_id) = tenant.as_deref() {
-        if state
-            .registry
-            .get(tenant_id)
-            .is_some_and(|rt| rt.cold_start_failing())
-        {
-            record_reject(tenant_id, "tenant_failing");
-            return Err(IngressError::HostStarting);
-        }
-    }
     let hold = &state.cold_hold;
     let params = hold.params();
     if params.budget.is_zero() {
         return Err(IngressError::HostStarting);
+    }
+    let attributed = tenant.is_some();
+    let deadline = tokio::time::Instant::now() + hold_budget(&params, attributed);
+    if let Some(tenant_id) = tenant.as_deref() {
+        if state
+            .registry
+            .get(tenant_id)
+            .is_some_and(|rt| rt.cold_start_failing(deadline.into_std()))
+        {
+            record_reject(tenant_id, "tenant_failing");
+            return Err(IngressError::HostStarting);
+        }
     }
     // Bodies stay unread while held; the declared size is what they pin.
     let declared_bytes = headers
@@ -224,7 +229,6 @@ pub(super) async fn resolve_routes(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let attributed = tenant.is_some();
     let key = tenant.clone().unwrap_or_else(|| UNATTRIBUTED.to_owned());
     let Some(_permit) = hold.admit(&key, declared_bytes, &params) else {
         record_reject(&key, "capacity");
@@ -235,7 +239,6 @@ pub(super) async fn resolve_routes(
         &[("tenant", label(&key))],
         1.0,
     );
-    let deadline = tokio::time::Instant::now() + hold_budget(&params, attributed);
     loop {
         // Register and enable every wake BEFORE re-reading the table or
         // runtime state so no publication, transition or failure can
@@ -254,7 +257,7 @@ pub(super) async fn resolve_routes(
             let state_notified = rt.state_changed_notified();
             tokio::pin!(state_notified);
             state_notified.as_mut().enable();
-            if rt.cold_start_failing() {
+            if rt.cold_start_failing(deadline.into_std()) {
                 record_reject(&key, "tenant_failing");
                 return Err(IngressError::HostStarting);
             }

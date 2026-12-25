@@ -8,6 +8,7 @@ use of_host::ingress::{ColdStartHoldParams, IngressState};
 use of_host::state::TenantState;
 use of_host::supervisor::{TenantRegistry, TenantRuntime};
 use snapshot_protocol::compute_desired::{ComputeDesired, RouteDesired};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -281,15 +282,29 @@ async fn cold_start_hold_is_bounded_per_tenant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_tenant_fails_fast_with_host_starting() {
     type Prepare = fn(&TenantRuntime);
-    let cases: [(&str, Prepare); 7] = [
+    // The hold budget below is 30 s: a retry due in 60 s cannot serve
+    // the request in time.
+    let cases: [(&str, Prepare); 9] = [
         ("launch_error", |rt| {
-            rt.set_last_error(Some("do-placement-unavailable".into()));
+            rt.set_last_error(Some("exited: workerd exited with status 1".into()));
+        }),
+        ("do_restore_failed", |rt| {
+            rt.set_last_error(Some("do-restore-failed".into()));
         }),
         ("assemble_error", |rt| {
             rt.set_assemble_error(Some("bundle-unavailable".into()));
         }),
-        ("backing_off", |rt| rt.test_set_backing_off(true)),
-        ("crashed", |rt| rt.test_set_state(TenantState::Crashed)),
+        ("retry_after_deadline", |rt| {
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(60)));
+        }),
+        ("lease_wait_retry_after_deadline", |rt| {
+            rt.set_last_error(Some("do-placement-unavailable".into()));
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(60)));
+        }),
+        ("crashed_retry_after_deadline", |rt| {
+            rt.test_set_state(TenantState::Crashed);
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(60)));
+        }),
         ("draining", |rt| rt.test_set_state(TenantState::Draining)),
         ("circuit_open", |rt| {
             rt.test_set_state(TenantState::CircuitOpen)
@@ -334,7 +349,7 @@ async fn held_request_wakes_when_tenant_launch_fails() {
     wait_held(&state, Some("t1"), 1).await;
 
     let failed = Instant::now();
-    rt.set_last_error(Some("do-placement-unavailable".into()));
+    rt.set_last_error(Some("exited: workerd exited with status 1".into()));
     let (status, headers, body) = held.await.unwrap();
     assert_eq!(status, 503, "{body}");
     assert_eq!(header(&headers, "x-of-error"), Some("host_starting"));
@@ -422,7 +437,7 @@ async fn healthy_starting_tenant_still_holds_until_route_is_live() {
 async fn cleared_launch_failure_holds_again() {
     let registry = TenantRegistry::new();
     let rt = TenantRuntime::new("t1");
-    rt.set_last_error(Some("do-placement-unavailable".into()));
+    rt.set_last_error(Some("exited: workerd exited with status 1".into()));
     registry.insert("t1".to_string(), rt.clone());
     let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
     let desired = desired();
@@ -446,4 +461,133 @@ async fn cleared_launch_failure_holds_again() {
     assert_eq!(state.cold_start_held(Some("t1")), 0);
 
     assert!(ig.stop().await);
+}
+
+/// Loopback stand-in for a worker: answers every request `200 served`.
+async fn spawn_backend() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nserved",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// Review of #1364: on a host restart the previous process's DO lease
+/// can still be live for a few seconds, so the first launch fails with
+/// `do-placement-unavailable` and arms a 5 s retry. That launch is
+/// still progressing: the request keeps holding and is served once the
+/// retry launches, instead of failing fast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_wait_retry_keeps_holding_until_the_retry_serves() {
+    let backend = spawn_backend().await;
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    // First launch refused: the lease is still held by the previous
+    // process; the pipeline records the label and arms a 5 s retry.
+    rt.set_last_error(Some("do-placement-unavailable".into()));
+    rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
+    let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+    let desired = desired();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    let addr = ig.addr;
+    let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+    wait_held(&state, Some("t1"), 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held.is_finished(), "lease wait must not fail fast");
+    assert_eq!(state.cold_start_held(Some("t1")), 1);
+
+    // The retry fires (timer cleared, launch in flight): still holding.
+    rt.test_set_retry_at(None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!held.is_finished(), "in-flight retry must keep holding");
+    assert_eq!(state.cold_start_held(Some("t1")), 1);
+
+    // The retry launches: the generation installs (clearing the
+    // failure, as the actor does on Ready) and its route goes live.
+    rt.test_install(BTreeMap::from([(
+        "w1".to_string(),
+        of_host::endpoint::WorkerEndpoint::Tcp(backend),
+    )]));
+    rt.set_last_error(None);
+    state.publish_converged_routes(&desired, &desired, None, |tenant_id| tenant_id == "t1");
+    let (status, _headers, body) = held.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, "served");
+    assert_eq!(state.cold_start_held(Some("t1")), 0);
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn progressing_launches_keep_holding() {
+    type Prepare = fn(&TenantRuntime);
+    // Retries due well inside the 30 s hold budget.
+    let cases: [(&str, Prepare); 4] = [
+        ("placement_unavailable", |rt| {
+            rt.set_last_error(Some("do-placement-unavailable".into()));
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
+        }),
+        ("transfer_handoff", |rt| {
+            rt.set_last_error(Some("do-transfer-handoff".into()));
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(5)));
+        }),
+        ("crashed_near_retry", |rt| {
+            rt.test_set_state(TenantState::Crashed);
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(1)));
+        }),
+        ("near_retry", |rt| {
+            rt.test_set_retry_at(Some(Instant::now() + Duration::from_secs(2)));
+        }),
+    ];
+    for (name, prepare) in cases {
+        let registry = TenantRegistry::new();
+        let rt = TenantRuntime::new("t1");
+        prepare(&rt);
+        registry.insert("t1".to_string(), rt);
+        let state = held_state_with_registry(registry, Duration::from_secs(30), 256);
+        let desired = desired();
+        state.publish_converged_routes(&desired, &desired, None, |_| false);
+        let ig = start_ingress(&state).await;
+
+        let addr = ig.addr;
+        let held = tokio::spawn(async move { http_get(addr, "one.test", "/", &[]).await });
+        wait_held(&state, Some("t1"), 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!held.is_finished(), "{name}: must keep holding");
+        assert_eq!(state.cold_start_held(Some("t1")), 1, "{name}");
+
+        // Release the hold: the route goes live and the request leaves
+        // the startup path (this fixture has no serving generation).
+        state.publish_converged_routes(&desired, &desired, None, |_| true);
+        let (_status, headers, body) = held.await.unwrap();
+        assert_ne!(
+            header(&headers, "x-of-error"),
+            Some("host_starting"),
+            "{name}: {body}"
+        );
+        assert_eq!(state.cold_start_held(Some("t1")), 0, "{name}");
+        assert!(ig.stop().await, "{name}");
+    }
 }

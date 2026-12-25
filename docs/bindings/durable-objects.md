@@ -181,11 +181,17 @@ continue as soon as the route goes live. A hostname that turns out not to
 be configured once the table is installed gets the usual `404`
 `unknown_host`; a request still waiting when the budget runs out gets the
 retryable `503` `host_starting` with `Retry-After: 1`. When the owning
-tenant's launch is failing (an assembly or launch failure is recorded,
-the tenant is backing off, crashed, circuit open, draining or stopped),
-the hold fails fast with that same `503` `host_starting` and
+tenant cannot plausibly serve before the request's deadline (an assembly
+failure or a non-retryable launch failure is recorded, its next launch
+retry is due after the deadline, or it is circuit open, draining or
+stopped), the hold fails fast with that same `503` `host_starting` and
 `Retry-After: 1` instead of waiting out the budget; a request already held
-is woken when the tenant's launch state changes to failing. Held requests
+is woken whenever the tenant's launch state changes and re-checked. A
+launch that is waiting out a DO lease or handoff (`do-placement-unavailable`
+/ `do-transfer-handoff`, e.g. the previous process's lease still has a few
+seconds of TTL after a host restart), or a crash whose retry is due before
+the deadline, is still progressing: the request keeps holding and is
+served once the retry launches. Held requests
 are bounded per tenant by `switchHoldMaxReqs` and `switchHoldMaxBytes`;
 requests that arrive before any table names their hostname share one extra
 bucket with the same caps and wait at most 1/12 of the configured budget
@@ -652,10 +658,13 @@ commits live on that disk alone.
 ## Changelog
 
 - 2026-12-23: The cold-start hold now fails fast with the retryable `503`
-  `host_starting` (and `Retry-After: 1`) when the owning tenant's launch is
-  failing (assembly/launch failure recorded, backing off, crashed, circuit
-  open, draining or stopped), including waking requests already held when
-  the launch fails. Requests before the first route table still share the
+  `host_starting` (and `Retry-After: 1`) when the owning tenant cannot
+  plausibly serve before the request's deadline (assembly or non-retryable
+  launch failure recorded, next retry due after the deadline, circuit open,
+  draining or stopped), including waking requests already held when that
+  happens. DO lease/handoff waits (`do-placement-unavailable`,
+  `do-transfer-handoff`) and crashes with a retry due before the deadline
+  keep holding. Requests before the first route table still share the
   unattributed bucket, but now wait at most 1/12 of
   `ingress.coldStartHoldMs`. New reject reason `tenant_failing` on
   `of_host_cold_start_hold_rejects_total`.
