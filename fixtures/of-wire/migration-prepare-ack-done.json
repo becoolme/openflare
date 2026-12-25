@@ -10,11 +10,9 @@
     "volumes": [
       {
         "evidence": "networkless read-only helper found no entries",
-        "name": "data",
         "safe": true,
         "state": "empty",
-        "volumeId": "vol_01",
-        "volumeName": "ofv-tn-01-vol-01-5d0dbb9f"
+        "volumeId": "vol_01"
       }
     ]
   },

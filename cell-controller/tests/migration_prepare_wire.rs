@@ -115,7 +115,12 @@ fn migration_prepare_fixtures() {
                 "imagePulled": true,
                 "ready": true,
                 "recipientPublicKey": recipient,
-                "volumes": [volume],
+                "volumes": [{
+                    "volumeId": "vol_01",
+                    "state": "empty",
+                    "safe": true,
+                    "evidence": "networkless read-only helper found no entries"
+                }],
                 "durationMs": 48_211
             })),
             None,

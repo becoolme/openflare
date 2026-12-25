@@ -222,6 +222,16 @@ fn valid_name(value: &str) -> bool {
         && !value.bytes().any(|b| b.is_ascii_control() || b == b'/')
 }
 
+/// Control-plane credential refs use the container-spec identifier charset,
+/// which includes `:` (unlike the stricter local file-name id rule).
+fn valid_credential_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 pub fn normalize_digest(value: &str) -> Option<String> {
     let hex = value.strip_prefix("sha256:").unwrap_or(value);
     (hex.len() == 64
@@ -292,7 +302,7 @@ impl PrepareRequest {
         }
         digest_reference(&self.image, &self.image_digest)?;
         if let Some(credential) = &self.image_credential_ref {
-            if !volume_backup::safe_id(credential) {
+            if !valid_credential_ref(credential) {
                 return Err("invalid imageCredentialRef".into());
             }
         }
@@ -1014,6 +1024,13 @@ mod tests {
         assert!(request.validate().is_err());
         request.volumes.truncate(1);
         assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn credential_ref_uses_the_control_plane_identifier_charset() {
+        assert!(valid_credential_ref("registry:production"));
+        assert!(valid_credential_ref("registry.prod"));
+        assert!(!valid_credential_ref("registry/production"));
     }
 
     #[test]

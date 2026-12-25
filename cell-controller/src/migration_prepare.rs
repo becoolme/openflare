@@ -155,6 +155,16 @@ fn valid_volume_name(value: &str) -> bool {
         && !value.bytes().any(|b| b.is_ascii_control() || b == b'/')
 }
 
+/// Control-plane credential refs use the container-spec identifier charset,
+/// which includes `:` (unlike the stricter local file-name id rule).
+fn valid_credential_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 fn normalize_digest(value: &str) -> Option<String> {
     let hex = value.strip_prefix("sha256:").unwrap_or(value);
     (hex.len() == 64
@@ -269,7 +279,7 @@ impl PreparePayload {
         }
         digest_reference(&self.image, &self.image_digest)?;
         if let Some(credential) = &self.image_credential_ref {
-            if !safe_id(credential) {
+            if !valid_credential_ref(credential) {
                 return Err("invalid imageCredentialRef".into());
             }
         }
@@ -314,6 +324,12 @@ impl MigrationPrepareExecutor {
     }
 
     fn cleanup(&self, op_id: &str) {
+        // `receipt_persisted` runs even for an op rejected before validation
+        // could write anything. Never turn an unchecked op id into a path:
+        // `../` must not make cleanup reach outside this directory.
+        if !safe_id(op_id) {
+            return;
+        }
         for suffix in [REQUEST_SUFFIX, RESULT_SUFFIX] {
             let path = self.file(op_id, suffix);
             if let Err(error) = std::fs::remove_file(&path) {
@@ -638,10 +654,10 @@ impl MigrationPrepareExecutor {
         if seen.len() != expected_ids.len() {
             return self.terminal(failed(op, E_RUNNER, "DONE volume evidence incomplete"));
         }
-        // Runner evidence may carry local debugging fields (`name`,
-        // `volumeName`) for validation, but the control plane parses DONE
-        // strictly. Forward only the contracted fields and omit optional
-        // evidence when absent rather than emitting null.
+        // Runner evidence may carry local corroborating fields (`name`,
+        // `volumeName`) for validation. The migration DONE contract carries
+        // only the fields below; do not leak runner-local detail, and omit
+        // optional evidence when absent rather than emitting null.
         let ack_volumes: Vec<serde_json::Value> = volumes
             .iter()
             .map(|volume| {
@@ -811,6 +827,22 @@ mod tests {
         assert_eq!(ack.status, "FAILED");
         assert!(ack.error.unwrap().starts_with(E_INVALID));
         assert!(!root.path().join("escape.request.json").exists());
+    }
+
+    #[tokio::test]
+    async fn unsafe_op_id_never_escapes_cleanup_after_journaling() {
+        let root = tempfile::tempdir().unwrap();
+        marker(root.path());
+        let exec = MigrationPrepareExecutor::new(root.path());
+        let outside = root.path().join("escape.request.json");
+        std::fs::write(&outside, b"keep").unwrap();
+        let mut op = op(payload());
+        op.id = "../escape".into();
+        let MigrationPrepareExecution::Terminal(_) = exec.execute(&op).await else {
+            panic!("unsafe op id must terminate");
+        };
+        exec.receipt_persisted(&op.id);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
     }
 
     #[test]
@@ -1013,5 +1045,12 @@ mod tests {
             format!("ghcr.io/acme/api@sha256:{digest}")
         );
         assert!(digest_reference("ghcr.io/acme/api:1.2.3", "bad").is_err());
+    }
+
+    #[test]
+    fn credential_ref_uses_the_control_plane_identifier_charset() {
+        assert!(valid_credential_ref("registry:production"));
+        assert!(valid_credential_ref("registry.prod"));
+        assert!(!valid_credential_ref("registry/production"));
     }
 }
