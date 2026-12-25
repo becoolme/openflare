@@ -242,3 +242,44 @@ pub(super) fn refresh_due_leases(
         }
     }
 }
+
+/// Persist local-dir provenance before the writer claim. This marker
+/// is a launch credential, not informational bookkeeping: when it is
+/// absent or stale a later switch cannot tell a fenced stale dir from
+/// newer data written after a failed marker update.
+pub(super) fn mark_epoch_before_launch(
+    tenant: &str,
+    scope: &PlacementScope,
+    epoch: u64,
+) -> Result<(), PipeFail> {
+    crate::do_snapshot::mark_local_dir_epoch(scope, epoch).map_err(|e| {
+        tracing::error!(
+            tenant = %tenant,
+            class = %scope.class_key,
+            %e,
+            "do lease-epoch marker write failed; refusing to launch (fail closed)"
+        );
+        PipeFail::Restore(format!("lease epoch marker write: {e}"))
+    })
+}
+
+/// Clear the WAL replay-pending marker with a durable parent-directory
+/// fsync. A failure is a fail-closed launch error: leaving the marker
+/// behind (or only unlinked in cache) could later replay an old chain
+/// over state the launched writer has since committed.
+pub(super) fn clear_replay_pending(scope: &PlacementScope) -> Result<(), PipeFail> {
+    crate::do_snapshot::clear_replay_pending(scope).map_err(|e| {
+        crate::metrics::registry().inc(
+            "of_host_do_wal_replay_marker_failures_total",
+            &[("tenant", scope.tenant.as_str())],
+            1.0,
+        );
+        tracing::error!(
+            tenant = %scope.tenant,
+            class = %scope.class_key,
+            %e,
+            "do wal replay-pending marker clear failed; refusing to launch (fail closed)"
+        );
+        PipeFail::Restore(format!("replay marker clear: {e}"))
+    })
+}

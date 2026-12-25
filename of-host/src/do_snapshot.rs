@@ -998,11 +998,15 @@ pub fn replay_pending(scope: &PlacementScope) -> Option<ReplayPending> {
     serde_json::from_str(&s).ok()
 }
 
-/// Clear the marker — only after `replay_for_restore` succeeded (or
-/// the marker provably belongs to a different baseline/writer epoch).
-pub fn clear_replay_pending(scope: &PlacementScope) {
-    let _ = std::fs::remove_file(sibling_replay_pending_file(scope));
-}
+mod replay_marker;
+pub use replay_marker::clear_replay_pending;
+pub(crate) use replay_marker::fsync_dir;
+
+/// Test seam (cfg-gated — no production surface): fail `fsync_dir` for
+/// one directory path so tests can exercise the fail-closed paths without
+/// racing other tests.
+#[cfg(test)]
+pub(crate) mod fsync_faults;
 
 /// What one `-wal` file's content proves about its frame area,
 /// judged by parsing the file rather than by its length.
@@ -1410,6 +1414,43 @@ mod tests {
         assert!(
             has_live_wal_frames(&bad).is_err(),
             "an unreadable wal is an explicit error, never a silent verdict"
+        );
+    }
+
+    #[test]
+    fn clear_replay_pending_fsyncs_parent_and_reports_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        std::fs::create_dir_all(&scope.class_dir).unwrap();
+        mark_replay_pending(
+            &scope,
+            ReplayPending {
+                snap_epoch: 5,
+                snap_seq: 42,
+                writer_epoch: 5,
+            },
+        )
+        .unwrap();
+        let marker = sibling_replay_pending_file(&scope);
+        assert!(marker.exists());
+
+        let guard = fsync_faults::block(scope.class_dir.parent().unwrap());
+        assert!(
+            clear_replay_pending(&scope).is_err(),
+            "a failed parent-directory fsync must surface as an error"
+        );
+        drop(guard);
+        assert!(!marker.exists(), "the marker file itself was unlinked");
+        let guard = fsync_faults::block(scope.class_dir.parent().unwrap());
+        assert!(
+            clear_replay_pending(&scope).is_err(),
+            "a retry after a failed fsync must still sync the parent"
+        );
+        drop(guard);
+        assert!(
+            clear_replay_pending(&scope).is_ok(),
+            "clearing an absent marker is idempotent once the parent syncs"
         );
     }
 

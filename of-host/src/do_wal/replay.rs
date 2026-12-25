@@ -486,6 +486,10 @@ fn apply_frames_to_image(
             "integrity_check failed for {stem}"
         )));
     }
+    // Flush the staged image's data before the caller renames it into
+    // place: the parent-directory fsync persists the new name, but a
+    // power loss could still drop unsynced data pages of the file.
+    f.sync_all().map_err(WalErr::Io)?;
     Ok(())
 }
 
@@ -884,6 +888,12 @@ pub fn replay_for_restore(
                 let _ = std::fs::remove_file(format!("{}-wal", dst.display()));
                 let _ = std::fs::remove_file(format!("{}-shm", dst.display()));
                 std::fs::rename(&staged, &dst).map_err(WalErr::Io)?;
+                // The replaced image must be durable on disk before the
+                // caller may clear the replay-pending marker: otherwise a
+                // power loss can keep the marker removal but lose this
+                // rename, serving the pre-replay image with no marker to
+                // re-run the WAL tail.
+                crate::do_snapshot::fsync_dir(class_dir).map_err(WalErr::Io)?;
                 report.stems_applied += 1;
             }
             Err(e) => {

@@ -476,3 +476,86 @@ fn advisory_acquire_failure_still_consumes_the_clean_exit_proof() {
         out[0].result
     );
 }
+
+/// A failed parent-directory fsync when clearing the replay-pending
+/// marker must fail the launch closed. The unlink already happened, so
+/// the retry must sync the parent before launching and keep local data.
+#[test]
+fn replay_marker_clear_fsync_failure_fails_closed_until_retry() {
+    let fx = b1_fixture_mode("rd-marker-clear-fsync", B1End::Live);
+    let want = crate::do_snapshot::ReplayPending {
+        snap_epoch: fx.epoch.0,
+        snap_seq: 42,
+        writer_epoch: fx.epoch.0,
+    };
+    crate::do_snapshot::mark_replay_pending(&fx.scope, want).unwrap();
+    let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+    assert!(marker.exists(), "marker planted");
+    let parent = fx.scope.class_dir.parent().unwrap().to_path_buf();
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::Lease(fx.epoch),
+        transfer_src: None,
+    }];
+    {
+        let _guard = crate::do_snapshot::fsync_faults::block(&parent);
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        match &out[0].result {
+            Err(PipeFail::Restore(detail)) => assert!(
+                detail.contains("replay marker clear"),
+                "must fail at the marker clear: {detail}"
+            ),
+            other => panic!("failed marker-clear fsync must fail closed: {other:?}"),
+        }
+        assert!(!marker.exists(), "the marker itself was unlinked");
+    }
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(out[0].result.is_ok(), "retry: {:?}", out[0].result);
+    assert!(!marker.exists());
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    assert_eq!(get_val(&db, "b").as_deref(), Some("2"), "chain kept");
+    assert_eq!(
+        get_val(&db, "live").as_deref(),
+        Some("3"),
+        "live commit kept"
+    );
+}
+
+/// A failed class-dir fsync right after the WAL replay installs the
+/// replayed image (`replay_for_restore`'s rename) must fail the launch
+/// closed with the replay-pending marker kept: a power loss could still
+/// drop that rename, so the marker must not be cleared on its strength.
+/// The retry finds the replayed (newer) dir under the current lease
+/// epoch, keeps it, replays again through the marker, and converges.
+#[test]
+fn replay_install_fsync_failure_keeps_marker_until_retry() {
+    let fx = b1_fixture("rd-replay-install-fsync");
+    let marker = crate::do_snapshot::sibling_replay_pending_file(&fx.scope);
+    let ins = vec![PipeIn {
+        scope: fx.scope.clone(),
+        carry: Carry::Lease(fx.epoch),
+        transfer_src: None,
+    }];
+    {
+        // Only the replay install fsyncs the class dir itself, so this
+        // fails exactly that step; the marker lives in the worker dir.
+        let _guard = crate::do_snapshot::fsync_faults::block(&fx.scope.class_dir);
+        let out = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out[0].result, Err(PipeFail::Restore(_))),
+            "failed replay install fsync must fail closed: {:?}",
+            out[0].result
+        );
+        assert!(marker.exists(), "replay marker kept for the retry");
+    }
+    let out = run(&b1_deps(&fx, cfg(4)), &ins);
+    assert!(out[0].result.is_ok(), "retry: {:?}", out[0].result);
+    assert!(!marker.exists(), "marker cleared after the durable replay");
+    let db = fx.scope.class_dir.join("obj1.sqlite");
+    assert_eq!(get_val(&db, "a").as_deref(), Some("1"), "baseline kept");
+    assert_eq!(
+        get_val(&db, "b").as_deref(),
+        Some("2"),
+        "committed tail applied after the retry"
+    );
+}

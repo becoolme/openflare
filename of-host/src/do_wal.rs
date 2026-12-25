@@ -2562,6 +2562,52 @@ mod r5_tests {
         conn.close().ok();
     }
 
+    /// Parent-directory fsync failure after the replay rename must fail
+    /// closed (the caller keeps the pending marker), and a retry after
+    /// the fsync problem clears must still apply the chain cleanly.
+    #[test]
+    fn r5_wal_replay_fsync_failure_fails_closed_and_retry_reapplies() {
+        let dir = tmpdir("replay-fsync");
+        let cls = dir.join("cls");
+        std::fs::create_dir_all(&cls).unwrap();
+        let conn = mk_db(&cls, "obj1");
+        put(&conn, "a", "1");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let (_t, ck) = clock();
+        let rep = DoWalReplicator::new(cfg(), store.clone(), dir.join("tmp"), ck);
+        let sc = scope(cls.clone());
+        rep.start(&sc, 5, 0);
+        rep.tick(&sc.class_key);
+        rep.on_snapshot_begin(&sc.class_key, 42);
+        put(&conn, "b", "2");
+        let img = dir.join("img42");
+        img_copy(&cls, &img, "obj1");
+        put(&conn, "c", "3");
+        rep.on_snapshot_image_taken(&sc.class_key, 42);
+        rep.on_snapshot_committed(&sc.class_key, 42);
+        assert!(anchor_exists(&store, "obj1", 42));
+        rep.tick(&sc.class_key);
+        let dst = dir.join("takeover");
+        img_restore(&img, &dst, "obj1");
+        {
+            let _guard = crate::do_snapshot::fsync_faults::block(&dst);
+            let err = replay_for_restore(&store, CK, &dst, Some(&snapref(42)), 5, 1 << 30, "team");
+            assert!(err.is_err(), "failed dir fsync must fail the replay");
+        }
+        assert!(
+            !dir.join("takeover.wal-replay-tmp").exists(),
+            "stage dir is cleaned up on fsync failure"
+        );
+        let r =
+            replay_for_restore(&store, CK, &dst, Some(&snapref(42)), 5, 1 << 30, "team").unwrap();
+        assert_eq!(r.stems_applied, 1);
+        let db = dst.join("obj1.sqlite");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"));
+        assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+        assert_eq!(get_val(&db, "c").as_deref(), Some("3"));
+        conn.close().ok();
+    }
+
     /// P1: consecutive uncovered baselines back off exponentially
     /// (capped), reset on full coverage; first request immediate.
     #[test]
