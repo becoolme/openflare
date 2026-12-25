@@ -525,7 +525,7 @@ impl Registry {
     /// Increment counter `name` by `n` with `labels`.
     pub fn inc(&self, name: &'static str, labels: LabelSet<'_>, n: f64) {
         let r = self.series_or(self.key(name, labels), || Series::Counter(Counter::new()));
-        if let Some(Series::Counter(c)) = r.get(&key_ref(&r)) {
+        if let Some(Series::Counter(c)) = r.get(key_ref(&r)) {
             c.inc(n)
         }
     }
@@ -533,7 +533,7 @@ impl Registry {
     /// Set gauge `name` to `v`.
     pub fn set(&self, name: &'static str, labels: LabelSet<'_>, v: f64) {
         let r = self.series_or(self.key(name, labels), || Series::Gauge(Gauge::new()));
-        if let Some(Series::Gauge(g)) = r.get(&key_ref(&r)) {
+        if let Some(Series::Gauge(g)) = r.get(key_ref(&r)) {
             g.set(v)
         }
     }
@@ -541,7 +541,7 @@ impl Registry {
     /// Add `n` to gauge `name`.
     pub fn add(&self, name: &'static str, labels: LabelSet<'_>, n: f64) {
         let r = self.series_or(self.key(name, labels), || Series::Gauge(Gauge::new()));
-        if let Some(Series::Gauge(g)) = r.get(&key_ref(&r)) {
+        if let Some(Series::Gauge(g)) = r.get(key_ref(&r)) {
             g.add(n)
         }
     }
@@ -556,7 +556,7 @@ impl Registry {
         let r = self.series_or(self.key(name, labels), || {
             Series::Histogram(Histogram::new(bounds_static))
         });
-        if let Some(Series::Histogram(h)) = r.get(&key_ref(&r)) {
+        if let Some(Series::Histogram(h)) = r.get(key_ref(&r)) {
             h.observe(v)
         }
     }

@@ -17,6 +17,8 @@ use thiserror::Error;
 use crate::paths::{self, PathError};
 use crate::security;
 
+mod takeover;
+
 // ---------- wire types (aligned with the D1 protocol, section 2 table) ----------
 
 /// `Value = number | string | null | number[]` (number[] -> BLOB).
@@ -3862,19 +3864,7 @@ impl EngineRegistry {
         };
         let outcome = p.claim(database_id).map_err(|e| {
             crate::metrics::persistence_failure("claim");
-            match e {
-                crate::persist::PersistError::Tombstoned => EngineError::Dropped,
-                crate::persist::PersistError::HeldByOther => {
-                    EngineError::Unavailable("database lease held by another writer")
-                }
-                crate::persist::PersistError::Store(se) => match se {
-                    of_objstore::StoreError::Unavailable { .. } => {
-                        EngineError::Unavailable("persistence unavailable")
-                    }
-                    _ => EngineError::Message(format!("claim: {se}")),
-                },
-                other => EngineError::Message(format!("claim: {other}")),
-            }
+            crate::open_errors::claim_error(database_id, kind, e)
         })?;
         let (mut handle, restore) = match outcome {
             crate::persist::ClaimOutcome::Ready { handle, restore } => (handle, restore),
@@ -4029,6 +4019,22 @@ impl EngineRegistry {
         Ok(state.engines.remove(&key))
     }
 
+    /// Writer takeover uses the same restore gate as time travel. The caller
+    /// must drain the returned evicted engine before adopting the object-store
+    /// image; while the gate is held no cold open can race the replacement.
+    pub fn begin_writer_takeover(
+        &self,
+        kind: crate::paths::ResourceKind,
+        database_id: &str,
+    ) -> Result<Option<Arc<RusqliteEngine>>, EngineError> {
+        self.begin_time_travel(kind, database_id)
+    }
+
+    /// Clear a writer-takeover gate on every outcome path.
+    pub fn end_writer_takeover(&self, kind: crate::paths::ResourceKind, database_id: &str) {
+        self.end_time_travel(kind, database_id);
+    }
+
     /// D1 time travel: clear the restoring gate. MUST be called on every outcome path after
     /// [`Self::begin_time_travel`] succeeded -- the next `get` cold-opens at the restored epoch.
     pub fn end_time_travel(&self, kind: crate::paths::ResourceKind, database_id: &str) {
@@ -4064,12 +4070,7 @@ impl EngineRegistry {
         if let Some(p) = self.persist.as_ref().map(|pp| pp.for_kind(kind)) {
             p.tombstone(database_id).map_err(|e| {
                 crate::metrics::persistence_failure("tombstone");
-                match e {
-                    crate::persist::PersistError::Store(of_objstore::StoreError::Unavailable {
-                        ..
-                    }) => EngineError::Unavailable("manifest tombstone failed"),
-                    other => EngineError::Message(format!("manifest tombstone: {other}")),
-                }
+                crate::open_errors::tombstone_error(database_id, kind, e)
             })?;
         }
 

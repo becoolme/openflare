@@ -2229,9 +2229,9 @@ fn checkpoint_queues_orphan_gc_and_sweep_reclaims_superseded_objects() {
         );
     }
 
-    // A drained queue is a no-op; the per-database orphan gauges report zero.
+    // The timer rediscovers the idle database but finds nothing left to delete (issue #1392).
     let again = reg.gc_orphans_round();
-    assert_eq!(again.databases, 0);
+    assert_eq!(again.databases, 1);
     assert_eq!(again.deleted, 0);
     let text = of_sql::metrics::registry().render();
     assert!(

@@ -772,8 +772,8 @@ pub async fn wfops_tick(
     if let Some(exec) = volume_restore_exec {
         exec.reap().await;
     }
-    // Issue #880: land finished D1 long-poll ops (TIME_TRAVEL /
-    // EXPORT / IMPORT run in spawned tasks so their 15–20 min polls
+    // Issue #880: land finished D1 long-poll ops (TAKEOVER /
+    // TIME_TRAVEL / EXPORT / IMPORT run in spawned tasks so their 15–20 min polls
     // cannot freeze this serial loop) — journal, ack, release the
     // per-database order block. A failed ack leaves the journaled
     // outcome to replay on redelivery via the executed path below.
@@ -877,7 +877,7 @@ pub async fn wfops_tick(
             let ack = match op.kind.as_str() {
                 k if crate::d1ops::is_d1_kind(k) => match d1_exec {
                     Some(d) => {
-                        // Issue #880: TIME_TRAVEL/EXPORT/IMPORT poll
+                        // Issue #880: TAKEOVER/TIME_TRAVEL/EXPORT/IMPORT poll
                         // for up to 15–20 minutes — spawn them so the
                         // serial loop keeps serving short ops. The
                         // order block holds the database (cross-channel

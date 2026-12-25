@@ -58,6 +58,77 @@ single-instance lease fencing epoch (`cron-lease-epoch.json`) live
 under the state root (`state/cron`) and must survive process restarts;
 the schedule source of truth is the signed `compute.desired` snapshot.
 
+## Cell-controller Cron leases
+
+A production `cell-controller` picks its lease backend with
+`[cron_lease] type = "..."` in `cell-controller.toml`. Without a
+`[cron_lease]` section it uses the single-replica file lease, and
+`replicas > 1` fails closed (cron is disabled rather than electing every
+replica).
+
+```toml
+# One cell's controller replicas elect a leader through a Kubernetes Lease.
+[cron_lease]
+type = "kubernetes"
+namespace = "of-system"
+lease_name = "of-cron-leader"
+lease_seconds = 40
+```
+
+```toml
+# Cells that share a storage domain agree on one owner per worker schedule.
+[cron_lease]
+type = "objstore"
+lease_seconds = 120
+
+[objstore]
+backend = "s3"
+[objstore.s3]
+endpoint = "https://s3.internal:9000"
+region = "of"
+bucket = "of-prod"
+access_key_file = "/secrets/access-key"
+secret_key_file = "/secrets/secret-key"
+prefix = "team-a"
+conditional_writes = true
+```
+
+### Object-store leases
+
+`[cron_lease] type = "objstore"` keeps each hold in the shared
+`[objstore]` backend (the bucket/prefix shared by the cells in one
+storage domain). It requires `[objstore]` with a configured `fs` or
+`s3` backend; S3 requires `conditional_writes = true` because acquire
+and renew are conditional writes (`If-None-Match: *` on create,
+`If-Match` with the observed ETag on renew/takeover). Any store error or
+corrupt record is lease loss (fail closed).
+
+- The object key is per worker Cron `(tenant, worker, schedule)`, not per
+  cell, and the stored holder is `<cell_id>/<cron_holder>`. Two cells
+  sharing a bucket/prefix can therefore run different workers in parallel
+  while a given schedule fires on only one cell.
+- The record carries the worker's `placementGeneration` from
+  `compute.desired`. A move increments it; a cell whose desired snapshot
+  shows a newer generation may take an unexpired hold, and the old holder
+  loses on its next renewal even when it can no longer reach the control
+  plane but can still reach the bucket. Every takeover (expiry or newer
+  placement generation) increments the schedule's epoch, which of-host's
+  per-schedule `leaseEpoch` fence uses to reject a stale trigger.
+- TTL trade-off: without cross-cell fencing, the desired-state snapshot
+  lifetime had to stay short to bound duplicate firing after a move,
+  which also shortened how long a cell could keep serving through a
+  control-plane outage. With object-store leases, `placementGeneration`
+  handles move handover immediately (the target takes the hold and the
+  old holder loses on its next renewal), so the snapshot lifetime no
+  longer has to be squeezed for that. `lease_seconds` is the hold
+  lifetime: keep it comfortably above `poll_interval_secs` (the renewal
+  cadence) so transient store latency or errors do not expire a live
+  hold, and short enough that when a holder stops renewing without a
+  newer generation, another cell can take over within the intended
+  failover bound.
+- Cells with a local file store, or without a shared object store, keep
+  the single-replica or Kubernetes behavior above.
+
 ## Known differences from Cloudflare
 
 - Expressions use Cloudflare's 5-field cron format (`min hour dom mon dow`,
@@ -96,5 +167,6 @@ the schedule source of truth is the signed `compute.desired` snapshot.
 
 ## Changelog
 
+- 2026-12-24: Document `[cron_lease] type = "objstore"` per-worker-schedule leases, placement-generation handover and the TTL trade-off.
 - 2026-11-20: Align numeric weekday matching and validation with Cloudflare (`1` = Sunday, `7` = Saturday).
 - 2026-11-20: Add Cloudflare cron day modifiers `L`, `LW`, `nW`, `dL`, and `d#n` to validation and scheduling.

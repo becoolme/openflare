@@ -439,6 +439,9 @@ impl Actor {
         // Issue #401: the aborted attempt frees its launch slot now;
         // a superseding launch re-admits through `admit_launch`.
         self.release_launch_permit();
+        // Issue #1356: a prepared attempt never spawned; drop it and
+        // release its restored leases (below, with pending_do_leases).
+        self.prepared_launch = None;
         // MIG-9: an in-flight preflight is NOT a JoinHandle abort —
         // spawn_blocking ignores it once running. Flip the cancel flag
         // instead: the check's wait loop group-kills + reaps the child

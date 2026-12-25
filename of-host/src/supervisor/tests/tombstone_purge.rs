@@ -760,6 +760,130 @@ fn on_deletions_merges_and_queues_purge() {
     assert_eq!(actor.deps.purge.as_ref().unwrap().pending(), 1);
 }
 
+/// Issue #1373: a class key whose purge is already queued in the
+/// durable ledger must be dropped when a new desired spec declares
+/// that class again — the drain must not delete the re-created
+/// class's objects under the shared `do/{class_key}/` prefix.
+#[tokio::test]
+async fn on_apply_cancels_pending_purge_for_redeclared_class() {
+    let dir = tmpdir("1373-apply-cancel");
+    let tenant_dir = dir.join("do-t");
+    let key = "d7".repeat(32);
+    let store = Arc::new(of_objstore::MemoryStore::new());
+    let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+        store.clone(),
+        "cell-test",
+        60_000,
+        30_000,
+    ));
+    let purge = Arc::new(crate::do_purge::DoPurge::open(
+        &dir.join("ledger"),
+        store.clone(),
+        plc.clone(),
+    ));
+    std::fs::create_dir_all(dir.join("ledger")).unwrap();
+    of_objstore::block_on_store(store.put(&format!("do/{key}/snap"), b"new")).unwrap();
+    purge.queue("t", "w", &key);
+    assert_eq!(purge.pending(), 1);
+    let mut deps = SupervisorDeps::default();
+    deps.placement = plc;
+    deps.purge = Some(purge.clone());
+    let mut actor = test_actor(deps);
+    actor.state = TenantState::Hibernated;
+    let mut spec = test_spec(&dir);
+    spec.config_digest = "redeclared".into();
+    spec.do_storage = Some(crate::spec::DoStorageSpec {
+        tenant_dir,
+        worker_classes: std::collections::BTreeMap::from([("w".to_string(), vec![key.clone()])]),
+        transfer_sources: Default::default(),
+    });
+    actor.on_apply(spec);
+    assert_eq!(purge.pending(), 0, "declared class purge cancelled");
+    let d = purge.drain(32, 100);
+    assert_eq!(d.deleted, 0);
+    assert_eq!(d.pending, 0);
+    assert!(
+        of_objstore::block_on_store(store.get(&format!("do/{key}/snap")))
+            .unwrap()
+            .is_some(),
+        "re-created class objects must survive the drain"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #1373 through `on_deletions`: a pending ledger entry for a
+/// class declared by the re-created worker is cancelled even when a
+/// replayed class tombstone arrives.
+#[tokio::test]
+async fn on_deletions_cancels_pending_purge_for_redeclared_class() {
+    let dir = tmpdir("1373-ondel-cancel");
+    let tenant_dir = dir.join("do-t");
+    let key = "f7".repeat(32);
+    let mut actor = recreated_worker_actor(&dir, &tenant_dir, &key).await;
+    let purge = actor.deps.purge.as_ref().unwrap().clone();
+    purge.queue("t", "w", &key);
+    assert_eq!(purge.pending(), 1);
+    actor.on_deletions(vec![super::DoDeletion {
+        worker_id: "w".into(),
+        class_key: Some(key.clone()),
+        revision: 9,
+    }]);
+    assert_eq!(purge.pending(), 0, "declared class purge cancelled");
+    let d = purge.drain(32, 100);
+    assert_eq!(d.deleted, 0);
+    assert_eq!(d.pending, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #1373 at host level: a ledger entry queued before the class
+/// was declared again in desired is cancelled by `process_deletions`
+/// before the converge drain, so its objects survive.
+#[test]
+fn process_deletions_cancels_pending_purge_for_redeclared_class() {
+    let dir = tmpdir("1373-host-cancel");
+    let key = "e7".repeat(32);
+    let (mut host, store) = purge_host(&dir);
+    let obj = format!("do/{key}/snap");
+    of_objstore::block_on_store(store.put(&obj, b"new")).unwrap();
+    host.deps.purge.as_ref().unwrap().queue("t", "w", &key);
+    assert_eq!(host.deps.purge.as_ref().unwrap().pending(), 1);
+    let mut worker = taint_worker("w", vec![], true);
+    worker.durable_object_classes[0].unique_key = key.clone();
+    let tenant = snapshot_protocol::compute_desired::TenantDesired {
+        networks: Vec::new(),
+        edge_security: None,
+        standalone_containers: Vec::new(),
+        tenant_id: "t".into(),
+        workers: vec![worker],
+        flagship_apps: vec![],
+    };
+    let desired = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
+        schema_version: 1,
+        cell_id: "cell".into(),
+        revision: 5,
+        tenants: vec![tenant],
+        deletions: vec![],
+    };
+    let seen: std::collections::HashSet<String> = ["t".to_string()].into_iter().collect();
+    host.process_deletions(&desired, &seen);
+    assert_eq!(
+        host.deps.purge.as_ref().unwrap().pending(),
+        0,
+        "declared class purge cancelled before drain"
+    );
+    let d = host.deps.purge.as_ref().unwrap().drain(32, 100);
+    assert_eq!(d.deleted, 0);
+    assert_eq!(d.pending, 0);
+    assert!(
+        of_objstore::block_on_store(store.get(&obj))
+            .unwrap()
+            .is_some(),
+        "re-created class objects must survive the drain"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #415 fixture: an actor whose desired AND serving specs
 /// both declare worker `w` with the single class `keep_key`
 /// (the re-created worker), plus a purge ledger.

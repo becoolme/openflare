@@ -49,30 +49,36 @@ pub(crate) fn validate(
     Ok(())
 }
 
-/// Whether `class_name` declared by `declaring_worker` is left out of
-/// this render.
-pub(crate) fn is_unavailable(
-    tenant: &TenantDesired,
+/// The unique key of `class_name` declared by `declaring_worker` when
+/// that class is left out of this render.
+pub(crate) fn unavailable_key<'a>(
+    tenant: &'a TenantDesired,
     unavailable: &BTreeSet<String>,
     declaring_worker: &str,
     class_name: &str,
-) -> bool {
-    !unavailable.is_empty()
-        && tenant
-            .workers
-            .iter()
-            .filter(|w| w.worker_id == declaring_worker)
-            .flat_map(|w| w.durable_object_classes.iter())
-            .any(|c| c.class_name == class_name && unavailable.contains(&c.unique_key))
+) -> Option<&'a str> {
+    if unavailable.is_empty() {
+        return None;
+    }
+    tenant
+        .workers
+        .iter()
+        .filter(|w| w.worker_id == declaring_worker)
+        .flat_map(|w| w.durable_object_classes.iter())
+        .find(|c| c.class_name == class_name && unavailable.contains(&c.unique_key))
+        .map(|c| c.unique_key.as_str())
 }
 
 /// The `bindings` entry that stands in for a DO namespace binding.
-pub fn binding_entry(name: &str, class_name: &str) -> String {
+/// `unique_key` is the class's namespace key: the stand-in derives the
+/// same deterministic ids the real namespace would.
+pub fn binding_entry(name: &str, class_name: &str, unique_key: &str) -> String {
     format!(
-        "        (name = {}, wrapped = (moduleName = {}, innerBindings = [\n            (name = \"className\", text = {}),\n        ])),\n",
+        "        (name = {}, wrapped = (moduleName = {}, innerBindings = [\n            (name = \"className\", text = {}),\n            (name = \"uniqueKey\", text = {}),\n        ])),\n",
         capnp_text(name),
         capnp_text(MODULE_NAME),
         capnp_text(class_name),
+        capnp_text(unique_key),
     )
 }
 

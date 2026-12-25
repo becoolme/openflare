@@ -7,7 +7,8 @@
 - License: MPL-2.0 (`LICENSE` copied verbatim from the resvg-js repo).
 - Scope: the `.js` glue was converted from CJS to ESM (the `__export`
   boilerplate and `module.exports` tail removed; `initWasm` and `Resvg`
-  are exported directly). The `.wasm` is untouched.
+  are exported directly) and carries an MPL-2.0 header for the modification.
+  The `.wasm` is untouched.
 - Composition: fontdb parses ttf/otf/woff/woff2 from caller-supplied
   bytes (`fontBuffers`, `loadSystemFonts: false`), rustybuzz shapes,
   tiny-skia rasterizes — no system fonts, no bundled font assets.

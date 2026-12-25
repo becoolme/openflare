@@ -252,7 +252,7 @@ const config :Workerd.Config = (
         (name = "third_party/jsquash/webp/webp_dec.wasm", wasm = embed "sys/30fb52fa2a80166d25ba7debf902218904ba1f05ccce9f959f722beff9e2f344"),
         (name = "third_party/jsquash/webp/webp_enc_simd.js", esModule = embed "sys/3038e60ebba6252baba08c691e31d1efe5036a185435daa7b4afaef3cc9273f9"),
         (name = "third_party/jsquash/webp/webp_enc_simd.wasm", wasm = embed "sys/39c279269ec1163b987b6d69749458e3d5b03b9585f58b6ca5455b76b504a305"),
-        (name = "third_party/resvg/index.js", esModule = embed "sys/5bdf291ac0ea0bbe78cdcbfe6a3dcdd23bc77f146ac502022040e133eae0e3f3"),
+        (name = "third_party/resvg/index.js", esModule = embed "sys/75de3b0862a293aa542bfca8e2f4420a3cb3d3a1a0d73aa38f280645a832e439"),
         (name = "third_party/resvg/index_bg.wasm", wasm = embed "sys/22bf6e9f9a100d972da0411a69c5ba504367fc1fa87b3b64e3f35e53926d2d70"),
       ],
       globalOutbound = (name = "of-no-network", entrypoint = "DenyAll"),

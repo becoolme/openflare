@@ -20,6 +20,8 @@ RUN set -eux; \
     useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
     install -d -o of -g of -m 0700 /data /tmp
 COPY --from=builder /out/of-sql /usr/local/bin/of-sql
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
+RUN test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 USER of
 WORKDIR /data
 VOLUME ["/data"]

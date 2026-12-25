@@ -93,10 +93,12 @@ COPY --chown=0:0 facade/dist /opt/of/facade/dist
 # `diskServices` references (facade-relative path; root-owned read-only
 # like dist/, workerd's DiskDirectory only reads it).
 COPY --chown=0:0 facade/kitesurf-public /opt/of/facade/kitesurf-public
+COPY THIRD_PARTY_NOTICES /usr/share/doc/openflare/THIRD_PARTY_NOTICES
 RUN set -eux; \
     test -s /opt/of/facade/manifest.json; \
     test -d /opt/of/facade/dist; \
     test -d /opt/of/facade/kitesurf-public; \
+    test -s /usr/share/doc/openflare/THIRD_PARTY_NOTICES; \
     chown -R 0:0 /opt/of/facade; \
     chmod -R u=rwX,go=rX,a-w /opt/of/facade
 USER of

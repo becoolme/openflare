@@ -1,5 +1,5 @@
 //! A large DO class through an unclean and a clean restart with a real
-//! workerd (opencounter outage, 2026-12-23).
+//! workerd.
 
 use super::*;
 
@@ -26,7 +26,7 @@ fn largest_sqlite(dir: &Path) -> PathBuf {
 /// transactions so the WAL never holds more than one batch. A quarter
 /// is small rows under two secondary indexes with random keys, the
 /// shape of a counter-style DO: `integrity_check` looks every row up
-/// in every index, which is what made the cold scan take minutes. The
+/// in every index, which can make a cold scan take minutes. The
 /// rest is incompressible blobs. Returns (blob rows, indexed rows).
 fn grow_sqlite(db: &Path, mb: u64) -> (u64, u64) {
     let c = rusqlite::Connection::open(db).unwrap();
@@ -88,7 +88,7 @@ fn bulk_rows(db: &Path) -> (u64, u64) {
 /// Flush `p` and evict it from the page cache (GNU dd, best effort), so
 /// the restart reads the class from disk like a host that just booted.
 /// A scan right after the write otherwise runs from memory and hides
-/// the cost (1.7 s here, against 76-94 s cold in production).
+/// how expensive a cold scan is.
 fn drop_page_cache(p: &Path) -> bool {
     std::fs::File::open(p).unwrap().sync_all().unwrap();
     std::process::Command::new("dd")
@@ -130,12 +130,10 @@ async fn wait_complete(port: u16, inst: &str, within: Duration) {
     }
 }
 
-/// opencounter outage (2026-12-23): a host upgrade restarted a tenant
-/// whose DO class held ~1.6 GiB of SQLite. The old host wrote no
-/// clean-exit proof, so the new one scanned the class in full; the cold
-/// scan took ~90 s, past the pipeline's 30 s total budget, and the claim
-/// gate refused the whole tenant (503 for ~4 minutes) until a retry ran
-/// on a warm page cache.
+/// A production tenant with a large DO class can restart without a
+/// clean-exit proof. A cold scan of the whole class can outlast the
+/// pipeline's total budget; the tenant must still come up rather than
+/// depend on a warm-cache retry.
 ///
 /// One large class (`OF_LARGE_DO_MB`, default 2048) through both restart
 /// paths with a real workerd:
@@ -280,10 +278,10 @@ async fn large_do_restart_comes_back_quickly() {
     assert!(
         scanned_launch > budget,
         "the scan finished inside the {budget:?} budget, so this run no longer \
-         reproduces the outage; raise OF_LARGE_DO_MB"
+         reproduces the failure mode; raise OF_LARGE_DO_MB"
     );
     // `quick_check` reads the class once; `integrity_check` stops after
-    // its 5 s budget. Unbounded, the cold check took 76-94 s.
+    // its 5 s budget. Unbounded, a cold multi-GB check can take minutes.
     assert!(
         scanned_launch < UNCLEAN_READY_BOUND,
         "unclean restart of a {size_mb} MiB class took {scanned_launch:?}"

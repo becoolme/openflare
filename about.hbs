@@ -1,0 +1,21 @@
+Rust dependency notices
+
+Components and declared license expressions:
+
+{{#each crates}}
+- {{package.name}} {{package.version}}: {{{license}}}
+{{/each}}
+
+License texts and package notices:
+
+{{#each licenses}}
+### {{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

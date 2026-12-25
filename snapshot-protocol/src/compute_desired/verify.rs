@@ -114,6 +114,9 @@ impl ComputeDesired {
                 if !valid_worker_name(&worker.name) {
                     return Err(DesiredError::WorkerName);
                 }
+                if worker.placement_generation > MAX_SAFE_INTEGER {
+                    return Err(DesiredError::PlacementGeneration);
+                }
                 worker.active_version.validate()?;
                 crate::traffic_split::validate_worker_traffic_split(worker)?;
                 worker.validate_bindings()?;

@@ -1,8 +1,9 @@
 # Verifying `of` release artifacts
 
 New `of-v*` releases publish the CLI binaries, the per-platform runtime
-packs, `manifest.json`, per-file sha256 checksums, keyless sigstore bundles,
-SPDX SBOMs and GitHub build-provenance attestations.
+packs, `THIRD_PARTY_NOTICES`, `manifest.json`, per-file sha256 checksums,
+keyless sigstore bundles, SPDX SBOMs and GitHub build-provenance attestations.
+The runtime packs and container images also carry `THIRD_PARTY_NOTICES`.
 
 The sha256 files are transport and corruption checks. They do not authenticate
 who produced an asset: anyone who can replace an asset can replace its checksum
@@ -76,7 +77,8 @@ cosign verify-blob \
 For `manifest.json`, download `manifest.json` and
 `manifest.json.sigstore.json` and run the same command with
 `artifact=manifest.json`. The manifest records the release tag, source commit
-conformance evidence and primary-artifact sha256 digests.
+conformance evidence and primary-artifact sha256 digests. The same shape
+verifies `THIRD_PARTY_NOTICES` and `THIRD_PARTY_NOTICES.sigstore.json`.
 
 A verified CLI also authenticates its matching runtime pack transitively: the
 pack sha256 is embedded when that CLI is built, and `of dev` checks the pack

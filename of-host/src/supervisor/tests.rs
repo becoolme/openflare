@@ -236,6 +236,7 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         carried_clean: Default::default(),
         degrade_probe: Default::default(),
         degrade_probe_deferred_launch: false,
+        degrade_fallback: None,
         probed: Vec::new(),
         probed_integrity: Default::default(),
         do_pipeline: params.do_pipeline,
@@ -253,6 +254,7 @@ fn test_actor(deps: SupervisorDeps) -> Actor {
         launch_coordinator: params.launch_coordinator.clone(),
         launch_permit: None,
         launch_waiting: false,
+        prepared_launch: None,
         launch_notify: Arc::new(Notify::new()),
         ready_since: Instant::now(),
         hib_next_eval: Instant::now(),
@@ -541,6 +543,7 @@ fn taint_worker(
             outbound_connections: 0,
         },
         traffic_split: Vec::new(),
+        placement_generation: 0,
     }
 }
 fn prewarm_ctx(dir: &Path, seq: u64, warm: Option<WarmGen>) -> PrewarmCtx {
