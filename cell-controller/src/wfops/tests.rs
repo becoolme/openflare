@@ -855,6 +855,147 @@ async fn action_op_forwards_whitelist_only_status() {
     assert!(r.get("debug").is_none());
 }
 
+#[tokio::test]
+async fn migration_prepare_files_close_after_the_durable_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(crate::migration_prepare::DIR)
+        .to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(crate::migration_prepare::RUNNER_MARKER),
+        r#"{"version":1}"#,
+    )
+    .unwrap();
+    let op_id = "op-mig-journal";
+    let digest = "a".repeat(64);
+    let recipient = format!("age1{}", "q".repeat(58));
+    let result = serde_json::json!({
+        "opId": op_id,
+        "status": "DONE",
+        "migrationId": "mig_1",
+        "containerId": "c1",
+        "imageDigest": format!("sha256:{digest}"),
+        "imagePulled": true,
+        "ready": true,
+        "recipientPublicKey": recipient,
+        "volumes": [{
+            "volumeId": "vol_1",
+            "name": "data",
+            "volumeName": "ofv-t1-vol-1-12345678",
+            "state": "empty",
+            "safe": true,
+            "evidence": "networkless read-only helper found no entries"
+        }],
+        "durationMs": 25
+    });
+    let result_path = dir.join(format!(
+        "{op_id}{}",
+        crate::migration_prepare::RESULT_SUFFIX
+    ));
+    std::fs::write(&result_path, serde_json::to_vec(&result).unwrap()).unwrap();
+
+    let ops_json = serde_json::json!({
+        "data": {"ops": [{
+            "id": op_id,
+            "seq": 99,
+            "kind": crate::migration_prepare::MIGRATION_PREPARE_KIND,
+            "workerId": "",
+            "resourceKey": "c1",
+            "payload": {
+                "migrationId": "mig_1",
+                "tenant": "t1",
+                "containerId": "c1",
+                "image": "ghcr.io/acme/api:1.2.3",
+                "imageDigest": format!("sha256:{digest}"),
+                "volumes": [{"volumeId": "vol_1", "name": "data"}]
+            },
+            "expiresAt": now_secs() + 3600
+        }]}
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let plane = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let ops = ops_json.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 262144];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.starts_with("GET ") {
+                    ops
+                } else {
+                    "{}".into()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK
+content-length: {}
+content-type: application/json
+connection: close
+
+{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let src =
+        HttpCellOpsSource::new(&base, "cell-1", "t", std::time::Duration::from_secs(2)).unwrap();
+    let sink =
+        HttpCellOpsAckSink::new(&base, "cell-1", "t", std::time::Duration::from_secs(2)).unwrap();
+    let migration_exec = crate::migration_prepare::MigrationPrepareExecutor::new(root.path());
+    let mut seen = crate::execset::SeenSet::default();
+    let mut executed = crate::execset::ExecutedSet::memory();
+    let acked = wfops_tick(
+        &src,
+        &sink,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        crate::wfops::StandaloneCellOps {
+            migration_prepare: Some(&migration_exec),
+            ..Default::default()
+        },
+        None,
+        None,
+        &mut seen,
+        &mut executed,
+        None,
+        None,
+        &crate::d1ops::D1OrderGuard::default(),
+        &mut crate::d1ops::D1LongOpTracker::default(),
+        8,
+    )
+    .await
+    .unwrap();
+    plane.abort();
+    assert_eq!(acked, 1);
+    assert_eq!(
+        executed.get(op_id).map(|record| record.status.as_str()),
+        Some("DONE")
+    );
+    assert!(
+        !result_path.exists(),
+        "migration runner files must close once the executed-op receipt is durable"
+    );
+}
+
 #[test]
 fn cellop_row_accepts_unknown_fields() {
     // RV-R58 (intentional semantic change): unknown fields are

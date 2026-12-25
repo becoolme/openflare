@@ -736,6 +736,17 @@ fn note_volume_restore_acked(
     }
 }
 
+fn note_migration_prepare_receipt(
+    migration_prepare_exec: Option<&crate::migration_prepare::MigrationPrepareExecutor>,
+    op: &CellOp,
+) {
+    if crate::migration_prepare::is_migration_prepare_kind(&op.kind) {
+        if let Some(exec) = migration_prepare_exec {
+            exec.receipt_persisted(&op.id);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct StandaloneCellOps<'a> {
     pub volume_backup: Option<&'a crate::volume_backup::VolumeBackupExecutor>,
@@ -836,6 +847,7 @@ pub async fn wfops_tick(
             // journal-to-cleanup window.
             note_volume_backup_receipt(volume_backup_exec, op);
             note_volume_restore_receipt(volume_restore_exec, op);
+            note_migration_prepare_receipt(migration_prepare_exec, op);
             CellOpAck {
                 seq: op.seq,
                 status: match rec.status.as_str() {
@@ -1089,6 +1101,7 @@ pub async fn wfops_tick(
             // Deferred ops never reach this line.
             note_volume_backup_receipt(volume_backup_exec, op);
             note_volume_restore_receipt(volume_restore_exec, op);
+            note_migration_prepare_receipt(migration_prepare_exec, op);
             ack
         };
         acks.push(ack);

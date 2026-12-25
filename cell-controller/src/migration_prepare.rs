@@ -324,9 +324,15 @@ impl MigrationPrepareExecutor {
         }
     }
 
-    fn terminal(&self, op_id: &str, ack: CellOpAck) -> MigrationPrepareExecution {
-        self.cleanup(op_id);
+    fn terminal(&self, ack: CellOpAck) -> MigrationPrepareExecution {
         MigrationPrepareExecution::Terminal(ack)
+    }
+
+    /// Mark the durable journal boundary for a terminal outcome. Until this
+    /// point the runner files must survive: they are the only way to rebuild
+    /// the same outcome if the controller crashes before `ExecutedSet` syncs.
+    pub fn receipt_persisted(&self, op_id: &str) {
+        self.cleanup(op_id);
     }
 
     fn maybe_sweep(&self, current_op_id: &str, now: u64) {
@@ -463,7 +469,7 @@ impl MigrationPrepareExecutor {
         let expires_ms = u64::try_from(expires_at).unwrap_or(0).saturating_mul(1000);
         let now = now_ms();
         if now >= expires_ms {
-            return self.terminal(&op.id, expired(op));
+            return self.terminal(expired(op));
         }
         let result_path = self.file(&op.id, RESULT_SUFFIX);
         if result_path.exists() {
@@ -524,14 +530,15 @@ impl MigrationPrepareExecutor {
             }) {
             Ok(result) => result,
             Err(error) => {
-                return self.terminal(
-                    &op.id,
-                    failed(op, E_RUNNER, &format!("unreadable runner result: {error}")),
-                )
+                return self.terminal(failed(
+                    op,
+                    E_RUNNER,
+                    &format!("unreadable runner result: {error}"),
+                ))
             }
         };
         if result.op_id != op.id {
-            return self.terminal(&op.id, failed(op, E_RUNNER, "runner result opId mismatch"));
+            return self.terminal(failed(op, E_RUNNER, "runner result opId mismatch"));
         }
         match result.status.as_str() {
             "FAILED" => {
@@ -541,10 +548,10 @@ impl MigrationPrepareExecutor {
                     .filter(|code| valid_error_code(code))
                     .unwrap_or(E_RUNNER);
                 let message = result.message.as_deref().unwrap_or("runner failed");
-                self.terminal(&op.id, failed(op, code, message))
+                self.terminal(failed(op, code, message))
             }
             "DONE" => self.on_done(op, payload, result),
-            _ => self.terminal(&op.id, failed(op, E_RUNNER, "unknown runner result status")),
+            _ => self.terminal(failed(op, E_RUNNER, "unknown runner result status")),
         }
     }
 
@@ -572,7 +579,7 @@ impl MigrationPrepareExecutor {
             result.volumes,
         )
         else {
-            return self.terminal(&op.id, failed(op, E_RUNNER, "DONE result missing fields"));
+            return self.terminal(failed(op, E_RUNNER, "DONE result missing fields"));
         };
         let expected_digest = normalize_digest(&payload.image_digest).unwrap_or_default();
         if migration_id != payload.migration_id
@@ -583,7 +590,7 @@ impl MigrationPrepareExecutor {
             || !valid_age_recipient(&recipient_public_key)
             || result.duration_ms > 24 * 3600 * 1000
         {
-            return self.terminal(&op.id, failed(op, E_RUNNER, "invalid DONE result"));
+            return self.terminal(failed(op, E_RUNNER, "invalid DONE result"));
         }
         let expected_ids: std::collections::BTreeSet<&str> = payload
             .volumes
@@ -613,7 +620,7 @@ impl MigrationPrepareExecutor {
                     .as_deref()
                     .is_none_or(|evidence| !evidence.is_empty() && evidence.len() <= 256);
             if !valid_entry {
-                return self.terminal(&op.id, failed(op, E_RUNNER, "invalid DONE volume evidence"));
+                return self.terminal(failed(op, E_RUNNER, "invalid DONE volume evidence"));
             }
             if !state_ok || !volume.safe {
                 let code = if volume.state == "non-empty" {
@@ -621,22 +628,42 @@ impl MigrationPrepareExecutor {
                 } else {
                     E_TARGET_VOLUME_CONFLICT
                 };
-                return self.terminal(
-                    &op.id,
-                    failed(
-                        op,
-                        code,
-                        &format!("target volume {} is not safe to write", volume.volume_id),
-                    ),
-                );
+                return self.terminal(failed(
+                    op,
+                    code,
+                    &format!("target volume {} is not safe to write", volume.volume_id),
+                ));
             }
         }
         if seen.len() != expected_ids.len() {
-            return self.terminal(
-                &op.id,
-                failed(op, E_RUNNER, "DONE volume evidence incomplete"),
-            );
+            return self.terminal(failed(op, E_RUNNER, "DONE volume evidence incomplete"));
         }
+        // Runner evidence may carry local debugging fields (`name`,
+        // `volumeName`) for validation, but the control plane parses DONE
+        // strictly. Forward only the contracted fields and omit optional
+        // evidence when absent rather than emitting null.
+        let ack_volumes: Vec<serde_json::Value> = volumes
+            .iter()
+            .map(|volume| {
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "volumeId".into(),
+                    serde_json::Value::String(volume.volume_id.clone()),
+                );
+                entry.insert(
+                    "state".into(),
+                    serde_json::Value::String(volume.state.clone()),
+                );
+                entry.insert("safe".into(), serde_json::Value::Bool(volume.safe));
+                if let Some(evidence) = &volume.evidence {
+                    entry.insert(
+                        "evidence".into(),
+                        serde_json::Value::String(evidence.clone()),
+                    );
+                }
+                serde_json::Value::Object(entry)
+            })
+            .collect();
         let ack = CellOpAck {
             bookmark: None,
             seq: op.seq,
@@ -648,12 +675,12 @@ impl MigrationPrepareExecutor {
                 "imagePulled": true,
                 "ready": true,
                 "recipientPublicKey": recipient_public_key,
-                "volumes": volumes,
+                "volumes": ack_volumes,
                 "durationMs": result.duration_ms,
             })),
             error: None,
         };
-        self.terminal(&op.id, ack)
+        self.terminal(ack)
     }
 }
 
@@ -919,8 +946,22 @@ mod tests {
         assert_eq!(result["volumes"][0]["volumeId"], "vol_1");
         assert_eq!(result["volumes"][0]["state"], "empty");
         assert_eq!(result["volumes"][0]["safe"], true);
+        assert!(
+            result["volumes"][0].get("name").is_none(),
+            "runner-only volume name must not enter the strict DONE ack"
+        );
+        assert!(
+            result["volumes"][0].get("volumeName").is_none(),
+            "runner-only Docker volume name must not enter the strict DONE ack"
+        );
         assert_eq!(result["durationMs"], 1234);
-        assert!(!root.path().join(DIR).join("op1.result.json").exists());
+        let result_path = root.path().join(DIR).join("op1.result.json");
+        assert!(
+            result_path.exists(),
+            "runner evidence must survive until the outcome journal is durable"
+        );
+        exec.receipt_persisted("op1");
+        assert!(!result_path.exists());
     }
 
     #[tokio::test]
