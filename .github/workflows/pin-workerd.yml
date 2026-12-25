@@ -55,22 +55,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write # push chore/pin-workerd-<tag>
-      pull-requests: write # open/comment on the PR with GITHUB_TOKEN
-      checks: read # wait for the PR's checks before falling back to a dispatch
-      actions: write # dispatch ci.yml on the branch when the PR gets no checks
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       FORK_REPO: becoolme/workerd
       UPSTREAM_REPO: cloudflare/workerd
     steps:
-      # This job holds a write-scoped GITHUB_TOKEN, so actions are pinned to
-      # full commit SHAs instead of mutable tags: a retagged action would
-      # otherwise run with permission to push branches, open pull requests and
-      # dispatch workflows. Bump the SHA and the version comment together.
+      # This job mints a write-scoped GitHub App installation token from
+      # repository secrets, so actions are pinned to full commit SHAs instead
+      # of mutable tags: a retagged action could otherwise run in the same job
+      # as the minted token. Bump the SHA and the version comment together.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          # The job token is read-only; git authentication for the pin push
+          # comes from the GitHub App token in the PR step.
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -127,6 +127,31 @@ jobs:
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "new release on the fork: $pinned -> $tag (published $published)"
+
+      # The repository does not allow GitHub Actions to create pull requests,
+      # and a PR opened with GITHUB_TOKEN does not trigger pull_request CI.
+      # Mint a dedicated GitHub App installation token for the branch push and
+      # PR so the normal PR checks start on their own.
+      - name: Require pin pull request GitHub App credentials
+        if: steps.release.outputs.changed == 'true'
+        env:
+          CLIENT_ID: ${{ secrets.APP_WORKERD_PIN_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.APP_WORKERD_PIN_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo '::error::Configure APP_WORKERD_PIN_CLIENT_ID and APP_WORKERD_PIN_PRIVATE_KEY; see docs/security-regression.md.'
+            exit 1
+          fi
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        if: steps.release.outputs.changed == 'true'
+        with:
+          client-id: ${{ secrets.APP_WORKERD_PIN_CLIENT_ID }}
+          private-key: ${{ secrets.APP_WORKERD_PIN_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Download the release manifest
         if: steps.release.outputs.changed == 'true'
@@ -250,6 +275,7 @@ jobs:
         env:
           TAG: ${{ steps.release.outputs.tag }}
           PUBLISHED: ${{ steps.release.outputs.published }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           branch="chore/pin-workerd-$TAG"
@@ -282,6 +308,9 @@ jobs:
           # rather than a force-push over an unmerged branch.
           GIT_AUTHOR_DATE="$PUBLISHED" GIT_COMMITTER_DATE="$PUBLISHED" \
             git commit -m "chore(pin): pin workerd to OF $TAG"
+          # Authenticate the push with the GitHub App token, never GITHUB_TOKEN:
+          # the resulting PR must trigger normal pull_request checks.
+          gh auth setup-git
           if ! git push origin "$branch" 2> "$RUNNER_TEMP/pin/push-err"; then
             # The same tag always produces the same commit, so a rejected push
             # means main moved under an unmerged branch or a person pushed to
@@ -311,37 +340,6 @@ jobs:
           echo "pr=$url" >> "$GITHUB_OUTPUT"
           echo "created=true" >> "$GITHUB_OUTPUT"
           echo "opened $url"
-
-      # PRs opened with GITHUB_TOKEN do not reliably start `pull_request`
-      # workflows, and the point of this PR is the `real-workerd` job that
-      # downloads the new assets and runs the suite. Wait for checks to appear;
-      # if none do, dispatch the same workflow on the branch and say so on the
-      # PR. Either way the verification happens, never silently skipped.
-      - name: Make sure the pin is verified
-        if: steps.pr.outputs.created == 'true'
-        env:
-          BRANCH: ${{ steps.pr.outputs.branch }}
-          PR: ${{ steps.pr.outputs.pr }}
-        run: |
-          set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          count=0
-          for _ in 1 2 3 4 5 6 7 8; do
-            count="$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?per_page=1" \
-              --jq '.total_count' 2>/dev/null || echo 0)"
-            if [ "${count:-0}" -gt 0 ]; then break; fi
-            sleep 15
-          done
-          if [ "${count:-0}" -gt 0 ]; then
-            echo "PR checks are already running on $sha"
-            exit 0
-          fi
-          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
-          # A comment is convenience; failing to post it must not hide the fact
-          # that the verification run was dispatched.
-          gh pr comment "$PR" --body "No \`pull_request\` checks appeared on this branch (PRs opened with \`GITHUB_TOKEN\` do not always trigger them), so the pin workflow dispatched \`ci.yml\` on \`$BRANCH\`. Merge after that run is green." \
-            || echo "::warning::could not comment on $PR; the dispatched ci.yml run on $BRANCH is the verification"
-          echo "::warning::no PR checks on $sha; dispatched ci.yml on $BRANCH"
 
       - name: Summary
         if: always() && steps.source.outputs.name == 'github-release'
