@@ -98,7 +98,7 @@ fn upload_staged(
 ) -> Result<SnapRef, DoSnapOp> {
     let left = remaining(deadline, cancel)?;
     let backup_budget = of_sql::do_snap::SNAP_BACKUP_DEADLINE.min(left);
-    let meta = do_snap::snapshot_dir_with_deadline(
+    let mut meta = do_snap::snapshot_dir_with_deadline(
         &scope.class_dir,
         stage,
         epoch.0,
@@ -110,6 +110,15 @@ fn upload_staged(
     if let Some(h) = image_hook {
         h();
     }
+    // Fingerprint the live source as close behind the image as possible. A
+    // later unchanged deploy can then reuse this pin instead of materialising
+    // another full copy; a missing mark only preserves the old copy behavior.
+    super::source_marks::attach_source_marks(
+        &scope.class_dir,
+        &mut meta,
+        Some(deadline),
+        Some(cancel),
+    );
     remaining(deadline, cancel)?;
     crate::do_snapshot_check::check_before_commit_with_deadline(
         scope,

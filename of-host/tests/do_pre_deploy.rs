@@ -51,6 +51,7 @@ fn read_value(path: &Path) -> String {
 struct Fx {
     dir: tempfile::TempDir,
     store: Arc<dyn ObjectStore>,
+    mem: Arc<MemoryStore>,
     clock: Arc<AtomicU64>,
     plc: Arc<ManifestDoPlacement>,
     scope: PlacementScope,
@@ -66,7 +67,8 @@ impl Fx {
         let class_dir = tenant_dir.join("w").join(&key);
         let db = class_dir.join("obj1.sqlite");
         make_db(&db, "original");
-        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ObjectStore> = mem.clone();
         let clock = Arc::new(AtomicU64::new(wall_ms()));
         let clk = clock.clone();
         let plc = Arc::new(
@@ -83,6 +85,7 @@ impl Fx {
         Fx {
             dir,
             store,
+            mem,
             clock,
             plc,
             scope,
@@ -107,6 +110,7 @@ impl Fx {
             pre_deploy_keep: 3,
             pre_deploy_retention_ms: 24 * 3600 * 1000,
             pre_deploy_reuse_ms: reuse_ms,
+            pre_deploy_free_floor_bytes: 0,
             wal: None,
         }
     }
@@ -451,6 +455,152 @@ async fn recent_verified_snapshot_is_reused_by_pinning_instead_of_copying() {
     let mut target = fx.scope.clone();
     target.class_dir = fx.dir.path().join("restored-reuse");
     assert!(restore_snapshot(&fx.store, &recent, &target, false, None).unwrap());
+}
+
+#[tokio::test]
+async fn unchanged_class_reuses_pin_beyond_reuse_window_without_copying() {
+    let fx = Fx::new("unchanged-reuse");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let first = predeploy_upload(
+        &fx,
+        lease.epoch,
+        1_000,
+        "version-v1",
+        "version-v2",
+        3,
+        24 * 3600 * 1000,
+    )
+    .await;
+    let before_children = fx
+        .store
+        .list_children(&format!("do/{KEY}/"), "/")
+        .await
+        .unwrap();
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let ctx = fx.snap_ctx(false, 60_000, 60_000);
+    let plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "version-v2".into(),
+        version: "version-v3".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &ctx,
+        &[plan.clone()],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Reused { snap } => {
+            assert_eq!(snap.manifest_key, first.manifest_key);
+        }
+        other => panic!("unchanged class must reuse its pin: {other:?}"),
+    }
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert_eq!(
+        rec.pre_deploy_pins.len(),
+        1,
+        "reuse refreshes the pin in place"
+    );
+    let after_children = fx
+        .store
+        .list_children(&format!("do/{KEY}/"), "/")
+        .await
+        .unwrap();
+    assert_eq!(
+        before_children.common_prefixes, after_children.common_prefixes,
+        "unchanged reuse must not materialise another full snapshot copy"
+    );
+
+    // A real write invalidates the physical source fingerprint, so the next
+    // deploy falls back to a fresh full snapshot rather than over-reusing.
+    make_db(&fx.db, "changed-after-first-pin");
+    fx.clock.fetch_add(120_000, Ordering::SeqCst);
+    let results = run_pre_deploy_snapshots(
+        &ctx,
+        &[plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Committed { snap } => {
+            assert_ne!(snap.manifest_key, first.manifest_key);
+        }
+        other => panic!("changed class must take a fresh snapshot: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn low_free_space_skips_new_predeploy_pin_without_copying() {
+    let fx = Fx::new("low-disk");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let mut ctx = fx.snap_ctx(false, 60_000, 60_000);
+    ctx.pre_deploy_free_floor_bytes = u64::MAX;
+    let plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "v-old".into(),
+        version: "v-new".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &ctx,
+        &[plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::SkippedLowDisk {
+            free_bytes,
+            floor_bytes,
+        } => {
+            assert_eq!(*floor_bytes, u64::MAX);
+            assert!(free_bytes.is_some(), "unix test volume must be measurable");
+        }
+        other => panic!("expected a low-disk skip, got {other:?}"),
+    }
+    assert!(
+        results[0].is_failure(),
+        "strict mode treats the skip as failed"
+    );
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert!(rec.snapshot.is_none(), "the skipped copy must not commit");
+    assert!(rec.pre_deploy_pins.is_empty());
+}
+
+#[tokio::test]
+async fn failed_predeploy_upload_leaves_no_staging_entry() {
+    let fx = Fx::new("predeploy-upload-fail");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let tmp_root = fx.dir.path().join("predeploy-stage");
+    std::fs::create_dir_all(&tmp_root).unwrap();
+    fx.mem
+        .inject_put_failures(vec![of_objstore::StoreError::unavailable(
+            false,
+            "injected put failure",
+        )]);
+    let result = upload_snapshot_pre_deploy(
+        &fx.store,
+        &fx.plc,
+        &fx.scope,
+        lease.epoch,
+        7_777,
+        &tmp_root,
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+        "v-old",
+        "v-new",
+        PreDeployPinPolicy {
+            keep: 3,
+            retention_ms: 60_000,
+        },
+        None,
+    );
+    assert!(result.is_err(), "injected store failure must surface");
+    let left: Vec<_> = std::fs::read_dir(&tmp_root).unwrap().collect();
+    assert!(
+        left.is_empty(),
+        "failed pre-deploy upload leaked staging: {left:?}"
+    );
 }
 
 #[tokio::test]

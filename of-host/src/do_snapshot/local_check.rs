@@ -464,6 +464,7 @@ mod tests {
                     sqlite: true,
                 })
                 .collect(),
+            source_marks: Vec::new(),
         }
     }
 

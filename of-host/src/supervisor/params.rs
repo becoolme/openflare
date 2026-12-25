@@ -292,6 +292,9 @@ pub struct DoSnapCtx {
     pub pre_deploy_retention_ms: u64,
     /// Issue #1307: reuse a committed snapshot younger than this (ms).
     pub pre_deploy_reuse_ms: u64,
+    /// Issue #1391: free bytes required on the staging volume before a
+    /// fresh pre-deploy copy starts (0 disables the floor).
+    pub pre_deploy_free_floor_bytes: u64,
     /// WAL1: continuous WAL replication — `None` (feature off or no
     /// object store) leaves the snapshot-only path byte-identical.
     pub wal: Option<Arc<crate::do_wal::DoWalReplicator>>,

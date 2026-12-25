@@ -503,6 +503,18 @@ fn declare_all(r: &Registry) {
         "DO snapshot commit wall time.",
         DURATION_BUCKETS,
     );
+    r.declare_gauge(
+        "of_host_do_snapshot_class_bytes",
+        "Payload bytes of the latest committed DO snapshot baseline per class.",
+    );
+    r.declare_gauge(
+        "of_host_do_pre_deploy_pin_bytes",
+        "Total payload bytes currently referenced by active pre-deploy pins per class.",
+    );
+    r.declare_gauge(
+        "of_host_do_snapshot_staging_bytes",
+        "Bytes currently present under the host's dedicated DO snapshot staging root.",
+    );
     r.declare_histogram(
         "of_host_do_snapshot_bytes",
         "DO snapshot committed payload bytes.",

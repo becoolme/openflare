@@ -288,6 +288,9 @@ impl Actor {
                     ("reused", Some(snap.bytes), Some(snap.seq), Some(snap.epoch))
                 }
                 PreDeployClassOutcome::Empty => ("empty", None, None, None),
+                PreDeployClassOutcome::SkippedLowDisk { .. } => {
+                    ("skipped_low_disk", None, None, None)
+                }
                 PreDeployClassOutcome::Failed(_) => ("failed", None, None, None),
                 PreDeployClassOutcome::Timeout => ("timeout", None, None, None),
             };
@@ -343,6 +346,29 @@ impl Actor {
                         worker = %r.scope.worker,
                         class = %r.scope.class_key,
                         "do pre-deploy snapshot skipped; the class has no data yet"
+                    );
+                }
+                PreDeployClassOutcome::SkippedLowDisk {
+                    free_bytes,
+                    floor_bytes,
+                } => {
+                    any_failure = true;
+                    failure_detail.get_or_insert_with(|| {
+                        format!("{}: snapshot staging free-space floor", r.scope.class_key)
+                    });
+                    tracing::warn!(
+                        tenant = %self.tenant_id,
+                        worker = %r.scope.worker,
+                        class = %r.scope.class_key,
+                        elapsed_ms = r.elapsed_ms,
+                        strict = self
+                            .deps
+                            .do_snap
+                            .as_ref()
+                            .is_some_and(|c| c.pre_deploy_strict),
+                        ?free_bytes,
+                        floor_bytes,
+                        "do pre-deploy snapshot skipped; staging volume is below the free-space floor"
                     );
                 }
                 PreDeployClassOutcome::Failed(err) => {

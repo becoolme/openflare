@@ -365,6 +365,7 @@ fn launch_actor(
             pre_deploy_keep: 3,
             pre_deploy_retention_ms: 24 * 3600 * 1000,
             pre_deploy_reuse_ms: 60_000,
+            pre_deploy_free_floor_bytes: 0,
             wal: Some(wal.clone()),
         })),
         ..Default::default()
@@ -419,6 +420,7 @@ fn snap_deps_with_wal(
         pre_deploy_keep: 3,
         pre_deploy_retention_ms: 24 * 3600 * 1000,
         pre_deploy_reuse_ms: 60_000,
+        pre_deploy_free_floor_bytes: 0,
         wal,
     }));
     deps

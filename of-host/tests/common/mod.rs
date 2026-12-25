@@ -617,6 +617,7 @@ pub fn do_snap_ctx(
         pre_deploy_keep: 3,
         pre_deploy_retention_ms: 24 * 3600 * 1000,
         pre_deploy_reuse_ms: 60_000,
+        pre_deploy_free_floor_bytes: 0,
         wal,
     }
 }

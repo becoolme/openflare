@@ -33,6 +33,9 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod source_marks;
+pub use source_marks::{SnapSourceFileMark, SnapSourceMark};
+
 /// Bound on files inside one class dir (workerd writes one
 /// `<objectId>.sqlite` per object plus `metadata.sqlite`).
 pub const SNAP_MAX_FILES: usize = 4096;
@@ -128,6 +131,11 @@ pub struct SnapshotMeta {
     /// Monotonic per-epoch sequence (uploader-owned counter).
     pub seq: u64,
     pub files: Vec<SnapFile>,
+    /// Physical source-file fingerprints used only by pre-deploy snapshot
+    /// reuse. Empty for older snapshots and for snapshots whose source could
+    /// not be fingerprinted; reuse then falls back to a fresh copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_marks: Vec<SnapSourceMark>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -607,6 +615,7 @@ fn snapshot_dir_with_limits(
             epoch,
             seq,
             files: metas,
+            source_marks: Vec::new(),
         })
     })();
     if res.is_err() {
@@ -1037,6 +1046,7 @@ mod tests {
             epoch: 1,
             seq: 1,
             files: vec![file("a.sqlite", SNAP_MAX_FILE_BYTES + 1)],
+            source_marks: Vec::new(),
         };
         assert!(matches!(
             validate_snapshot_meta(&meta),

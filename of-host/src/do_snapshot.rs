@@ -30,11 +30,16 @@ use std::sync::Arc;
 
 mod local_check;
 mod pre_deploy;
+mod source_marks;
+mod staging;
 use local_check::classify_local;
 #[cfg(test)]
 pub(crate) use local_check::local_restore_state;
 pub(crate) use local_check::spawn_recheck as spawn_integrity_recheck;
 pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
+pub(crate) use source_marks::source_matches_marks;
+pub(crate) use staging::record_staging_bytes_metric;
+pub use staging::{sweep_stale_snapshot_temps, SnapshotStagingSweep};
 
 #[derive(Debug)]
 pub enum DoSnapOp {
@@ -1690,6 +1695,7 @@ mod tests {
             epoch,
             seq,
             files,
+            source_marks: Vec::new(),
         };
         let snap = SnapRef {
             manifest_key: snap_manifest_key(&key, epoch, seq),

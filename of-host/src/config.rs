@@ -786,6 +786,11 @@ pub struct DoSnapshotsConfig {
     /// clamped to [0, 3600000].
     #[serde(default = "default_pre_deploy_reuse_ms")]
     pub pre_deploy_reuse_ms: u64,
+    /// Issue #1391: free bytes required on the snapshot staging volume
+    /// before a fresh pre-deploy copy starts. Reuse is attempted first.
+    /// Default 2 GiB; 0 disables; clamped to at most 1 TiB.
+    #[serde(default = "default_pre_deploy_free_floor_bytes")]
+    pub pre_deploy_free_floor_bytes: u64,
 }
 
 fn default_do_snap_interval_ms() -> u64 {
@@ -817,6 +822,28 @@ fn default_pre_deploy_retention_ms() -> u64 {
 }
 fn default_pre_deploy_reuse_ms() -> u64 {
     60_000
+}
+fn default_pre_deploy_free_floor_bytes() -> u64 {
+    2 * 1024 * 1024 * 1024
+}
+
+impl Default for DoSnapshotsConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: default_do_snap_interval_ms(),
+            jitter_ms: default_do_snap_jitter_ms(),
+            departing_max_ms: default_departing_max_ms(),
+            xfer_quarantine_ms: default_xfer_quarantine_ms(),
+            departing_retry_base_ms: default_departing_retry_base_ms(),
+            departing_retry_cap_ms: default_departing_retry_cap_ms(),
+            pre_deploy_timeout_ms: default_pre_deploy_timeout_ms(),
+            pre_deploy_strict: false,
+            pre_deploy_keep: default_pre_deploy_keep(),
+            pre_deploy_retention_ms: default_pre_deploy_retention_ms(),
+            pre_deploy_reuse_ms: default_pre_deploy_reuse_ms(),
+            pre_deploy_free_floor_bytes: default_pre_deploy_free_floor_bytes(),
+        }
+    }
 }
 
 impl DoSnapshotsConfig {
@@ -855,6 +882,9 @@ impl DoSnapshotsConfig {
     }
     pub fn pre_deploy_reuse_ms(&self) -> u64 {
         self.pre_deploy_reuse_ms.min(3_600_000)
+    }
+    pub fn pre_deploy_free_floor_bytes(&self) -> u64 {
+        self.pre_deploy_free_floor_bytes.min(1024_u64.pow(4))
     }
 }
 
@@ -5125,6 +5155,23 @@ mod limits_config_tests {
             assert!(limits.validate().is_err(), "{source} must be rejected");
         }
         assert!(toml::from_str::<LimitsConfig>("rlimit_nofile = 128").is_err());
+    }
+
+    #[test]
+    fn do_snapshots_pre_deploy_free_floor_defaults_parses_and_clamps() {
+        let default: DoSnapshotsConfig = toml::from_str("").unwrap();
+        assert_eq!(
+            default.pre_deploy_free_floor_bytes(),
+            2 * 1024 * 1024 * 1024
+        );
+        let off: DoSnapshotsConfig = toml::from_str("preDeployFreeFloorBytes = 0").unwrap();
+        assert_eq!(off.pre_deploy_free_floor_bytes(), 0);
+        let configured: DoSnapshotsConfig =
+            toml::from_str("preDeployFreeFloorBytes = 123456").unwrap();
+        assert_eq!(configured.pre_deploy_free_floor_bytes(), 123_456);
+        let huge: DoSnapshotsConfig =
+            toml::from_str("preDeployFreeFloorBytes = 1099511627777").unwrap();
+        assert_eq!(huge.pre_deploy_free_floor_bytes(), 1024_u64.pow(4));
     }
 
     #[test]
