@@ -227,10 +227,16 @@ impl S3R2Provider {
             last_modified: String,
         }
         let prefix = self.completion_bucket_prefix(ctx);
-        let deadline = ctx.remaining();
-        if deadline.is_zero() {
+        let started = tokio::time::Instant::now();
+        let budget = ctx.remaining();
+        let left = || {
+            budget
+                .checked_sub(started.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+        };
+        let Some(deadline) = left() else {
             return;
-        }
+        };
         let req = SignedRequest {
             method: Method::GET,
             path: format!("/{}", self.config.bucket),
@@ -248,6 +254,9 @@ impl S3R2Provider {
         if !response.status().is_success() {
             return;
         }
+        let Some(deadline) = left() else {
+            return;
+        };
         let Some(bytes) =
             tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
                 .await
@@ -268,8 +277,11 @@ impl S3R2Provider {
         for object in page.contents {
             let modified = chrono::DateTime::parse_from_rfc3339(&object.last_modified)
                 .map(|d| d.timestamp_millis())
-                .unwrap_or(0);
+                .unwrap_or(now);
             if modified.saturating_add(ttl) <= now {
+                let Some(deadline) = left() else {
+                    return;
+                };
                 self.delete_marker_key(&object.key, deadline).await;
             } else {
                 live.push((modified, object.key));
@@ -279,6 +291,9 @@ impl S3R2Provider {
             live.sort_by_key(|(modified, _)| *modified);
             let remove = live.len() + 1 - MAX_COMPLETION_RECORDS;
             for (_, key) in live.into_iter().take(remove) {
+                let Some(deadline) = left() else {
+                    return;
+                };
                 self.delete_marker_key(&key, deadline).await;
             }
         }

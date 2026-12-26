@@ -13,7 +13,7 @@ use of_provider::r2::{MemoryR2Provider, R2Provider};
 use of_provider::BindingContext;
 use std::collections::BTreeMap;
 use std::time::Duration;
-use support::mock_s3::{mock_s3, s3_provider, s3_provider_with_ttl};
+use support::mock_s3::{mock_s3, s3_provider, s3_provider_with_ttl, CompleteFault};
 use support::*;
 
 fn ctx_for_tid(tid: &str, bucket: &str) -> BindingContext {
@@ -210,6 +210,7 @@ async fn fs_completion_evidence_overwrite_expiry_and_restart() {
         .await
         .unwrap()
         .expect("A completes before restart");
+    assert_eq!(p.sweep_staging().unwrap().expired, 0);
     let (up_b, pb) = upload_single(&p, &c, "mp/restart", "aborted").await;
     p.abort_multipart(&c, "mp/restart", &up_b).await.unwrap();
     drop(p);
@@ -266,4 +267,42 @@ async fn s3_completion_evidence_overwrite_expiry_and_restart() {
             .await,
         Err(ProviderError::R2MultipartInvalid)
     ));
+}
+
+#[tokio::test]
+async fn s3_pending_retry_rejects_same_bytes_overwrite() {
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let (up_a, pa) = upload_single(&p, &c, "mp/pending", "A").await;
+    {
+        let mut g = state.lock().unwrap();
+        g.complete_fault = Some((CompleteFault::Status500, true));
+        g.drop_next_head = true;
+    }
+    assert!(matches!(
+        p.complete_multipart(&c, "mp/pending", &up_a, std::slice::from_ref(&pa))
+            .await,
+        Err(ProviderError::R2ResultUnknown(_))
+    ));
+
+    // A second multipart upload commits identical part bytes to the same
+    // key, so the composite etag matches but the object version does not.
+    let (up_c, pc) = upload_single(&p, &c, "mp/pending", "C").await;
+    let meta_c = p
+        .complete_multipart(&c, "mp/pending", &up_c, &[pc.clone()])
+        .await
+        .unwrap()
+        .expect("C completes over the ambiguous object");
+    assert!(matches!(
+        p.complete_multipart(&c, "mp/pending", &up_a, &[pa]).await,
+        Err(ProviderError::R2MultipartInvalid)
+    ));
+    assert_eq!(
+        p.complete_multipart(&c, "mp/pending", &up_c, &[pc])
+            .await
+            .unwrap()
+            .expect("C retry still returns its own metadata"),
+        meta_c
+    );
 }
