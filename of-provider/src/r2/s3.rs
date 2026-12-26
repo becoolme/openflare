@@ -33,12 +33,13 @@ use of_objstore::xml::from_str_bounded as xml_from_str;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+use super::completion::CompletionLedger;
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
     resolve_range, validate_complete_parts, MultipartCreateResult, R2Condition, R2HttpMetadata,
@@ -50,10 +51,14 @@ use crate::egress_guard::{check_endpoint_host, is_egress_denied, PublicOnlyResol
 use crate::upstream_body::read_body_capped;
 use of_objstore::sigv4::{self, SignedRequest, Signer};
 
+mod metadata;
+pub use metadata::{MetadataLimiter, R2_LIST_METADATA_CONCURRENCY};
+
 /// T36: SecretString/SignedRequest/SigV4 are shared from of-objstore (extracted,
 /// not copied). `of_provider::r2::s3::SecretString` is re-exported to keep the original path.
 pub use of_objstore::sigv4::SecretString;
 
+mod completion;
 mod scan;
 
 const META_PREFIX: &str = "x-amz-meta-of-";
@@ -137,153 +142,21 @@ pub struct S3R2Provider {
     /// create (same model as workerd/R2, where the upload session owns
     /// it). Keys are never written to object metadata.
     upload_keys: Arc<SsecUploadKeys>,
+    /// Bounded local cache of committed multipart uploads (durable marker
+    /// objects under S3 are the source of truth across restarts).
+    completions: Mutex<CompletionLedger>,
+    sessions: completion::UploadSessions,
+    /// Admits one completion-marker GC pass at a time. It is shared by
+    /// every tenant of this provider, so callers only `try_lock` it and
+    /// skip GC when busy; marker reads and writes never wait on it.
+    completion_markers: tokio::sync::Mutex<()>,
+    /// Bounded concurrency for per-object metadata HEAD lookups.
+    metadata_limiter: Arc<MetadataLimiter>,
 }
 
-/// Default number of SSE-C multipart keys remembered per bucket owner.
-pub const DEFAULT_SSEC_UPLOADS_PER_OWNER: usize = 1024;
-
-/// How often a remember call also drops expired keys of every owner,
-/// so owners that stop sending requests do not keep stale entries.
-const SSEC_SWEEP_INTERVAL_MS: i64 = 60_000;
-
-/// Remembered SSE-C keys for unfinished multipart uploads, partitioned
-/// by bucket owner (tenant id).
-///
-/// Each owner has its own cap; when an owner is at the cap, its own
-/// oldest upload key is dropped, never another owner's. A key is
-/// released when its upload completes or is aborted, and is dropped
-/// once the upload's multipart horizon has passed (the backend
-/// lifecycle rule reaps the upload itself at that point). The store is
-/// independent of any one client, so a cached client can be replaced
-/// or dropped without losing keys for uploads still in flight.
-pub struct SsecUploadKeys {
-    per_owner_cap: usize,
-    state: Mutex<SsecUploadKeysState>,
-}
-
-#[derive(Default)]
-struct SsecUploadKeysState {
-    /// owner -> (bucket, upload id) -> key.
-    owners: HashMap<String, BTreeMap<(String, String), RememberedKey>>,
-    next_sweep_ms: i64,
-}
-
-struct RememberedKey {
-    key: R2SsecKey,
-    expires_at_ms: i64,
-}
-
-impl fmt::Debug for SsecUploadKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SsecUploadKeys")
-            .field("per_owner_cap", &self.per_owner_cap)
-            .field("len", &self.len())
-            .finish()
-    }
-}
-
-impl Default for SsecUploadKeys {
-    fn default() -> Self {
-        Self::new(DEFAULT_SSEC_UPLOADS_PER_OWNER)
-    }
-}
-
-impl SsecUploadKeys {
-    /// Store that remembers at most `per_owner_cap` keys per owner.
-    pub fn new(per_owner_cap: usize) -> Self {
-        Self {
-            per_owner_cap: per_owner_cap.max(1),
-            state: Mutex::default(),
-        }
-    }
-
-    fn state(&self) -> std::sync::MutexGuard<'_, SsecUploadKeysState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Remember `key` for `upload_id` until `expires_at_ms`.
-    pub fn remember(
-        &self,
-        owner: &str,
-        bucket: &str,
-        upload_id: &str,
-        key: R2SsecKey,
-        expires_at_ms: i64,
-        now_ms: i64,
-    ) {
-        let mut state = self.state();
-        if now_ms >= state.next_sweep_ms {
-            state.owners.retain(|_, uploads| {
-                uploads.retain(|_, k| k.expires_at_ms > now_ms);
-                !uploads.is_empty()
-            });
-            state.next_sweep_ms = now_ms.saturating_add(SSEC_SWEEP_INTERVAL_MS);
-        }
-        let uploads = state.owners.entry(owner.to_string()).or_default();
-        uploads.retain(|_, k| k.expires_at_ms > now_ms);
-        let id = (bucket.to_string(), upload_id.to_string());
-        while uploads.len() >= self.per_owner_cap && !uploads.contains_key(&id) {
-            let oldest = uploads
-                .iter()
-                .min_by_key(|(_, k)| k.expires_at_ms)
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(oldest) => uploads.remove(&oldest),
-                None => break,
-            };
-        }
-        uploads.insert(id, RememberedKey { key, expires_at_ms });
-    }
-
-    /// The key remembered for `upload_id`, unless it has expired.
-    pub fn get(
-        &self,
-        owner: &str,
-        bucket: &str,
-        upload_id: &str,
-        now_ms: i64,
-    ) -> Option<R2SsecKey> {
-        let mut state = self.state();
-        let uploads = state.owners.get_mut(owner)?;
-        let id = (bucket.to_string(), upload_id.to_string());
-        let remembered = uploads.get(&id)?;
-        if remembered.expires_at_ms > now_ms {
-            return Some(remembered.key.clone());
-        }
-        uploads.remove(&id);
-        if uploads.is_empty() {
-            state.owners.remove(owner);
-        }
-        None
-    }
-
-    /// Release the key for a completed or aborted upload.
-    pub fn forget(&self, owner: &str, bucket: &str, upload_id: &str) {
-        let mut state = self.state();
-        let Some(uploads) = state.owners.get_mut(owner) else {
-            return;
-        };
-        uploads.remove(&(bucket.to_string(), upload_id.to_string()));
-        if uploads.is_empty() {
-            state.owners.remove(owner);
-        }
-    }
-
-    /// Number of remembered keys across all owners.
-    pub fn len(&self) -> usize {
-        self.state().owners.values().map(BTreeMap::len).sum()
-    }
-
-    /// Number of remembered keys for one owner.
-    pub fn owner_len(&self, owner: &str) -> usize {
-        self.state().owners.get(owner).map_or(0, BTreeMap::len)
-    }
-
-    /// True when no key is remembered.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
+#[cfg(test)]
+use super::ssec_keys::SSEC_SWEEP_INTERVAL_MS;
+pub use super::ssec_keys::{SsecUploadKeys, DEFAULT_SSEC_UPLOADS_PER_OWNER};
 
 /// S3 SSE-C headers for a request that must present the customer key.
 /// Empty for plain requests — never emitted speculatively.
@@ -349,6 +222,10 @@ impl S3R2Provider {
             config,
             signer,
             upload_keys: Arc::default(),
+            completions: Mutex::new(CompletionLedger::default()),
+            sessions: completion::UploadSessions::default(),
+            completion_markers: tokio::sync::Mutex::new(()),
+            metadata_limiter: Arc::default(),
         }
     }
 
@@ -795,6 +672,7 @@ impl S3R2Provider {
         ctx: &BindingContext,
         physical: &str,
         key: &str,
+        upload_id: &str,
         expected_etag: &str,
         ssec: Option<&R2SsecKey>,
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
@@ -806,9 +684,16 @@ impl S3R2Provider {
                     .map(|v| v.trim_matches('"').to_string())
                     .unwrap_or_default();
                 if etag_matches(&head_etag, expected_etag) {
-                    Ok(Some(
-                        self.decode_head(key, &headers, None)?.completed_multipart(),
-                    ))
+                    let committed = self.decode_head(key, &headers, None)?;
+                    self.record_committed_completion(
+                        ctx,
+                        upload_id,
+                        key,
+                        expected_etag,
+                        &committed,
+                    )
+                    .await;
+                    Ok(Some(committed.completed_multipart()))
                 } else {
                     // Object exists but under a different etag — the
                     // state is real but not ours to explain.
@@ -817,48 +702,13 @@ impl S3R2Provider {
             }
             // HEAD 404: the object definitively did NOT commit — a
             // retryable service failure, not an unknown.
-            Ok(None) => Err(ProviderError::R2ProviderUnavailable(None)),
+            Ok(None) => {
+                self.clear_completion_marker(ctx, upload_id).await;
+                Err(ProviderError::R2ProviderUnavailable(None))
+            }
             // The confirmation itself failed — its detail (e.g. an
             // upstream auth rejection) is the operator's only window
             // into WHY the outcome is unconfirmable.
-            Err(e) => Err(ProviderError::R2ResultUnknown(e.upstream_detail().cloned())),
-        }
-    }
-
-    /// W5-r4 retry idempotency: `NoSuchUpload` on a complete RETRY is
-    /// ambiguous in the opposite direction — the upload is gone, but
-    /// the previous attempt may have committed it before its response
-    /// faulted. HEAD the object and compare against the composite etag
-    /// derived from THIS request's part list (ListParts is useless
-    /// here — the upload is already consumed). Match → the exact
-    /// content requested is the committed object → idempotent success.
-    /// Absent or mismatched → the typed invalid stands; unreachable →
-    /// `R2_RESULT_UNKNOWN` (never a false failure, never a false
-    /// success).
-    async fn confirm_committed_retry(
-        &self,
-        ctx: &BindingContext,
-        physical: &str,
-        key: &str,
-        expected_etag: &str,
-        ssec: Option<&R2SsecKey>,
-    ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
-        match self.s3_head(physical, ssec, ctx.remaining()).await {
-            Ok(Some(headers)) => {
-                let head_etag = headers
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.trim_matches('"').to_string())
-                    .unwrap_or_default();
-                if etag_matches(&head_etag, expected_etag) {
-                    Ok(Some(
-                        self.decode_head(key, &headers, None)?.completed_multipart(),
-                    ))
-                } else {
-                    Err(ProviderError::R2MultipartInvalid)
-                }
-            }
-            Ok(None) => Err(ProviderError::R2MultipartInvalid),
             Err(e) => Err(ProviderError::R2ResultUnknown(e.upstream_detail().cloned())),
         }
     }
@@ -1350,6 +1200,7 @@ impl R2Provider for S3R2Provider {
         };
         let physical = self.checked_physical_key(ctx, key)?;
         let version = uuid::Uuid::now_v7().hyphenated().to_string();
+        let created_ms = now_ms();
         let http_fields: Vec<(&str, &str)> = [
             ("ct", options.http_metadata.content_type.as_deref()),
             ("cl", options.http_metadata.content_language.as_deref()),
@@ -1366,8 +1217,8 @@ impl R2Provider for S3R2Provider {
         // etags (`<hex>-<N>`) which S3 itself computes at complete.
         let mut headers = vec![
             ("x-amz-meta-of-schema".to_string(), "1".to_string()),
-            ("x-amz-meta-of-version".to_string(), version),
-            ("x-amz-meta-of-uploaded".to_string(), now_ms().to_string()),
+            ("x-amz-meta-of-version".to_string(), version.clone()),
+            ("x-amz-meta-of-uploaded".to_string(), created_ms.to_string()),
             (
                 "x-amz-meta-of-class".to_string(),
                 options.storage_class.as_str().to_string(),
@@ -1428,8 +1279,16 @@ impl R2Provider for S3R2Provider {
         }
         let now = now_ms();
         let expires_at_ms = now + self.config.multipart_ttl_ms;
+        let (owner, bucket) = Self::upload_scope(ctx);
+        self.sessions.remember(
+            (owner, bucket),
+            &parsed.upload_id,
+            version,
+            created_ms,
+            expires_at_ms,
+            now,
+        );
         if let Some(ssec) = &options.ssec_key {
-            let (owner, bucket) = Self::upload_scope(ctx);
             self.upload_keys.remember(
                 owner,
                 bucket,
@@ -1545,13 +1404,11 @@ impl R2Provider for S3R2Provider {
             .await
         {
             Ok(stored) => stored,
-            // W5-r4 retry idempotency: a consumed upload (the previous
-            // attempt committed after its response faulted) reports
-            // NoSuchUpload — HEAD may prove this request's exact
-            // content is already the committed object.
+            // Retry idempotency: a consumed upload reports NoSuchUpload,
+            // but success requires completion evidence for this exact id.
             Err(ProviderError::R2MultipartInvalid) => {
                 let out = self
-                    .confirm_committed_retry(ctx, &physical, key, &expected_etag, ssec)
+                    .confirm_completed_retry(ctx, &physical, key, upload_id, &expected_etag, ssec)
                     .await;
                 self.forget_upload_key(ctx, upload_id);
                 return out;
@@ -1595,6 +1452,8 @@ impl R2Provider for S3R2Provider {
                 .collect(),
         })
         .map_err(|_| ProviderError::Internal)?;
+        self.record_pending_completion(ctx, upload_id, key, &expected_etag)
+            .await;
         let req = SignedRequest {
             method: reqwest::Method::POST,
             path: format!(
@@ -1623,8 +1482,15 @@ impl R2Provider for S3R2Provider {
             Err(e) => {
                 return match e {
                     ProviderError::R2ProviderUnavailable(_) => {
-                        self.confirm_ambiguous_complete(ctx, &physical, key, &expected_etag, ssec)
-                            .await
+                        self.confirm_ambiguous_complete(
+                            ctx,
+                            &physical,
+                            key,
+                            upload_id,
+                            &expected_etag,
+                            ssec,
+                        )
+                        .await
                     }
                     _ => Err(e),
                 };
@@ -1648,6 +1514,7 @@ impl R2Provider for S3R2Provider {
         // confirmation HEAD before we answer anything.
         if !(200..300).contains(&status) || text.contains("<Error") {
             if let Some(err) = classify_ssec_failure(status, ssec) {
+                self.clear_completion_marker(ctx, upload_id).await;
                 return Err(err);
             }
             let code = Self::xml_error_tag(text, "Code");
@@ -1662,15 +1529,13 @@ impl R2Provider for S3R2Provider {
             };
             let classified = Self::classify_upstream_error(status, code, detail);
             return if code == "NoSuchUpload" {
-                // W5-r4: on a retry the consumed upload is the sign of a
-                // prior successful commit — verify via HEAD against the
-                // request-derived composite etag before answering.
                 let out = self
-                    .confirm_committed_retry(ctx, &physical, key, &expected_etag, ssec)
+                    .confirm_completed_retry(ctx, &physical, key, upload_id, &expected_etag, ssec)
                     .await;
                 self.forget_upload_key(ctx, upload_id);
                 out
             } else if matches!(classified, ProviderError::R2MultipartInvalid) {
+                self.clear_completion_marker(ctx, upload_id).await;
                 Err(ProviderError::R2MultipartInvalid)
             } else if matches!(classified, ProviderError::R2ProviderAuth(_))
                 && !(200..300).contains(&status)
@@ -1679,10 +1544,18 @@ impl R2Provider for S3R2Provider {
                 // before execution — Complete never ran, the outcome
                 // is definitively not committed, and no confirmation
                 // HEAD (which would hit the same rejection) is needed.
+                self.clear_completion_marker(ctx, upload_id).await;
                 Err(classified)
             } else {
-                self.confirm_ambiguous_complete(ctx, &physical, key, &expected_etag, ssec)
-                    .await
+                self.confirm_ambiguous_complete(
+                    ctx,
+                    &physical,
+                    key,
+                    upload_id,
+                    &expected_etag,
+                    ssec,
+                )
+                .await
             };
         }
         #[derive(Deserialize)]
@@ -1698,7 +1571,7 @@ impl R2Provider for S3R2Provider {
             .filter(|e| !e.is_empty());
         let Some(result_etag) = result_etag else {
             return self
-                .confirm_ambiguous_complete(ctx, &physical, key, &expected_etag, ssec)
+                .confirm_ambiguous_complete(ctx, &physical, key, upload_id, &expected_etag, ssec)
                 .await;
         };
         // Verify commit: HEAD must show the object with the etag the
@@ -1713,9 +1586,11 @@ impl R2Provider for S3R2Provider {
                 if !etag_matches(&head_etag, &result_etag) {
                     return Err(ProviderError::R2ResultUnknown(None));
                 }
-                let committed = self.decode_head(key, &headers, None)?.completed_multipart();
+                let metadata = self.decode_head(key, &headers, None)?;
+                self.record_committed_completion(ctx, upload_id, key, &expected_etag, &metadata)
+                    .await;
                 self.forget_upload_key(ctx, upload_id);
-                Ok(Some(committed))
+                Ok(Some(metadata.completed_multipart()))
             }
             None => Err(ProviderError::R2ResultUnknown(None)),
         }
@@ -1742,6 +1617,8 @@ impl R2Provider for S3R2Provider {
         let response = self.send(req, ctx.remaining()).await?;
         if response.status().as_u16() == 204 {
             self.forget_upload_key(ctx, upload_id);
+            self.forget_completion_session(ctx, upload_id);
+            self.clear_completion_marker(ctx, upload_id).await;
             return Ok(());
         }
         // 404 is `NoSuchUpload` (typed invalid) OR `NoSuchBucket`

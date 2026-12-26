@@ -9,7 +9,7 @@ use of_provider::config::ProviderConfig;
 use of_provider::cursor::CursorSigner;
 use of_provider::desired_file::FileDesiredStore;
 use of_provider::kv::KvrocksKvProvider;
-use of_provider::r2::s3::{S3Config, SecretString};
+use of_provider::r2::s3::{MetadataLimiter, S3Config, SecretString};
 use of_provider::r2::S3R2Provider;
 use of_provider::server::{self, TenantService};
 use of_provider::unixsock;
@@ -167,7 +167,11 @@ async fn run() -> ExitCode {
         Ok(backend) => backend,
         Err(code) => return code,
     };
-    let (r2_backend, fs_r2) = match build_r2(&config) {
+    let r2_metadata_limiter = Arc::new(MetadataLimiter::new(
+        config.tenant_concurrency,
+        config.global_concurrency,
+    ));
+    let (r2_backend, fs_r2) = match build_r2(&config, r2_metadata_limiter.clone()) {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -180,7 +184,8 @@ async fn run() -> ExitCode {
     let r2_backend = r2_backend.map(|backend| {
         Arc::new(
             of_provider::r2::mounted::MountedR2::new(backend)
-                .with_max_object_bytes(mount_max_object_bytes),
+                .with_max_object_bytes(mount_max_object_bytes)
+                .with_metadata_limiter(r2_metadata_limiter),
         ) as Arc<dyn of_provider::r2::R2Provider>
     });
     let d1_client = match &config.of_sql {
@@ -910,6 +915,7 @@ static KVROCKS_PROBE: std::sync::OnceLock<Arc<KvrocksKvProvider>> = std::sync::O
 
 fn build_r2(
     config: &ProviderConfig,
+    metadata_limiter: Arc<MetadataLimiter>,
 ) -> Result<
     (
         Option<Arc<dyn of_provider::r2::R2Provider>>,
@@ -965,7 +971,8 @@ fn build_r2(
     .map_err(|_| {
         tracing::error!("failed to build s3 client");
         ExitCode::FAILURE
-    })?;
+    })?
+    .with_metadata_limiter(metadata_limiter);
     Ok((Some(Arc::new(provider)), None))
 }
 

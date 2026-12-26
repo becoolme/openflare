@@ -29,6 +29,7 @@ use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use super::completion::CompletedMultipart;
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, delimited_prefix_containing_key, etag_matches,
     hash_bytes, multipart_etag, part_md5_hex, resolve_range, validate_complete_parts,
@@ -40,6 +41,8 @@ use super::{R2GetResult, R2Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+
+mod completion;
 
 const MAX_HEADER_BYTES: u64 = 128 * 1024;
 
@@ -1214,6 +1217,7 @@ impl FsR2Inner {
                 }
             }
         }
+        completion::sweep_completions(&self.root, now);
         Ok(report)
     }
 
@@ -1806,30 +1810,6 @@ impl R2Provider for FsR2Provider {
     }
 }
 
-/// Retry/idempotency decision for a complete whose staging directory is
-/// already gone. The committed object decides: a stored etag matching the
-/// composite derived from THIS request's part list means the exact
-/// requested content is what was committed; otherwise the typed invalid
-/// stands.
-fn complete_multipart_missing(
-    bdir: &std::path::Path,
-    key: &str,
-    parts: &[R2UploadedPart],
-) -> Result<Option<R2ObjectMetadata>, ProviderError> {
-    let expected = multipart_etag(
-        &parts
-            .iter()
-            .map(|p| p.etag.trim_matches('"').to_string())
-            .collect::<Vec<_>>(),
-    )?;
-    let committed = read_object(&object_path(bdir, key), false)
-        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-    match committed {
-        Some((m, _)) if etag_matches(&m.etag, &expected) => Ok(Some(m.completed_multipart())),
-        _ => Err(ProviderError::R2MultipartInvalid),
-    }
-}
-
 /// Blocking multipart bodies — every fs IO and both lock domains run
 /// on the blocking threadpool inside `spawn_blocking`.
 impl FsR2Inner {
@@ -2003,12 +1983,12 @@ impl FsR2Inner {
         self.with_staged_upload_lock(
             bdir,
             upload_id,
-            || complete_multipart_missing(bdir, key, parts),
+            || completion::complete_multipart_missing(bdir, key, upload_id, parts),
             || {
                 let Some(meta) =
                     read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
                 else {
-                    return complete_multipart_missing(bdir, key, parts);
+                    return completion::complete_multipart_missing(bdir, key, upload_id, parts);
                 };
                 if meta.key != key || meta.expires_ms <= now_ms() {
                     return Err(ProviderError::R2MultipartInvalid);
@@ -2061,6 +2041,15 @@ impl FsR2Inner {
                         })
                         .map_err(|_| ProviderError::R2ProviderUnavailable(None))
                 })?;
+                completion::record_completion(
+                    bdir,
+                    &CompletedMultipart {
+                        upload_id: upload_id.to_string(),
+                        key: key.to_string(),
+                        metadata: metadata.clone(),
+                        expires_at_ms: meta.expires_ms,
+                    },
+                )?;
                 let _ = std::fs::remove_file(&tmp_body);
                 let _ = std::fs::remove_dir_all(&dir);
                 Ok(Some(metadata.completed_multipart()))

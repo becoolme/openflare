@@ -188,26 +188,8 @@ pub(super) async fn scan_list(
     } else {
         None
     };
-    // Resolve object metadata via HEAD fanout (bounded by limit).
-    let mut objects = Vec::new();
-    let mut delimited_prefixes = Vec::new();
-    for (entry, _) in &selected {
-        match entry {
-            R2ListEntry::DelimitedPrefix(p) => delimited_prefixes.push(p.clone()),
-            R2ListEntry::Object(meta) => {
-                let physical = provider.checked_physical_key(ctx, &meta.key)?;
-                let Some(headers) = provider.s3_head(&physical, None, ctx.remaining()).await?
-                else {
-                    // The object vanished between ListObjects and
-                    // this HEAD. That is ordinary delete churn, not
-                    // a backend failure of the whole page (the fs
-                    // backend hides the same race).
-                    continue;
-                };
-                objects.push(provider.decode_head(&meta.key, &headers, None)?);
-            }
-        }
-    }
+    // Resolve object metadata via bounded concurrent HEAD fanout.
+    let (objects, delimited_prefixes) = provider.resolve_list_metadata(ctx, &selected).await?;
     Ok(R2ListPage {
         objects,
         delimited_prefixes,

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
+use super::completion::{CompletedMultipart, CompletionLedger};
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, delimited_prefix_containing_key, etag_matches,
     hash_bytes, multipart_etag, part_md5_hex, resolve_range, validate_complete_parts,
@@ -72,6 +73,10 @@ pub struct MemoryR2Provider {
     staging_max_bytes_per_tenant: u64,
     /// Per-tenant (cross-bucket) active-upload cap.
     max_active_uploads: usize,
+    /// Unfinished-upload lifetime (configurable; default 7 days).
+    upload_ttl_ms: i64,
+    /// Bounded proof of committed multipart uploads for idempotent retries.
+    completions: Mutex<CompletionLedger>,
 }
 
 impl Default for MemoryR2Provider {
@@ -91,6 +96,8 @@ impl MemoryR2Provider {
             // uploads in flight, never a disk/RAM-filling backlog.
             staging_max_bytes_per_tenant: 4 * 256 * 1024 * 1024,
             max_active_uploads: R2_MULTIPART_MAX_ACTIVE_UPLOADS,
+            upload_ttl_ms: R2_MULTIPART_DEFAULT_TTL_MS,
+            completions: Mutex::new(CompletionLedger::default()),
         }
     }
 
@@ -109,6 +116,12 @@ impl MemoryR2Provider {
     /// Override the per-tenant active-upload cap (tests).
     pub fn with_max_active_uploads(mut self, max: usize) -> Self {
         self.max_active_uploads = max;
+        self
+    }
+
+    /// Override the unfinished-upload TTL (and completion-retry horizon).
+    pub fn with_upload_ttl_ms(mut self, ttl_ms: i64) -> Self {
+        self.upload_ttl_ms = ttl_ms;
         self
     }
 }
@@ -355,7 +368,7 @@ impl R2Provider for MemoryR2Provider {
         if staged > self.staging_max_bytes_per_tenant {
             return Err(ProviderError::R2Overloaded);
         }
-        let expires_ms = now + R2_MULTIPART_DEFAULT_TTL_MS;
+        let expires_ms = now + self.upload_ttl_ms;
         let upload_id = uuid::Uuid::now_v7().hyphenated().to_string();
         guard.entry(bucket_key(ctx)).or_default().insert(
             upload_id.clone(),
@@ -451,29 +464,24 @@ impl R2Provider for MemoryR2Provider {
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
         validate_complete_parts(parts)?;
         let mut guard = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
         let upload = guard
             .get_mut(&bucket_key(ctx))
             .and_then(|m| m.get(upload_id))
-            .filter(|u| u.expires_ms > now_ms());
+            .filter(|u| u.expires_ms > now);
         let Some(upload) = upload else {
-            // W5-r4 retry idempotency: the upload is gone — consumed by
-            // a previous successful complete (local ops are atomic; a
-            // retry reaching here means the first call committed).
-            // Answer from the object store: same composite etag ⇒ the
-            // exact content requested is what was committed.
             let expected = multipart_etag(
                 &parts
                     .iter()
                     .map(|p| p.etag.trim_matches('"').to_string())
                     .collect::<Vec<_>>(),
             )?;
+            let (tenant, bucket) = bucket_key(ctx);
             drop(guard);
-            let objects = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-            return match objects.get(&bucket_key(ctx)).and_then(|m| m.get(key)) {
-                Some(o) if etag_matches(&o.metadata.etag, &expected) => {
-                    Ok(Some(o.metadata.clone().completed_multipart()))
-                }
-                _ => Err(ProviderError::R2MultipartInvalid),
+            let mut completions = self.completions.lock().unwrap_or_else(|e| e.into_inner());
+            return match completions.lookup(&tenant, &bucket, upload_id, key, &expected, now) {
+                Some(record) => Ok(Some(record.metadata.completed_multipart())),
+                None => Err(ProviderError::R2MultipartInvalid),
             };
         };
         if upload.key != key {
@@ -518,8 +526,10 @@ impl R2Provider for MemoryR2Provider {
             .get_mut(&bucket_key(ctx))
             .and_then(|m| m.remove(upload_id))
             .expect("upload held above");
+        let expires_ms = upload.expires_ms;
         drop(upload);
         drop(guard);
+        let (tenant, bucket) = bucket_key(ctx);
         let mut objects = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         objects.entry(bucket_key(ctx)).or_default().insert(
             key.to_string(),
@@ -528,6 +538,17 @@ impl R2Provider for MemoryR2Provider {
                 metadata: metadata.clone(),
             },
         );
+        drop(objects);
+        let completed = CompletedMultipart {
+            upload_id: upload_id.to_string(),
+            key: key.to_string(),
+            metadata: metadata.clone(),
+            expires_at_ms: expires_ms,
+        };
+        self.completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(&tenant, &bucket, completed, now);
         Ok(Some(metadata.completed_multipart()))
     }
 

@@ -13,11 +13,13 @@
 //! same-partNumber re-upload replaces, terminal-state ops →
 //! `R2_MULTIPART_INVALID`), and ~7-day expiry on unfinished uploads.
 
+mod completion;
 pub mod data;
 pub mod fs;
 pub mod memory;
 pub mod mounted;
 pub mod s3;
+mod ssec_keys;
 pub mod wire;
 
 pub use data::R2DataBackend;
