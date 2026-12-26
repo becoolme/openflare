@@ -406,7 +406,7 @@ async fn r2_put_head_get_range_list_and_isolation() {
     p.put(&a, "a/x", b"1", &opt).await.unwrap();
     p.put(&a, "a/y", b"2", &opt).await.unwrap();
     p.put(&a, "b/z", b"3", &opt).await.unwrap();
-    let page = p.list(&a, "", Some("/"), None, 100).await.unwrap();
+    let page = p.list(&a, "", Some("/"), None, false, 100).await.unwrap();
     assert!(page.delimited_prefixes.contains(&"a/".to_string()));
     assert!(page.delimited_prefixes.contains(&"b/".to_string()));
     assert!(page.delimited_prefixes.contains(&"dir/".to_string()));
@@ -477,7 +477,7 @@ async fn r2_list_limit_does_not_read_every_object_header() {
         std::fs::write(&path, b"").unwrap();
     }
 
-    let page = p.list(&c, "obj/", None, None, 1).await.unwrap();
+    let page = p.list(&c, "obj/", None, None, false, 1).await.unwrap();
     assert_eq!(page.objects.len(), 1);
     assert_eq!(page.objects[0].key, "obj/000");
     assert!(page.next_after.is_some(), "more keys remain");
@@ -500,7 +500,7 @@ async fn r2_list_rebuilds_missing_index() {
         .join(of_securefs::segment_encode("bucket-1"));
     std::fs::remove_file(bdir.join(".index")).unwrap();
 
-    let page = p.list(&c, "", None, None, 10).await.unwrap();
+    let page = p.list(&c, "", None, None, false, 10).await.unwrap();
     let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
     assert_eq!(keys, ["a", "b", "c"]);
     assert!(bdir.join(".index").exists(), "list must rebuild the index");
@@ -541,7 +541,7 @@ async fn r2_concurrent_first_put_on_legacy_bucket_converges() {
         .await
         .unwrap();
 
-    let page = p.list(&c, "", None, None, 100).await.unwrap();
+    let page = p.list(&c, "", None, None, false, 100).await.unwrap();
     let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
     let mut expected: Vec<String> = (1..8).map(|i| format!("new/{i}")).collect();
     expected.extend((1..32).map(|i| format!("old/{i:02}")));
@@ -562,11 +562,14 @@ async fn r2_list_delimiter_pages_skip_whole_groups() {
         p.put(&c, key, b"v", &opt).await.unwrap();
     }
 
-    let first = p.list(&c, "", Some("/"), None, 2).await.unwrap();
+    let first = p.list(&c, "", Some("/"), None, false, 2).await.unwrap();
     assert_eq!(first.delimited_prefixes, ["a/", "b/"]);
     let after = first.next_after.expect("more groups remain");
 
-    let second = p.list(&c, "", Some("/"), Some(&after), 2).await.unwrap();
+    let second = p
+        .list(&c, "", Some("/"), Some(&after), true, 2)
+        .await
+        .unwrap();
     assert_eq!(second.delimited_prefixes, ["c/"]);
     assert!(second.next_after.is_none());
 }
@@ -584,7 +587,7 @@ async fn r2_list_scan_budget_refuses_unbounded_scan() {
     for i in 0..5 {
         p.put(&c, &format!("k{i}"), b"v", &opt).await.unwrap();
     }
-    let err = p.list(&c, "", None, None, 100).await.unwrap_err();
+    let err = p.list(&c, "", None, None, false, 100).await.unwrap_err();
     assert!(matches!(err, ProviderError::R2Overloaded), "{err:?}");
 }
 

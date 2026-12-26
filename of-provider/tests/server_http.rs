@@ -1950,9 +1950,12 @@ impl of_provider::r2::R2Provider for HangingCompleteR2 {
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<of_provider::r2::wire::R2ListPage, of_provider::ProviderError> {
-        self.0.list(ctx, prefix, delimiter, after, limit).await
+        self.0
+            .list(ctx, prefix, delimiter, after, resume, limit)
+            .await
     }
     async fn create_multipart(
         &self,
@@ -2461,9 +2464,12 @@ impl R2Provider for BlockingPutR2 {
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<of_provider::r2::wire::R2ListPage, of_provider::ProviderError> {
-        self.inner.list(ctx, prefix, delimiter, after, limit).await
+        self.inner
+            .list(ctx, prefix, delimiter, after, resume, limit)
+            .await
     }
 }
 

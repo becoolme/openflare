@@ -200,7 +200,8 @@ impl<T: R2Provider> R2DataBackend for T {
         budget: Duration,
     ) -> Result<R2ListPage, ProviderError> {
         let ctx = data_ctx(tenant_id, bucket_id, budget)?;
-        self.list(&ctx, prefix, delimiter, after, limit).await
+        self.list(&ctx, prefix, delimiter, after, after.is_some(), limit)
+            .await
     }
 }
 

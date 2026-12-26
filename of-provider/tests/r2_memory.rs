@@ -279,11 +279,17 @@ async fn delimiter_collapse_and_keyset_resume() {
             .unwrap();
     }
     // no delimiter
-    let page = provider.list(&ctx, "", None, None, 10).await.unwrap();
+    let page = provider
+        .list(&ctx, "", None, None, false, 10)
+        .await
+        .unwrap();
     assert_eq!(page.objects.len(), 5);
     assert!(page.next_after.is_none());
     // delimiter "/" collapses a/*, b/*
-    let page = provider.list(&ctx, "", Some("/"), None, 10).await.unwrap();
+    let page = provider
+        .list(&ctx, "", Some("/"), None, false, 10)
+        .await
+        .unwrap();
     assert_eq!(page.objects.len(), 1);
     assert_eq!(page.objects[0].key, "c");
     assert_eq!(
@@ -291,7 +297,10 @@ async fn delimiter_collapse_and_keyset_resume() {
         vec!["a/".to_string(), "b/".to_string()]
     );
     // page through with limit 2: entries [a/, b/] then next_after=b/1
-    let page = provider.list(&ctx, "", Some("/"), None, 2).await.unwrap();
+    let page = provider
+        .list(&ctx, "", Some("/"), None, false, 2)
+        .await
+        .unwrap();
     assert_eq!(
         page.delimited_prefixes,
         vec!["a/".to_string(), "b/".to_string()]
@@ -299,7 +308,7 @@ async fn delimiter_collapse_and_keyset_resume() {
     assert!(page.objects.is_empty());
     assert_eq!(page.next_after.as_deref(), Some("b/1"));
     let page = provider
-        .list(&ctx, "", Some("/"), page.next_after.as_deref(), 2)
+        .list(&ctx, "", Some("/"), page.next_after.as_deref(), true, 2)
         .await
         .unwrap();
     assert_eq!(page.objects.len(), 1);
@@ -307,7 +316,7 @@ async fn delimiter_collapse_and_keyset_resume() {
     assert!(page.next_after.is_none());
     // startAfter resume point
     let page = provider
-        .list(&ctx, "", None, Some("a/2"), 10)
+        .list(&ctx, "", None, Some("a/2"), false, 10)
         .await
         .unwrap();
     assert_eq!(
@@ -318,7 +327,10 @@ async fn delimiter_collapse_and_keyset_resume() {
         vec!["a/3", "b/1", "c"]
     );
     // prefix filter
-    let page = provider.list(&ctx, "a/", None, None, 10).await.unwrap();
+    let page = provider
+        .list(&ctx, "a/", None, None, false, 10)
+        .await
+        .unwrap();
     assert_eq!(page.objects.len(), 3);
 }
 
