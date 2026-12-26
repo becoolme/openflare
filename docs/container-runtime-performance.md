@@ -63,7 +63,7 @@ under gVisor), `blocked` (`EPERM`, usually seccomp) or `failed`.
 - Docker with both `runc` and `runsc` registered. Production registers gVisor
   with host networking, and the harness expects the same:
   `sudo runsc install -- --network=host` followed by a Docker restart.
-- Node.js 24 or newer.
+- Node.js 24.x.
 - `nproc`, `fio`, `pgbench` and the other tools stay inside the pinned
   containers; only Docker and Node are host dependencies.
 

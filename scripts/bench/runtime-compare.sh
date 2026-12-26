@@ -6,7 +6,7 @@
 # measured container with the standalone runner's security shape and writes
 # results.json plus report.md/summary.json.
 #
-# Requirements: Linux, Docker with both runtimes registered, Node.js 24+, and
+# Requirements: Linux, Docker with both runtimes registered, Node.js 24.x, and
 # gVisor installed as in docs/container-runtime-performance.md. For a quick CI
 # smoke use --quick. See --help for the full list of knobs.
 
@@ -16,7 +16,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "runtime-compare: node is required (Node.js 24 or newer)" >&2
+  echo "runtime-compare: node is required (Node.js 24.x)" >&2
   exit 2
 fi
 if ! command -v docker >/dev/null 2>&1; then

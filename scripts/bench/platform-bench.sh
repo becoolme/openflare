@@ -17,7 +17,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "platform-bench: node is required (Node.js 24 or newer)" >&2
+  echo "platform-bench: node is required (Node.js 24.x)" >&2
   exit 2
 fi
 
