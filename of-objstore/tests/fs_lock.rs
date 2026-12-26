@@ -210,6 +210,7 @@ fn delete_unlink_does_not_split_concurrent_waiter() {
     let new_lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(&lock)
         .unwrap();
     // SAFETY: flock(2) only requires a live fd open on the lock file; new_lock
