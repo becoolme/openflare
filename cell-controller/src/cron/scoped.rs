@@ -78,18 +78,14 @@ impl<L: LeaseStore> CronRunner<L> {
                 ScheduleKey,
                 LeaseScope,
                 Result<LeaseOutcome, crate::lease::LeaseError>,
-            )> = stream::iter(
-                scopes
-                    .iter()
-                    .map(|(key, scope)| (key.clone(), scope.clone())),
-            )
-            .map(|(key, scope)| async move {
-                let result = lease.claim_scoped(&scope, holder, ttl, now).await;
-                (key, scope, result)
-            })
-            .buffer_unordered(SCOPED_LEASE_CONCURRENCY)
-            .collect()
-            .await;
+            )> = stream::iter(scopes)
+                .map(|(key, scope)| async move {
+                    let result = lease.claim_scoped(&scope, holder, ttl, now).await;
+                    (key, scope, result)
+                })
+                .buffer_unordered(SCOPED_LEASE_CONCURRENCY)
+                .collect()
+                .await;
             for (key, scope, result) in results {
                 match result {
                     Ok(LeaseOutcome::Held(claim)) => {
