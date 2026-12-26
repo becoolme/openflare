@@ -248,7 +248,7 @@ async fn renewal_keeps_epoch_and_expiry_takeover_bumps_it() {
             .unwrap(),
     );
     assert_eq!(first.epoch, 1);
-    assert_eq!(first.holder, "cell-a/replica-0");
+    assert!(first.holder.starts_with("cell-a/replica-0/"));
 
     let renewed = held_claim(
         cell_a
@@ -281,6 +281,85 @@ async fn renewal_keeps_epoch_and_expiry_takeover_bumps_it() {
 }
 
 #[tokio::test]
+async fn same_shared_holder_peer_lease_is_lost_but_owner_renews() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    let endpoint = serve_fake(state);
+    // Two overlapping controller instances in one cell may carry the same
+    // explicit configured holder. The peer that never wrote the live record
+    // must not renew it merely because that configured name matches.
+    let replica_a = ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a");
+    let replica_b = ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a");
+    let s = scope("team-a", "w1", "c1", 1);
+    let ttl = Duration::seconds(15);
+
+    let first = held_claim(
+        replica_a
+            .claim_scoped(&s, "of-cell-controller", ttl, at(0))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(first.epoch, 1);
+    assert_eq!(
+        replica_b
+            .claim_scoped(&s, "of-cell-controller", ttl, at(5))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost,
+        "a peer under the same configured holder must not renew the owner's write"
+    );
+    let renewed = held_claim(
+        replica_a
+            .claim_scoped(&s, "of-cell-controller", ttl, at(6))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        renewed.epoch, first.epoch,
+        "the owning instance renews in place"
+    );
+    assert!(replica_a.held_scoped(&s, &renewed, at(7)));
+}
+
+#[tokio::test]
+async fn same_shared_holder_expiry_takeover_bumps_epoch_and_blocks_former_owner() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    let endpoint = serve_fake(state);
+    let replica_a = ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a");
+    let replica_b = ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a");
+    let s = scope("team-a", "w1", "c1", 1);
+    let ttl = Duration::seconds(15);
+
+    let first = held_claim(
+        replica_a
+            .claim_scoped(&s, "of-cell-controller", ttl, at(0))
+            .await
+            .unwrap(),
+    );
+    let takeover = held_claim(
+        replica_b
+            .claim_scoped(&s, "of-cell-controller", ttl, at(20))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(takeover.epoch, first.epoch + 1);
+    assert_eq!(
+        replica_a
+            .claim_scoped(&s, "of-cell-controller", ttl, at(21))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost,
+        "the former owner must not renew over a peer's takeover"
+    );
+    let renewed = held_claim(
+        replica_b
+            .claim_scoped(&s, "of-cell-controller", ttl, at(25))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(renewed.epoch, takeover.epoch);
+}
+
+#[tokio::test]
 async fn newer_placement_generation_takes_unexpired_hold_and_old_holder_loses() {
     let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
     let endpoint = serve_fake(state);
@@ -305,7 +384,7 @@ async fn newer_placement_generation_takes_unexpired_hold_and_old_holder_loses() 
             .unwrap(),
     );
     assert_eq!(new.epoch, 2);
-    assert_eq!(new.holder, "cell-new/replica-0");
+    assert!(new.holder.starts_with("cell-new/replica-0/"));
     // The old cell's renewal observes the newer generation -> Lost.
     assert_eq!(
         old_cell
@@ -580,6 +659,110 @@ async fn two_cells_fire_one_schedule_once_per_tick() {
         .tick(Some(&desired), Some(expires), &assigns, at(120))
         .await;
     assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rolling_overlap_with_reused_holder_fires_once_per_minute() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    let endpoint = serve_fake(state);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let holder = "of-cell-controller";
+    let mut old_replica = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a"),
+        holder,
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    // A rolling restart overlaps two independent instances of the same cell
+    // that both carry the same explicit holder. Their trigger logs are
+    // independent, so only lease ownership can prevent a duplicate minute.
+    let mut overlapping_replica = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a"),
+        holder,
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    let mut foreign_replica = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a"),
+        "foreign-holder",
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    let desired = desired_with_cron(1);
+    let expires = at(3600);
+    let assigns = assignments();
+
+    // Initial overlap: the first claim and the peer/foreign contenders are
+    // all inside the post-takeover blackout minute, so nothing fires yet.
+    old_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(60))
+        .await;
+    let overlap_start = overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(61))
+        .await;
+    let foreign_start = foreign_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(62))
+        .await;
+    assert!(overlap_start.not_leader);
+    assert!(foreign_start.not_leader);
+
+    // Normal owner renewal: the original replica fires each due minute while
+    // the overlapping same-name peer and the foreign holder stay out.
+    let old_first = old_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(120))
+        .await;
+    let overlap_live = overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(121))
+        .await;
+    let foreign_live = foreign_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(122))
+        .await;
+    assert_eq!(old_first.fired.len(), 1);
+    assert!(overlap_live.not_leader);
+    assert!(foreign_live.not_leader);
+    let old_second = old_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(180))
+        .await;
+    let overlap_later = overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(181))
+        .await;
+    assert_eq!(old_second.fired.len(), 1);
+    assert!(overlap_later.not_leader);
+
+    // The old replica stops renewing after t=180 (ttl=300s). At t=480 the
+    // overlapping instance takes the expired record, blackouts that minute,
+    // then becomes the single dispatcher on the following minute.
+    let takeover = overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(480))
+        .await;
+    assert!(takeover.post_takeover_blackout);
+    let after_takeover = overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(540))
+        .await;
+    assert_eq!(after_takeover.fired.len(), 1);
+    overlapping_replica
+        .tick(Some(&desired), Some(expires), &assigns, at(541))
+        .await;
+
+    let mut by_minute: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, trigger) in sent.lock().unwrap().iter() {
+        *by_minute.entry(trigger.scheduled_time.clone()).or_insert(0) += 1;
+    }
+    assert!(
+        by_minute.values().all(|count| *count <= 1),
+        "schedule minute fired more than once across overlapping replicas: {by_minute:?}"
+    );
+    assert_eq!(
+        by_minute.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "2026-11-08T00:02:00Z".to_string(),
+            "2026-11-08T00:03:00Z".to_string(),
+            "2026-11-08T00:09:00Z".to_string(),
+        ]
+    );
 }
 
 #[tokio::test]
