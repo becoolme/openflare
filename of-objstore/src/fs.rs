@@ -6,10 +6,14 @@
 //! 1. In-process `cas_lock` Mutex exclusion (**required** -- macOS/BSD flock locks are merged
 //!    per process, so LOCK_EX on multiple fds in one process does not exclude; on Linux only per-fd does).
 //! 2. Open the `{key}.lock` lock file -> `flock(LOCK_EX|LOCK_NB)` with a bounded
-//!    polling deadline for cross-process exclusion.
+//!    polling deadline for cross-process exclusion. After acquiring the lock,
+//!    re-check that the path still refers to the locked inode; a delete unlinks
+//!    the lock file while holding it, so a waiter on an unlinked inode retries
+//!    instead of entering the critical section beside a new inode's holder.
 //! 3. Under the lock read the current content -> compare etag (sha256) -> write `.{name}.tmp-{pid}-{nonce}`
 //!    -> fsync -> atomic rename -> fsync the directory.
-//! 4. flock is released automatically when the fd closes.
+//! 4. flock is released automatically when the fd closes. Delete unlinks the
+//!    lock file while still holding the lock and prunes now-empty directories.
 //!
 //! Not "read then write" -- check and commit both happen entirely inside the exclusive lock.
 
@@ -43,6 +47,13 @@ const LOCK_POLL_MAX: Duration = Duration::from_millis(50);
 
 fn etag_of(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
+}
+
+/// Whether an object key names an internal lock or temporary artifact rather
+/// than a visible object. Both the walk and the collapsed-directory visibility
+/// probe use the same rule.
+fn is_hidden_key(key: &str) -> bool {
+    key.ends_with(".lock") || key.contains(".tmp-")
 }
 
 /// Order directory children the way their object keys sort: a directory's keys
@@ -112,44 +123,214 @@ impl FsStore {
     /// stopped while holding the lock therefore produces a retryable error
     /// instead of wedging this synchronous call (and the store runtime worker
     /// it is running on) forever.
+    ///
+    /// Delete may unlink the lock file while holding its flock, and a waiting
+    /// process may still hold an fd to that unlinked inode. After acquiring
+    /// flock, the waiter verifies that the path still names the same
+    /// device/inode; if not, it drops the stale fd and retries the open. A
+    /// concurrent delete may also prune the parent directory between
+    /// `create_dir_all` and `open`, which is retried within the deadline too.
     fn lock_key(&self, key: &str) -> Result<std::fs::File, StoreError> {
-        let lp = self.lock_path_of(key)?;
-        if let Some(d) = lp.parent() {
-            std::fs::create_dir_all(d)
-                .map_err(|e| StoreError::unavailable(false, format!("lock dir: {e}")))?;
-        }
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::io::AsRawFd;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&lp)
-            .map_err(|e| StoreError::unavailable(true, format!("lock open: {e}")))?;
+        let lp = self.lock_path_of(key)?;
         let deadline = Instant::now() + LOCK_ACQUIRE_TIMEOUT;
         let mut poll = LOCK_POLL_INITIAL;
         loop {
-            // SAFETY: flock(2) only requires an fd open on the lock file; the fd is a live owned or borrowed File.
-            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
+            if let Some(d) = lp.parent() {
+                match std::fs::create_dir_all(d) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Self::lock_retry_wait(deadline, &mut poll, "lock dir disappeared")?;
+                        continue;
+                    }
+                    Err(e) => return Err(StoreError::unavailable(false, format!("lock dir: {e}"))),
+                }
+            }
+            let f = match std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&lp)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Self::lock_retry_wait(deadline, &mut poll, "lock path disappeared")?;
+                    continue;
+                }
+                Err(e) => return Err(StoreError::unavailable(true, format!("lock open: {e}"))),
+            };
+            loop {
+                // SAFETY: flock(2) only requires an fd open on the lock file; the fd is a live owned or borrowed File.
+                let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR)
+                    && err.raw_os_error() != Some(libc::EWOULDBLOCK)
+                {
+                    return Err(StoreError::unavailable(true, format!("flock: {err}")));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(StoreError::unavailable(
+                        true,
+                        format!(
+                            "flock timeout after {} ms",
+                            LOCK_ACQUIRE_TIMEOUT.as_millis()
+                        ),
+                    ));
+                }
+                std::thread::sleep(poll.min(remaining));
+                poll = (poll * 2).min(LOCK_POLL_MAX);
+            }
+            let held = f
+                .metadata()
+                .map_err(|e| StoreError::unavailable(true, format!("lock stat: {e}")))?;
+            let same_inode = match std::fs::symlink_metadata(&lp) {
+                Ok(on_disk) => on_disk.dev() == held.dev() && on_disk.ino() == held.ino(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => {
+                    return Err(StoreError::unavailable(
+                        true,
+                        format!("lock path stat: {e}"),
+                    ))
+                }
+            };
+            if same_inode {
                 return Ok(f);
             }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR)
-                && err.raw_os_error() != Some(libc::EWOULDBLOCK)
-            {
-                return Err(StoreError::unavailable(true, format!("flock: {err}")));
+            // The path was unlinked or replaced while we waited; never enter
+            // the critical section on an inode the path no longer names.
+            drop(f);
+            Self::lock_retry_wait(deadline, &mut poll, "lock path changed")?;
+        }
+    }
+
+    /// Sleep before retrying a lock-path race inside the acquisition deadline.
+    fn lock_retry_wait(
+        deadline: Instant,
+        poll: &mut Duration,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(StoreError::unavailable(
+                true,
+                format!(
+                    "flock timeout after {} ms ({reason})",
+                    LOCK_ACQUIRE_TIMEOUT.as_millis()
+                ),
+            ));
+        }
+        std::thread::sleep((*poll).min(remaining));
+        *poll = (*poll * 2).min(LOCK_POLL_MAX);
+        Ok(())
+    }
+
+    /// Whether a directory subtree contains at least one visible object.
+    /// The probe stops at the first visible file and keeps memory bounded by
+    /// the recursion depth (lock/temp artifacts are skipped). If a subtree
+    /// cannot be read, report it as visible: an unreadable directory may hold
+    /// an object, and collapsed subtrees must not fail the listing.
+    fn dir_has_visible_object(&self, dir: &Path) -> Result<bool, StoreError> {
+        let rd = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Ok(true),
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return Ok(true);
+            };
+            let Ok(ft) = ent.file_type() else {
+                return Ok(true);
+            };
+            if ft.is_dir() {
+                if self.dir_has_visible_object(&ent.path())? {
+                    return Ok(true);
+                }
+            } else if ft.is_file() {
+                let key = self.key_of(&ent.path())?;
+                if !is_hidden_key(&key) {
+                    return Ok(true);
+                }
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+        }
+        Ok(false)
+    }
+
+    /// Unlink the lock file only if it still names the locked inode. Delete
+    /// calls this while holding the flock so no other process can be inside
+    /// the same key's critical section; waiters verify the inode after flock.
+    fn unlink_lock_file(lock_path: &Path, lock_file: &std::fs::File) -> Result<(), StoreError> {
+        use std::os::unix::fs::MetadataExt;
+        let held = lock_file
+            .metadata()
+            .map_err(|e| StoreError::unavailable(true, format!("lock stat: {e}")))?;
+        match std::fs::symlink_metadata(lock_path) {
+            Ok(on_disk) => {
+                if on_disk.dev() != held.dev() || on_disk.ino() != held.ino() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
                 return Err(StoreError::unavailable(
                     true,
-                    format!(
-                        "flock timeout after {} ms",
-                        LOCK_ACQUIRE_TIMEOUT.as_millis()
-                    ),
-                ));
+                    format!("lock path stat: {e}"),
+                ))
             }
-            std::thread::sleep(poll.min(remaining));
-            poll = (poll * 2).min(LOCK_POLL_MAX);
+        }
+        match std::fs::remove_file(lock_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StoreError::unavailable(true, format!("lock unlink: {e}"))),
+        }
+    }
+
+    /// Create a temporary staging file, retrying if a concurrent delete
+    /// pruned the empty parent directory between `create_dir_all` and open.
+    fn create_tmp_file(dir: &Path, tmp: &Path) -> Result<std::fs::File, StoreError> {
+        let deadline = Instant::now() + LOCK_ACQUIRE_TIMEOUT;
+        let mut poll = LOCK_POLL_INITIAL;
+        loop {
+            match std::fs::create_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Self::lock_retry_wait(deadline, &mut poll, "tmp dir disappeared")?;
+                    continue;
+                }
+                Err(e) => return Err(StoreError::unavailable(true, format!("mkdir: {e}"))),
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(tmp)
+            {
+                Ok(f) => return Ok(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Self::lock_retry_wait(deadline, &mut poll, "tmp dir disappeared")?;
+                }
+                Err(e) => return Err(StoreError::unavailable(true, format!("tmp create: {e}"))),
+            }
+        }
+    }
+
+    /// Remove empty directories from `start` up to (but excluding) the store
+    /// root. A concurrent writer that created an entry makes `remove_dir`
+    /// fail and stops the prune; it never removes a non-empty directory.
+    fn prune_empty_dirs(root: &Path, start: &Path) {
+        let mut cur = start;
+        while cur != root && cur.starts_with(root) {
+            if std::fs::remove_dir(cur).is_err() {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
         }
     }
 
@@ -203,8 +384,10 @@ impl FsStore {
     /// instead of being checked after the whole subtree is materialized.
     ///
     /// With a `delimiter`, a directory at or below `prefix` that still has the
-    /// delimiter in its remainder is reported as a common prefix and never
-    /// read, so listing `do/` does not descend into per-class WAL/snapshot
+    /// delimiter in its remainder becomes a common prefix only after a
+    /// bounded-memory visibility probe finds a visible object below it (lock
+    /// and temporary artifacts do not count), so listing `do/` neither
+    /// reports lock-only directories nor materializes per-class WAL/snapshot
     /// objects.
     ///
     /// Directory children are visited in key order (a directory sorts as
@@ -242,7 +425,7 @@ impl FsStore {
         'walk: while let Some((path, is_dir)) = stack.pop() {
             if !is_dir {
                 let key = self.key_of(&path)?;
-                if !key.starts_with(prefix) || key.ends_with(".lock") || key.contains(".tmp-") {
+                if !key.starts_with(prefix) || is_hidden_key(&key) {
                     continue;
                 }
                 if start_after.is_some_and(|after| key.as_str() <= after) {
@@ -307,8 +490,17 @@ impl FsStore {
                             let rest = format!("{rest}/");
                             if let Some(i) = rest.find(d) {
                                 let cp = format!("{prefix}{}", &rest[..i + d.len()]);
-                                let items = entries.len() + common_prefixes.len();
                                 if !common_prefixes.contains(&cp) {
+                                    // A directory may hold only lock/tmp
+                                    // artifacts (for example after deletes
+                                    // from older versions). Report a common
+                                    // prefix only when a visible object exists
+                                    // below it, and only then count it against
+                                    // the item bound.
+                                    if !self.dir_has_visible_object(&child)? {
+                                        continue;
+                                    }
+                                    let items = entries.len() + common_prefixes.len();
                                     if items >= item_bound {
                                         truncated = true;
                                         break 'walk;
@@ -550,8 +742,6 @@ impl ObjectStore for FsStore {
         let dir = path
             .parent()
             .ok_or_else(|| StoreError::unavailable(false, "key path has no parent"))?;
-        std::fs::create_dir_all(dir)
-            .map_err(|e| StoreError::unavailable(true, format!("mkdir: {e}")))?;
         let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(
             ".{}.tmp-{}-{nonce}",
@@ -564,8 +754,7 @@ impl ObjectStore for FsStore {
             use std::io::{Read, Write};
             let mut r = std::fs::File::open(src)
                 .map_err(|e| StoreError::unavailable(false, format!("put_file src: {e}")))?;
-            let mut w = std::fs::File::create(&tmp)
-                .map_err(|e| StoreError::unavailable(true, format!("tmp create: {e}")))?;
+            let mut w = Self::create_tmp_file(dir, &tmp)?;
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 65536];
             let mut len = 0u64;
@@ -664,21 +853,32 @@ impl ObjectStore for FsStore {
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = self.path_of(key)?;
+        let lock_path = self.lock_path_of(key)?;
         let dir = path
             .parent()
             .ok_or_else(|| StoreError::unavailable(false, "key path has no parent"))?;
         let _guard = self.cas_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _lock = self.lock_key(key)?;
+        let lock = self.lock_key(key)?;
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::unavailable(true, format!("delete: {e}"))),
         }
+        Self::unlink_lock_file(&lock_path, &lock)?;
         // Whether this call removed the entry or an earlier delete already
         // did, flush the directory before reporting success: a retry after a
         // failed first delete must not skip the fsync that makes the absence
-        // durable.
-        Self::sync_dir(dir)?;
+        // durable. A concurrent delete of another key in the same directory
+        // may prune the directory first.
+        match std::fs::File::open(dir) {
+            Ok(d) => d
+                .sync_all()
+                .map_err(|e| StoreError::unavailable(true, format!("dir fsync: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::unavailable(true, format!("dir open: {e}"))),
+        }
+        Self::prune_empty_dirs(&self.root, dir);
+        drop(lock);
         Ok(())
     }
 }
@@ -737,8 +937,9 @@ mod tests {
         assert!(page.truncated);
     }
 
-    /// In a delimiter listing, a directory at the delimiter is collapsed and
-    /// never read: an unreadable subtree cannot fail the listing.
+    /// The collapsed-directory visibility probe tolerates an unreadable
+    /// nested subtree: it never fails the listing and still finds the visible
+    /// object beside it.
     #[cfg(unix)]
     #[test]
     fn walk_delimiter_does_not_read_the_collapsed_subtree() {

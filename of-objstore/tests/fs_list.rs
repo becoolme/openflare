@@ -240,3 +240,108 @@ fn list_stops_at_the_bounded_cap() {
     );
     assert_eq!(keys[0], "big/000/k000000");
 }
+
+/// Directories that hold only lock/temp artifacts (or nothing) are not
+/// visible common prefixes, even when their count would exceed the caller's
+/// complete-listing bound.
+#[test]
+fn list_excludes_lock_only_and_empty_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    for i in 0..32 {
+        let p = dir.path().join(format!("do/test-{i}/placement.lock"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"").unwrap();
+    }
+    std::fs::create_dir_all(dir.path().join("do/empty")).unwrap();
+    std::fs::create_dir_all(dir.path().join("do/nested/a/b")).unwrap();
+    std::fs::write(dir.path().join("do/nested/a/b/.placement.tmp-1-0"), b"").unwrap();
+
+    let out = block(s.list("do/")).unwrap();
+    assert!(out.entries.is_empty());
+    assert!(!out.truncated);
+
+    let out = block(s.list_children("do/", "/")).unwrap();
+    assert!(out.entries.is_empty());
+    assert!(out.common_prefixes.is_empty());
+    assert!(!out.truncated);
+
+    let out = block(s.list_children_complete("do/", "/", 16)).unwrap();
+    assert!(out.entries.is_empty());
+    assert!(out.common_prefixes.is_empty());
+    assert!(!out.truncated);
+}
+
+/// A mix of live groups, deleted groups, and pre-existing lock-only groups:
+/// only live groups become common prefixes and consume the listing bound.
+#[test]
+fn list_children_mixed_live_deleted_and_lock_only_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    for i in 0..32 {
+        block(s.put(&format!("do/class-{i}/placement"), b"x")).unwrap();
+    }
+    for i in 0..16 {
+        block(s.delete(&format!("do/class-{i}/placement"))).unwrap();
+    }
+    // Stale lock-only groups left by an older delete implementation.
+    for i in 32..48 {
+        let p = dir.path().join(format!("do/class-{i}/placement.lock"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"").unwrap();
+    }
+
+    let out = block(s.list("do/")).unwrap();
+    let keys: Vec<String> = out.entries.into_iter().map(|e| e.key).collect();
+    let expected: Vec<String> = (16..32)
+        .map(|i| format!("do/class-{i}/placement"))
+        .collect();
+    assert_eq!(keys, expected);
+    assert!(!out.truncated);
+
+    let out = block(s.list_children("do/", "/")).unwrap();
+    let expected_prefixes: Vec<String> = (16..32).map(|i| format!("do/class-{i}/")).collect();
+    assert_eq!(out.common_prefixes, expected_prefixes);
+    assert!(out.entries.is_empty());
+    assert!(!out.truncated);
+
+    assert!(block(s.list_children_complete("do/", "/", 15)).is_err());
+    let out = block(s.list_children_complete("do/", "/", 16)).unwrap();
+    assert_eq!(out.common_prefixes, expected_prefixes);
+    assert!(out.entries.is_empty());
+}
+
+/// Repeated create/delete cycles with more classes than the listing bound
+/// prune lock files and empty directories, so all three listings stay empty
+/// and complete.
+#[test]
+fn repeated_create_delete_cycles_stay_empty_above_a_small_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    for _ in 0..2 {
+        for i in 0..32 {
+            block(s.put(&format!("do/test-{i}/placement"), b"x")).unwrap();
+        }
+        for i in 0..32 {
+            block(s.delete(&format!("do/test-{i}/placement"))).unwrap();
+        }
+
+        let out = block(s.list("do/")).unwrap();
+        assert!(out.entries.is_empty());
+        assert!(!out.truncated);
+
+        let out = block(s.list_children("do/", "/")).unwrap();
+        assert!(out.entries.is_empty());
+        assert!(out.common_prefixes.is_empty());
+        assert!(!out.truncated);
+
+        let out = block(s.list_children_complete("do/", "/", 16)).unwrap();
+        assert!(out.entries.is_empty());
+        assert!(out.common_prefixes.is_empty());
+        assert!(!out.truncated);
+    }
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "delete must remove lock files and empty directories"
+    );
+}
