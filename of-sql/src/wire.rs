@@ -3915,7 +3915,7 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                     )
                 })?;
                 backend
-                    .configure_message_retention_for_tenant(&queue, retention_ms, owner)
+                    .configure_message_retention_for_tenant(&queue, retention_ms, owner, now)
                     .await?;
                 Ok(json!({"success": true, "config": {"messageRetentionPeriodSeconds": secs}}))
             }
