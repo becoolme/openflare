@@ -319,6 +319,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let capabilities = cell_controller::ack::AckCapabilities {
         cron: cron_capability,
+        // `placementGeneration` parses in this snapshot-protocol generation
+        // and drives shared Cron lease handover -- unconditionally on.
+        placement_generation: true,
         assets: true,
         d1: d1_capability,
         // T37b: queue dispatcher shares the `[d1sql]` of-sql authority;
