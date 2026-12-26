@@ -350,6 +350,17 @@ mod tests {
         assert_ne!(encode_component("a/b"), encode_component("a_b"));
     }
 
+    #[test]
+    fn independent_stores_bind_the_same_configured_holder_to_distinct_instances() {
+        let store_a = ObjstoreLeaseStore::new(Arc::new(of_objstore::MemoryStore::new()), "cell-a");
+        let store_b = ObjstoreLeaseStore::new(Arc::new(of_objstore::MemoryStore::new()), "cell-a");
+        let holder_a = store_a.effective_holder("of-cell-controller");
+        let holder_b = store_b.effective_holder("of-cell-controller");
+        assert!(holder_a.starts_with("cell-a/of-cell-controller/"));
+        assert!(holder_b.starts_with("cell-a/of-cell-controller/"));
+        assert_ne!(holder_a, holder_b);
+    }
+
     #[tokio::test]
     async fn scope_keys_are_per_tenant_worker_schedule() {
         let store = ObjstoreLeaseStore::new(Arc::new(of_objstore::MemoryStore::new()), "cell-a");
