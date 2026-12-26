@@ -185,6 +185,187 @@ async fn reducing_retention_hides_newly_expired_rows_immediately() {
     assert_eq!(be.metrics(&q, day_five).await.unwrap().backlog_count, 0);
 }
 
+async fn send_numbered(
+    be: &SqliteQueueBackend,
+    q: &QueueId,
+    prefix: &str,
+    count: usize,
+    now_ms: i64,
+) {
+    let mut sent = 0;
+    while sent < count {
+        let end = (sent + 100).min(count);
+        let batch: Vec<_> = (sent..end).map(|i| msg(&format!("{prefix}-{i}"))).collect();
+        be.send(q, &batch, now_ms).await.unwrap();
+        sent = end;
+    }
+}
+
+#[tokio::test]
+async fn expired_messages_do_not_return_when_retention_increases() {
+    for (ch, expired_count) in [("a", 1_999), ("b", 2_000), ("c", 2_001)] {
+        let tmp = TempDir::new().unwrap();
+        let dbs = tmp.path().join("dbs");
+        let q = qid(ch);
+        let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
+        {
+            let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs.clone())));
+            be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+                .await
+                .unwrap();
+            send_numbered(&be, &q, "expired", expired_count, NOW).await;
+            let metrics = be.metrics(&q, expired_at).await.unwrap();
+            assert_eq!(
+                metrics.backlog_count, 0,
+                "{expired_count} expired messages must be hidden before the restart"
+            );
+        }
+
+        let reopened = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs)));
+        let extended_at = expired_at + 1;
+        reopened
+            .configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.backlog(&q, extended_at).await.unwrap(),
+            0,
+            "{expired_count} expired messages must not return after retention increases"
+        );
+        assert_eq!(
+            reopened
+                .metrics(&q, extended_at)
+                .await
+                .unwrap()
+                .backlog_count,
+            0
+        );
+        let claimed = reopened
+            .claim(&q, "test", 300_000, 10, None, 60_000, extended_at)
+            .await
+            .unwrap();
+        assert!(
+            claimed.messages.is_empty(),
+            "{expired_count} expired messages must not be claimable after retention increases"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_and_new_messages_survive_retention_increase() {
+    let tmp = TempDir::new().unwrap();
+    let be = backend(&tmp);
+    let q = qid("n");
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    send_numbered(&be, &q, "expired", 2_001, NOW).await;
+    be.send(&q, &[msg("live")], NOW + 30_000).await.unwrap();
+
+    let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
+    assert_eq!(be.metrics(&q, expired_at).await.unwrap().backlog_count, 1);
+    let extended_at = expired_at + 1;
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+        .await
+        .unwrap();
+    assert_eq!(be.backlog(&q, extended_at).await.unwrap(), 1);
+
+    let first = be
+        .claim(&q, "test", 300_000, 10, None, 60_000, extended_at)
+        .await
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].id, "live");
+
+    be.send(&q, &[msg("new-send")], extended_at + 1)
+        .await
+        .unwrap();
+    let second = be
+        .claim(&q, "test", 300_000, 10, None, 60_000, extended_at + 2)
+        .await
+        .unwrap();
+    assert_eq!(second.messages.len(), 1);
+    assert_eq!(second.messages[0].id, "new-send");
+    assert_eq!(
+        be.metrics(&q, extended_at + 2).await.unwrap().backlog_count,
+        2,
+        "only the still-live message and the new send remain in the backlog"
+    );
+}
+
+#[tokio::test]
+async fn http_pull_uses_same_expiration_boundary_after_retention_increase() {
+    let tmp = TempDir::new().unwrap();
+    let be = backend(&tmp);
+    let q = qid("p");
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    be.http_operation(
+        &q,
+        "http-config",
+        serde_json::json!({"requestId": "config-boundary", "enabled": true}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    send_numbered(&be, &q, "expired", 2_001, NOW).await;
+    be.send(&q, &[msg("live")], NOW + 30_000).await.unwrap();
+
+    let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
+    assert_eq!(be.metrics(&q, expired_at).await.unwrap().backlog_count, 1);
+    let extended_at = expired_at + 1;
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+        .await
+        .unwrap();
+
+    let first = be
+        .http_operation(
+            &q,
+            "http-pull",
+            serde_json::json!({
+                "requestId": "pull-boundary-1",
+                "batch_size": 10,
+                "visibility_timeout_ms": 30_000
+            }),
+            extended_at,
+        )
+        .await
+        .unwrap();
+    let first_ids: Vec<_> = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(first_ids, ["live"]);
+    assert_eq!(first["message_backlog_count"], 1);
+
+    be.send(&q, &[msg("new-send")], extended_at + 1)
+        .await
+        .unwrap();
+    let second = be
+        .http_operation(
+            &q,
+            "http-pull",
+            serde_json::json!({
+                "requestId": "pull-boundary-2",
+                "batch_size": 10,
+                "visibility_timeout_ms": 30_000
+            }),
+            extended_at + 2,
+        )
+        .await
+        .unwrap();
+    let second_ids: Vec<_> = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(second_ids, ["new-send"]);
+}
+
 #[tokio::test]
 async fn dead_letter_retention_starts_at_dead_time() {
     let tmp = TempDir::new().unwrap();

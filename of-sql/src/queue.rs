@@ -25,7 +25,7 @@ use thiserror::Error;
 mod retention;
 use retention::{
     message_retention_ms_of, purge_expired, purge_http_retention, purge_http_transfers,
-    retention_cutoff, retention_cutoff_for,
+    retention_cutoff,
 };
 
 /// Decimal limits consistent with the miniflare broker (B:50,82,379 verified).
@@ -1812,7 +1812,7 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     purge_expired(tx, now_ms)?;
     let counters = adjusted_counters(tx, now_ms)?.expect("counters checked above");
     let retention_ms = message_retention_ms_of(tx)?;
-    let cutoff = retention_cutoff_for(now_ms, retention_ms);
+    let cutoff = retention_cutoff(tx, now_ms)?;
     // Retained-window adjustment: the counters classify every present row,
     // including expired rows the bounded purge above could not drain yet.
     // Subtract the expired prefix only -- an indexed range over
@@ -1867,7 +1867,7 @@ fn metrics_of_scan(
 ) -> Result<QueueMetrics, EngineError> {
     purge_expired(tx, now_ms)?;
     let retention_ms = message_retention_ms_of(tx)?;
-    let cutoff = retention_cutoff_for(now_ms, retention_ms);
+    let cutoff = retention_cutoff(tx, now_ms)?;
     let (backlog_count, backlog_bytes, oldest): (i64, i64, Option<i64>) = tx
         .query_row(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), MIN(created_at) \

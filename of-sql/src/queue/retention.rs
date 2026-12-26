@@ -62,17 +62,88 @@ pub(super) fn retention_cutoff_for(now_ms: i64, retention_ms: i64) -> i64 {
     now_ms.saturating_sub(retention_ms)
 }
 
+/// Metadata key for the newest retention cutoff that has already taken
+/// effect. Rows whose retention timestamp is at or before this boundary stay
+/// expired even if the policy is later extended; otherwise the bounded lazy
+/// purge would decide which subset of an expired backlog could reappear.
+const EXPIRED_THROUGH_META: &str = "retention_expired_through_ms";
+
+fn expired_through_ms_of(tx: &rusqlite::Transaction<'_>) -> Result<i64, EngineError> {
+    if !queue_table_exists(tx, "_of_q_meta")? {
+        return Ok(i64::MIN);
+    }
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT v FROM _of_q_meta WHERE k=?1",
+            [EXPIRED_THROUGH_META],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(i64::MIN);
+    };
+    raw.parse::<i64>()
+        .map_err(|_| EngineError::Message("invalid queue expiration boundary metadata".into()))
+}
+
+/// Whether rows cross into the retention-expired prefix at `cutoff`. Rows at
+/// or before `expired_through` already belong to that prefix, so they do not
+/// advance the boundary again.
+fn newly_expired_rows_exist(
+    tx: &rusqlite::Transaction<'_>,
+    expired_through: i64,
+    cutoff: i64,
+) -> Result<bool, EngineError> {
+    let message: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM _of_q_messages \
+             WHERE created_at>?1 AND created_at<=?2)",
+            params![expired_through, cutoff],
+            |r| r.get(0),
+        )
+        .map_err(EngineError::Sqlite)?;
+    if message {
+        return Ok(true);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _of_q_dead \
+         WHERE dead_at>?1 AND dead_at<=?2)",
+        params![expired_through, cutoff],
+        |r| r.get(0),
+    )
+    .map_err(EngineError::Sqlite)
+}
+
+fn remember_expiration_boundary(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff: i64,
+) -> Result<(), EngineError> {
+    let expired_through = expired_through_ms_of(tx)?;
+    if cutoff <= expired_through || !newly_expired_rows_exist(tx, expired_through, cutoff)? {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO _of_q_meta(k,v) VALUES(?1,?2)",
+        params![EXPIRED_THROUGH_META, cutoff.to_string()],
+    )
+    .map_err(EngineError::Sqlite)?;
+    Ok(())
+}
+
 pub(super) fn retention_cutoff(
     tx: &rusqlite::Transaction<'_>,
     now_ms: i64,
 ) -> Result<i64, EngineError> {
-    Ok(retention_cutoff_for(now_ms, message_retention_ms_of(tx)?))
+    let policy_cutoff = retention_cutoff_for(now_ms, message_retention_ms_of(tx)?);
+    Ok(policy_cutoff.max(expired_through_ms_of(tx)?))
 }
 
 pub(super) fn purge_expired(
     tx: &rusqlite::Transaction<'_>,
     now_ms: i64,
 ) -> Result<(), EngineError> {
+    let policy_cutoff = retention_cutoff_for(now_ms, message_retention_ms_of(tx)?);
+    remember_expiration_boundary(tx, policy_cutoff)?;
     let cutoff = retention_cutoff(tx, now_ms)?;
     tx.execute(
         "DELETE FROM _of_q_messages WHERE id IN \
