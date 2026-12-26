@@ -660,7 +660,63 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
 mod tests {
     use super::*;
     use crate::spec::BundleOptsSpec;
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{BindingIdentifier, CallExpression, Expression, IdentifierReference};
+    use oxc_ast_visit::Visit;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
     use std::fs;
+
+    /// Exact identifiers that matter for workerd's missing `require`:
+    /// rolldown's `__require` shim declaration/call and bare `require()`
+    /// calls. Longer identifiers such as the locally defined
+    /// `__requireESM` helper are unrelated.
+    #[derive(Default)]
+    struct RequireUsage {
+        shim_identifier: bool,
+        shim_call: bool,
+        require_call: bool,
+    }
+
+    impl<'a> Visit<'a> for RequireUsage {
+        fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
+            if it.name == "__require" {
+                self.shim_identifier = true;
+            }
+            oxc_ast_visit::walk::walk_binding_identifier(self, it);
+        }
+
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "__require" {
+                self.shim_identifier = true;
+            }
+            oxc_ast_visit::walk::walk_identifier_reference(self, it);
+        }
+
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            if let Expression::Identifier(callee) = &it.callee {
+                if callee.name == "__require" {
+                    self.shim_call = true;
+                } else if callee.name == "require" {
+                    self.require_call = true;
+                }
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, it);
+        }
+    }
+
+    fn require_usage(src: &str) -> RequireUsage {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, src, SourceType::mjs()).parse();
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "generated bundle did not parse: {:?}\n{src}",
+            parsed.diagnostics
+        );
+        let mut usage = RequireUsage::default();
+        usage.visit_program(&parsed.program);
+        usage
+    }
 
     fn run_spec(dir: &Path, entry: &str, main_dir: &str, globs: &[&str]) -> BundledSpec {
         run_spec_with(dir, entry, main_dir, globs, BundleOptsSpec::default())
@@ -1034,8 +1090,9 @@ mod tests {
             },
         );
         let src = &b.main_source;
-        assert!(!src.contains("__require"), "{src}");
-        assert!(!src.contains("require("), "{src}");
+        let usage = require_usage(src);
+        assert!(!usage.shim_identifier, "{src}");
+        assert!(!usage.require_call, "{src}");
         for m in ["\"node:fs\"", "\"node:crypto\"", "\"node:events\"", "\"node:path\""] {
             assert!(src.contains(m), "missing {m}: {src}");
         }
@@ -1057,8 +1114,52 @@ mod tests {
         )
         .unwrap();
         let b = run_spec(dir.path(), "index.js", "", &[]);
-        assert!(!b.main_source.contains("__require"), "{}", b.main_source);
+        assert!(
+            !require_usage(&b.main_source).shim_identifier,
+            "{}",
+            b.main_source
+        );
         assert!(b.main_source.contains("\"node:buffer\""), "{}", b.main_source);
+    }
+
+    #[test]
+    fn dynamic_require_shim_is_detected() {
+        // Negative control: a genuinely dynamic `require(name)` stays a
+        // runtime call through rolldown's throwing `__require` shim; the
+        // guard used by the built-in tests must still catch it.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("dep.cjs"),
+            "module.exports = (name) => require(name);\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import dep from './dep.cjs';\nexport default { fetch() { return new Response(typeof dep) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &[]);
+        let usage = require_usage(&b.main_source);
+        assert!(usage.shim_identifier, "{}", b.main_source);
+        assert!(usage.shim_call, "{}", b.main_source);
+
+        // The bare-call guard used by the built-in test still sees a
+        // direct `require()` that was not rewritten to the shim.
+        assert!(require_usage("export default require(name);").require_call);
+    }
+
+    #[test]
+    fn require_guard_ignores_longer_identifiers_and_strings() {
+        let src = r#"
+// __require and require(x) in comments
+const message = "__require require(x)";
+const __requireESM = (mod) => mod;
+export default __requireESM(message);
+"#;
+        let usage = require_usage(src);
+        assert!(!usage.shim_identifier, "{src}");
+        assert!(!usage.shim_call, "{src}");
+        assert!(!usage.require_call, "{src}");
     }
 
     fn unenv_fixture() -> tempfile::TempDir {
@@ -1101,7 +1202,7 @@ mod tests {
         for m in ["\"node:fs\"", "\"fs\"", "\"inspector\"", "\"node:inspector\"", "node-fetch"] {
             assert!(!src.contains(&format!("from {m}")), "{m} imported: {src}");
         }
-        assert!(!src.contains("__require"), "{src}");
+        assert!(!require_usage(src).shim_identifier, "{}", src);
         // crypto is native: still external.
         assert!(src.contains("from \"crypto\""), "{src}");
         // Injected globals run before user code.
