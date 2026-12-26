@@ -19,8 +19,8 @@
           "name": "facade/facade-kv.js",
           "dist": "facade/dist/facade/facade-kv.js",
           "source": "facade/facade-kv.ts",
-          "sourceSha256": "fc852758c568f7f2f57d18a0907563bb8bf90801a13bf11c807594fee4f716d9",
-          "sha256": "8ace14ffc20a36cb70e19a8a0e0ac172c63a7d9d36270ab4c8eb834a13eeee29"
+          "sourceSha256": "afb5b58a27e3181deaa1960a702b2e2e8765910191754cd8cc2d7539c05f5196",
+          "sha256": "6f5ada363f96e6f222b09b33e8793d86e062af671fe2e2b17fb80776e13d30a3"
         },
         {
           "name": "facade/props.js",

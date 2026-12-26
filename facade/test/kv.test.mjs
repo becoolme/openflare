@@ -276,3 +276,293 @@ for (const method of ["get", "getWithMetadata"]) {
     });
   }
 }
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function readJsonBody(req) {
+  return JSON.parse(new TextDecoder().decode(req.body));
+}
+
+function readPutBody(req) {
+  const view = new DataView(
+    req.body.buffer,
+    req.body.byteOffset,
+    req.body.byteLength,
+  );
+  const headerLen = view.getUint32(0);
+  const header = JSON.parse(
+    new TextDecoder().decode(req.body.subarray(4, 4 + headerLen)),
+  );
+  const value = new TextDecoder().decode(req.body.subarray(4 + headerLen));
+  return { key: header.key, value };
+}
+
+function expectedResult(method, value, metadata = null) {
+  return method === "get" ? value : { value, metadata, cacheStatus: null };
+}
+
+function pausedReadBackend(paused, release) {
+  let stored = "old";
+  let reads = 0;
+  let delayNext = true;
+  const handler = async (req) => {
+    if (req.url.endsWith("/get") || req.url.endsWith("/get-with-metadata")) {
+      const snapshot = stored;
+      reads++;
+      if (delayNext) {
+        delayNext = false;
+        paused.resolve();
+        await release.promise;
+      }
+      return kvs1(snapshot === null ? null : bytes(snapshot));
+    }
+    if (req.url.endsWith("/put")) {
+      stored = "new";
+      return new Response(null, { status: 200 });
+    }
+    if (req.url.endsWith("/delete")) {
+      stored = null;
+      return new Response(null, { status: 200 });
+    }
+    assert.fail(`unexpected request ${req.url}`);
+  };
+  return { handler, readCount: () => reads };
+}
+
+for (const method of ["get", "getWithMetadata"]) {
+  for (const write of ["put", "delete"]) {
+    test(`${write} stops a paused ${method} read from caching the old value`, async () => {
+      const props = makeProps({
+        namespaceResourceId: `ns-paused-${method}-${write}`,
+      });
+      const paused = deferred();
+      const release = deferred();
+      const backend = pausedReadBackend(paused, release);
+      const { ns } = kv(backend.handler, props);
+      const options = { cacheTtl: 60 };
+
+      const delayed = ns[method]("k", options);
+      await paused.promise;
+      if (write === "put") await ns.put("k", "new");
+      else await ns.delete("k");
+      release.resolve();
+      assert.deepEqual(await delayed, expectedResult(method, "old"));
+
+      const expected = write === "put" ? "new" : null;
+      const beforeRead = backend.readCount();
+      assert.deepEqual(await ns[method]("k", options), expectedResult(method, expected));
+      assert.equal(backend.readCount(), beforeRead + 1);
+      if (write === "put") {
+        const beforeCached = backend.readCount();
+        assert.deepEqual(await ns[method]("k", options), expectedResult(method, expected));
+        assert.equal(backend.readCount(), beforeCached);
+      }
+      const beforeUncached = backend.readCount();
+      assert.deepEqual(await ns[method]("k"), expectedResult(method, expected));
+      assert.equal(backend.readCount(), beforeUncached + 1);
+    });
+  }
+}
+
+for (const method of ["get", "getWithMetadata"]) {
+  for (const write of ["put", "delete"]) {
+    test(`a fresh cached ${method} read is not overwritten by an older paused read after ${write}`, async () => {
+      const props = makeProps({
+        namespaceResourceId: `ns-fresh-${method}-${write}`,
+      });
+      const paused = deferred();
+      const release = deferred();
+      const backend = pausedReadBackend(paused, release);
+      const { ns } = kv(backend.handler, props);
+      const options = { cacheTtl: 60 };
+
+      const delayed = ns[method]("k", options);
+      await paused.promise;
+      if (write === "put") await ns.put("k", "new");
+      else await ns.delete("k");
+
+      const expected = write === "put" ? "new" : null;
+      assert.deepEqual(await ns[method]("k", options), expectedResult(method, expected));
+      const readCount = backend.readCount();
+      release.resolve();
+      assert.deepEqual(await delayed, expectedResult(method, "old"));
+      assert.deepEqual(await ns[method]("k", options), expectedResult(method, expected));
+      if (write === "put") assert.equal(backend.readCount(), readCount);
+    });
+  }
+}
+
+for (const method of ["get", "getWithMetadata"]) {
+  for (const write of ["put", "delete"]) {
+    test(`a write on another reader of the same scope fences a paused ${method} read (${write})`, async () => {
+      const props = makeProps({
+        namespaceResourceId: `ns-shared-${method}-${write}`,
+      });
+      const stored = new Map([
+        ["k", "old"],
+        ["other", "kept"],
+      ]);
+      const paused = deferred();
+      const release = deferred();
+      let reads = 0;
+      let delayNext = true;
+      const handler = async (req) => {
+        if (req.url.endsWith("/get") || req.url.endsWith("/get-with-metadata")) {
+          const [key] = readJsonBody(req).keys;
+          const snapshot = stored.get(key);
+          reads++;
+          if (key === "k" && delayNext) {
+            delayNext = false;
+            paused.resolve();
+            await release.promise;
+          }
+          return kvs1(snapshot === undefined ? null : bytes(snapshot));
+        }
+        if (req.url.endsWith("/put")) {
+          const { key, value } = readPutBody(req);
+          stored.set(key, value);
+          return new Response(null, { status: 200 });
+        }
+        if (req.url.endsWith("/delete")) {
+          stored.delete(readJsonBody(req).key);
+          return new Response(null, { status: 204 });
+        }
+        assert.fail(`unexpected request ${req.url}`);
+      };
+      const { ns: reader } = kv(handler, props);
+      const { ns: writer } = kv(handler, props);
+      const options = { cacheTtl: 60 };
+
+      assert.deepEqual(
+        await reader[method]("other", options),
+        expectedResult(method, "kept"),
+      );
+      const delayed = reader[method]("k", options);
+      await paused.promise;
+      if (write === "put") await writer.put("k", "new");
+      else await writer.delete("k");
+      release.resolve();
+      assert.deepEqual(await delayed, expectedResult(method, "old"));
+
+      const expected = write === "put" ? "new" : null;
+      assert.deepEqual(
+        await writer[method]("k", options),
+        expectedResult(method, expected),
+      );
+      assert.deepEqual(
+        await reader[method]("k", options),
+        expectedResult(method, expected),
+      );
+      const beforeOther = reads;
+      assert.deepEqual(
+        await reader[method]("other", options),
+        expectedResult(method, "kept"),
+      );
+      assert.equal(reads, beforeOther);
+    });
+  }
+}
+
+test("a write preserves unrelated cached keys and their expiration deadlines", async (t) => {
+  const start = Date.UTC(2030, 0, 1);
+  let now = start;
+  t.mock.method(Date, "now", () => now);
+  const props = makeProps({ namespaceResourceId: "ns-unrelated-deadline" });
+  const stored = new Map([
+    ["keep", "kept"],
+    ["target", "old"],
+  ]);
+  const reads = [];
+  const { ns } = kv((req) => {
+    if (req.url.endsWith("/get")) {
+      const [key] = readJsonBody(req).keys;
+      reads.push(key);
+      const value = stored.get(key);
+      return kvs1(value === undefined ? null : bytes(value));
+    }
+    if (req.url.endsWith("/put")) {
+      const { key, value } = readPutBody(req);
+      stored.set(key, value);
+      return new Response(null, { status: 200 });
+    }
+    assert.fail(`unexpected request ${req.url}`);
+  }, props);
+  const ttl = 30;
+  const options = { cacheTtl: ttl };
+
+  assert.equal(await ns.get("keep", options), "kept");
+  assert.equal(await ns.get("target", options), "old");
+  await ns.put("target", "new");
+  assert.equal(await ns.get("target", options), "new");
+
+  now = start + ttl * 1000 - 1;
+  const beforeUnrelated = reads.length;
+  assert.equal(await ns.get("keep", options), "kept");
+  assert.equal(reads.length, beforeUnrelated);
+  now = start + ttl * 1000;
+  assert.equal(await ns.get("keep", options), "kept");
+  assert.equal(reads.length, beforeUnrelated + 1);
+});
+
+test("write invalidation preserves a cached key that ends with the target key", async () => {
+  const props = makeProps({ namespaceResourceId: "ns-separator-key" });
+  let reads = 0;
+  const { ns } = kv((req) => {
+    if (req.url.endsWith("/get")) {
+      reads++;
+      return kvs1(bytes("value"));
+    }
+    if (req.url.endsWith("/put")) return new Response(null, { status: 200 });
+    assert.fail(`unexpected request ${req.url}`);
+  }, props);
+  const key = "a\u0001b";
+  assert.equal(await ns.get(key, { cacheTtl: 60 }), "value");
+  assert.equal(reads, 1);
+  await ns.put("b", "other");
+  assert.equal(await ns.get(key, { cacheTtl: 60 }), "value");
+  assert.equal(reads, 1);
+});
+
+for (const method of ["get", "getWithMetadata"]) {
+  for (const write of ["put", "delete"]) {
+    test(`failed ${write} does not fence a paused ${method} read`, async () => {
+      const props = makeProps({
+        namespaceResourceId: `ns-failed-${method}-${write}`,
+      });
+      const paused = deferred();
+      const release = deferred();
+      const backend = pausedReadBackend(paused, release);
+      const { ns } = kv(async (req, index) => {
+        if (
+          req.url.endsWith("/put") ||
+          req.url.endsWith("/delete")
+        ) {
+          return new Response("oops", { status: 500 });
+        }
+        return backend.handler(req, index);
+      }, props);
+      const options = { cacheTtl: 60 };
+
+      const delayed = ns[method]("k", options);
+      await paused.promise;
+      await assertBindingError(
+        write === "put" ? ns.put("k", "new") : ns.delete("k"),
+        "BINDING_PROTOCOL_ERROR",
+      );
+      release.resolve();
+      assert.deepEqual(await delayed, expectedResult(method, "old"));
+      const beforeRead = backend.readCount();
+      assert.deepEqual(
+        await ns[method]("k", options),
+        expectedResult(method, "old"),
+      );
+      assert.equal(backend.readCount(), beforeRead);
+    });
+  }
+}
