@@ -3,7 +3,9 @@
 //! placement-generation handover, store errors mapped to loss, and the
 //! CronRunner cross-cell schedule/move behavior.
 
-use cell_controller::cron::{CronInvoker, CronRunner, CronTrigger, MemoryTriggerLog};
+use cell_controller::cron::{
+    CronInvoker, CronRunner, CronTrigger, MemoryTriggerLog, SCOPED_LEASE_CONCURRENCY,
+};
 use cell_controller::lease::{LeaseError, LeaseOutcome, LeaseScope, LeaseStore};
 use cell_controller::lease_objstore::ObjstoreLeaseStore;
 use chrono::{DateTime, Duration, Utc};
@@ -14,13 +16,16 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 #[derive(Default)]
 struct FakeS3State {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     fail_get: bool,
     fail_put: bool,
+    response_delay: StdDuration,
+    in_flight: usize,
+    max_in_flight: usize,
 }
 
 type FakeState = Arc<Mutex<FakeS3State>>;
@@ -79,8 +84,9 @@ fn respond(stream: &mut std::net::TcpStream, status: &str, etag: Option<&str>, b
         out.push_str(&format!("etag: \"{etag}\"\r\n"));
     }
     out.push_str("\r\n");
-    stream.write_all(out.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(body);
+    stream.write_all(&bytes).unwrap();
     stream.flush().unwrap();
 }
 
@@ -106,6 +112,8 @@ fn serve_fake(state: FakeState) -> String {
                     .to_string();
                 let response = {
                     let mut guard = state.lock().unwrap();
+                    guard.in_flight += 1;
+                    guard.max_in_flight = guard.max_in_flight.max(guard.in_flight);
                     match method.as_str() {
                         "GET" => {
                             if guard.fail_get {
@@ -154,6 +162,11 @@ fn serve_fake(state: FakeState) -> String {
                         _ => ("405 Method Not Allowed", None, Vec::new()),
                     }
                 };
+                let delay = state.lock().unwrap().response_delay;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                state.lock().unwrap().in_flight -= 1;
                 respond(&mut stream, response.0, response.1.as_deref(), &response.2);
             });
         }
@@ -425,6 +438,18 @@ fn desired_with_cron(generation: u64) -> ComputeDesired {
 }
 
 fn assignments() -> BTreeMap<String, cell_controller::assign::PodAssignment> {
+    assignments_for_workers(1)
+}
+
+fn assignments_for_workers(
+    total: usize,
+) -> BTreeMap<String, cell_controller::assign::PodAssignment> {
+    let workers = (1..=total)
+        .map(|index| cell_controller::assign::AssignedWorker {
+            tenant_id: "team-a".into(),
+            worker_id: format!("w{index}"),
+        })
+        .collect();
     [(
         "pod-0".to_string(),
         cell_controller::assign::PodAssignment {
@@ -433,14 +458,69 @@ fn assignments() -> BTreeMap<String, cell_controller::assign::PodAssignment> {
             payload_digest: "d".repeat(64),
             envelope_digest: "e".repeat(64),
             generated_at: String::new(),
-            workers: vec![cell_controller::assign::AssignedWorker {
-                tenant_id: "team-a".into(),
-                worker_id: "w1".into(),
-            }],
+            workers,
         },
     )]
     .into_iter()
     .collect()
+}
+
+fn desired_with_extra_workers(
+    generation: u64,
+    extra_workers: usize,
+    schedules_per_worker: usize,
+) -> ComputeDesired {
+    let mut workers = vec![serde_json::json!({
+        "workerId": "w1",
+        "placementGeneration": generation,
+        "name": "w1",
+        "activeVersion": {
+            "versionId": "of_v1",
+            "artifactDigest": "a".repeat(64),
+            "compatibilityDate": "2024-01-01",
+            "compatibilityFlags": []
+        },
+        "bindings": [],
+        "crons": [{"scheduleId": "c1", "expression": "* * * * *"}],
+        "quotas": {"cpuMs": 10, "memoryMb": 32, "outboundConnections": 4, "subrequests": 10},
+        "routes": []
+    })];
+    for worker_index in 2..(extra_workers + 2) {
+        let crons: Vec<_> = (1..=schedules_per_worker)
+            .map(|schedule_index| {
+                serde_json::json!({
+                    "scheduleId": format!("c{schedule_index}"),
+                    "expression": "0 0 1 1 *"
+                })
+            })
+            .collect();
+        let worker_id = format!("w{worker_index}");
+        workers.push(serde_json::json!({
+            "workerId": worker_id,
+            "placementGeneration": generation,
+            "name": worker_id,
+            "activeVersion": {
+                "versionId": "of_v1",
+                "artifactDigest": "a".repeat(64),
+                "compatibilityDate": "2024-01-01",
+                "compatibilityFlags": []
+            },
+            "bindings": [],
+            "crons": crons,
+            "quotas": {"cpuMs": 10, "memoryMb": 32, "outboundConnections": 4, "subrequests": 10},
+            "routes": []
+        }));
+    }
+    serde_json::from_value(serde_json::json!({
+        "schemaVersion": 1,
+        "cellId": "cell-1",
+        "revision": 4,
+        "tenants": [{
+            "tenantId": "team-a",
+            "workers": workers
+        }]
+    }))
+    .unwrap()
 }
 
 struct CountingInvoker(Arc<Mutex<Vec<(String, CronTrigger)>>>);
@@ -560,4 +640,131 @@ async fn after_worker_move_old_cell_stops_within_one_renewal_interval() {
         .await;
     assert!(old_later.fired.is_empty());
     assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn slow_store_scoped_tick_dispatches_due_trigger_within_deadline() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    state.lock().unwrap().response_delay = StdDuration::from_millis(50);
+    let endpoint = serve_fake(state.clone());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut cell = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-a"),
+        "replica-a",
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    let expires = at(3600);
+    // Establish ownership on the minute before the due tick.
+    let warm = cell
+        .tick(
+            Some(&desired_with_cron(1)),
+            Some(expires),
+            &assignments(),
+            at(60),
+        )
+        .await;
+    assert!(warm.post_takeover_blackout && warm.fired.is_empty());
+
+    // 16 assigned workers with 30 schedules each; none match 00:02,
+    // leaving w1's every-minute schedule as the only due trigger.
+    let desired = desired_with_extra_workers(1, 16, 30);
+    let assigns = assignments_for_workers(17);
+    let started = Instant::now();
+    let outcome = cell
+        .tick(Some(&desired), Some(expires), &assigns, at(120))
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(outcome.fired.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.fired[0].worker_id, "w1");
+    assert_eq!(outcome.fired[0].schedule_id, "c1");
+    assert_eq!(outcome.fired[0].scheduled_time, "2026-11-08T00:02:00Z");
+    assert_eq!(outcome.skipped_deadline, 0, "{outcome:?}");
+    assert!(
+        elapsed < StdDuration::from_secs(30),
+        "scoped tick took {elapsed:?}"
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.objects.len(), 481);
+        assert!(
+            guard.max_in_flight > 1,
+            "lease claims must run concurrently"
+        );
+        assert!(
+            guard.max_in_flight <= SCOPED_LEASE_CONCURRENCY,
+            "in-flight claims {} exceeded bound {SCOPED_LEASE_CONCURRENCY}",
+            guard.max_in_flight
+        );
+    }
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn slow_store_scoped_failover_does_not_duplicate_due_trigger() {
+    let state: FakeState = Arc::new(Mutex::new(FakeS3State::default()));
+    state.lock().unwrap().response_delay = StdDuration::from_millis(50);
+    let endpoint = serve_fake(state);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let expires = at(3600);
+    let assigns = assignments_for_workers(9);
+    let old_desired = desired_with_extra_workers(1, 8, 8);
+    let new_desired = desired_with_extra_workers(2, 8, 8);
+    let mut old_cell = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-old"),
+        "replica-0",
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    let mut new_cell = CronRunner::new(
+        ObjstoreLeaseStore::new(s3_store(&endpoint), "cell-new"),
+        "replica-0",
+        Duration::seconds(300),
+        Box::new(MemoryTriggerLog::default()),
+        Box::new(CountingInvoker(sent.clone())),
+    );
+    // Old cell takes ownership on its takeover minute.
+    let warm = old_cell
+        .tick(Some(&old_desired), Some(expires), &assigns, at(60))
+        .await;
+    assert!(warm.post_takeover_blackout && warm.fired.is_empty());
+
+    // Worker moves to the new cell: generation 2 takes over every schedule.
+    let takeover = new_cell
+        .tick(Some(&new_desired), Some(expires), &assigns, at(120))
+        .await;
+    assert!(takeover.post_takeover_blackout && takeover.fired.is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 0);
+
+    // The stale cell observes the newer generation and loses every claim.
+    let stale = old_cell
+        .tick(Some(&old_desired), Some(expires), &assigns, at(120))
+        .await;
+    assert!(stale.not_leader && stale.fired.is_empty());
+    assert_eq!(sent.lock().unwrap().len(), 0);
+
+    // The new holder fires the due schedule once on the next minute.
+    let started = Instant::now();
+    let fired = new_cell
+        .tick(Some(&new_desired), Some(expires), &assigns, at(180))
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(fired.fired.len(), 1, "{fired:?}");
+    assert_eq!(fired.skipped_deadline, 0, "{fired:?}");
+    assert!(
+        elapsed < StdDuration::from_secs(20),
+        "scoped failover tick took {elapsed:?}"
+    );
+    let old_after = old_cell
+        .tick(Some(&old_desired), Some(expires), &assigns, at(180))
+        .await;
+    assert!(old_after.not_leader && old_after.fired.is_empty());
+
+    let delivered = sent.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].1.worker_id, "w1");
+    assert_eq!(delivered[0].1.schedule_id, "c1");
+    assert_eq!(delivered[0].1.scheduled_time, "2026-11-08T00:03:00Z");
 }

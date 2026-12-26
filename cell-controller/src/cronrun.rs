@@ -329,6 +329,7 @@ impl CronRunExecutor {
         // nothing. The op is not journaled or acked — the leader (now or
         // after handoff) owns execution. Validation above is side-effect
         // free, so doing it before renewal is safe.
+        self.lease.sweep_expired(now);
         let claim = match self
             .lease
             .claim_scoped(&scope, &self.holder, self.ttl, now)

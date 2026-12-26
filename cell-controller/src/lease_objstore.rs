@@ -128,12 +128,6 @@ impl ObjstoreLeaseStore {
         let effective = self.effective_holder(holder);
         let now_ms = now.timestamp_millis();
         let until_ms = (now + ttl).timestamp_millis();
-        // Drop local claims whose hold already expired so removed schedules
-        // do not accumulate in memory for the lifetime of the process.
-        self.last
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, claim| now < claim.until);
         let current = match self.store.get(key).await {
             Ok(current) => current,
             Err(error) => {
@@ -295,6 +289,15 @@ impl LeaseStore for ObjstoreLeaseStore {
             .get(&key)
             .is_some_and(|current| current == claim && now < current.until)
     }
+
+    fn sweep_expired(&self, now: DateTime<Utc>) {
+        // Whole-map cleanup runs once per tick or manual run, never from
+        // the per-schedule claim path.
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, claim| now < claim.until);
+    }
 }
 
 #[cfg(test)]
@@ -399,5 +402,52 @@ mod tests {
                 .unwrap(),
             LeaseOutcome::Lost
         );
+    }
+
+    #[tokio::test]
+    async fn expired_local_claims_are_swept_outside_the_claim_path() {
+        let shared = Arc::new(of_objstore::MemoryStore::new());
+        let store = ObjstoreLeaseStore::new(shared, "cell-a");
+        let s1 = LeaseScope {
+            tenant_id: "team-a".into(),
+            worker_id: "w1".into(),
+            schedule_id: "c1".into(),
+            generation: 1,
+        };
+        let s2 = LeaseScope {
+            schedule_id: "c2".into(),
+            ..s1.clone()
+        };
+        let s3 = LeaseScope {
+            schedule_id: "c3".into(),
+            ..s1.clone()
+        };
+        let now = DateTime::parse_from_rfc3339("2026-11-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ttl = Duration::seconds(15);
+        for scope in [&s1, &s2] {
+            assert!(matches!(
+                store
+                    .claim_scoped(scope, "replica-0", ttl, now)
+                    .await
+                    .unwrap(),
+                LeaseOutcome::Held(_)
+            ));
+        }
+        // A later claim must not scan the whole local map; expiry cleanup
+        // happens in the explicit sweep.
+        assert!(matches!(
+            store
+                .claim_scoped(&s3, "replica-0", ttl, now + Duration::seconds(20))
+                .await
+                .unwrap(),
+            LeaseOutcome::Held(_)
+        ));
+        assert_eq!(store.last.lock().unwrap().len(), 3);
+        store.sweep_expired(now + Duration::seconds(20));
+        let remaining = store.last.lock().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.keys().all(|key| key.contains("c3")));
     }
 }
