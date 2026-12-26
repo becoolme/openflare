@@ -1,6 +1,6 @@
 //! Resolve managed bucket incarnations through the cell-authenticated plane.
 //! Ordinary buckets keep using the configured cell backend without a network lookup.
-use super::s3::{S3Config, SecretString, SsecUploadKeys};
+use super::s3::{MetadataLimiter, S3Config, SecretString, SsecUploadKeys};
 use super::*;
 use crate::context::BindingResource;
 use crate::egress_guard::PublicOnlyResolver;
@@ -42,6 +42,8 @@ pub struct MountedR2 {
     /// mounted client so replacing or dropping a cached client never
     /// loses a key (partitioned and capped per bucket owner).
     upload_keys: Arc<SsecUploadKeys>,
+    /// Metadata HEAD limiter shared by every mounted S3 client.
+    metadata_limiter: Arc<MetadataLimiter>,
     /// Single-part object cap for mounted buckets — the provider's
     /// configured R2 cap, never larger.
     max_object_bytes: u64,
@@ -294,6 +296,7 @@ impl MountedR2 {
                 .expect("HTTP client"),
             clients: Mutex::default(),
             upload_keys: Arc::default(),
+            metadata_limiter: Arc::default(),
             max_object_bytes: DEFAULT_MOUNT_MAX_OBJECT_BYTES,
             resolver: Arc::new(PublicOnlyResolver::system()),
             refresh_ttl: MOUNT_REFRESH_TTL,
@@ -304,6 +307,13 @@ impl MountedR2 {
     /// object size (bodies are buffered in memory up to this size).
     pub fn with_max_object_bytes(mut self, max_object_bytes: u64) -> Self {
         self.max_object_bytes = max_object_bytes;
+        self
+    }
+
+    /// Share one metadata HEAD limiter across the default provider and
+    /// mounted bucket clients.
+    pub fn with_metadata_limiter(mut self, limiter: Arc<MetadataLimiter>) -> Self {
+        self.metadata_limiter = limiter;
         self
     }
 
@@ -514,7 +524,8 @@ impl MountedR2 {
                 return Err(unavailable());
             }
         }
-        .with_upload_keys(self.upload_keys.clone());
+        .with_upload_keys(self.upload_keys.clone())
+        .with_metadata_limiter(self.metadata_limiter.clone());
         let provider = Arc::new(provider);
         // Probe ids are single-use and carry candidate credentials.
         if !probe {
