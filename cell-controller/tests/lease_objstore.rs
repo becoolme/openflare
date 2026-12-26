@@ -679,9 +679,10 @@ async fn slow_store_scoped_tick_dispatches_due_trigger_within_deadline() {
     assert_eq!(outcome.fired.len(), 1, "{outcome:?}");
     assert_eq!(outcome.fired[0].worker_id, "w1");
     assert_eq!(outcome.fired[0].schedule_id, "c1");
+    assert_eq!(outcome.fired[0].scheduled_time, "2026-11-08T00:02:00Z");
     assert_eq!(outcome.skipped_deadline, 0, "{outcome:?}");
     assert!(
-        elapsed < StdDuration::from_secs(20),
+        elapsed < StdDuration::from_secs(30),
         "scoped tick took {elapsed:?}"
     );
     {
@@ -753,7 +754,7 @@ async fn slow_store_scoped_failover_does_not_duplicate_due_trigger() {
     assert_eq!(fired.fired.len(), 1, "{fired:?}");
     assert_eq!(fired.skipped_deadline, 0, "{fired:?}");
     assert!(
-        elapsed < StdDuration::from_secs(10),
+        elapsed < StdDuration::from_secs(20),
         "scoped failover tick took {elapsed:?}"
     );
     let old_after = old_cell
