@@ -272,6 +272,86 @@ async fn sweep_retires_expired_staged_outbox_without_forwarding() {
 }
 
 #[tokio::test]
+async fn expired_staged_message_id_is_reusable_without_inheriting_outbox() {
+    let tmp = TempDir::new().unwrap();
+    let (reg, be) = backend(&tmp);
+    let be = be.with_op_budget_ms(100);
+    let source = qid("r");
+    let target = qid("t");
+
+    let explicit = |body: &[u8]| IncomingMsg {
+        id: Some("reuse-me".into()),
+        body: body.to_vec(),
+        content_type: "text".into(),
+        delay_secs: 0,
+        timestamp_ms: None,
+    };
+    be.send(&source, &[explicit(b"old-body")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &source,
+        "http-config",
+        json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        &source,
+        "http-pull",
+        json!({"requestId":"first","visibility_timeout_ms":1}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let target_file =
+        derive_db_file(&queue_root_for(&tmp.path().join("dbs")), target.as_str()).unwrap();
+    let locked = rusqlite::Connection::open(target_file).unwrap();
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    be.http_operation(&source, "http-pull", json!({"requestId":"stage"}), NOW + 1)
+        .await
+        .unwrap();
+    locked.execute_batch("ROLLBACK").unwrap();
+    drop(locked);
+    drop(be);
+    drop(reg);
+
+    let (_, be) = backend(&tmp);
+    let after_expiry = NOW + MESSAGE_RETENTION_DEFAULT_MS + 1;
+    assert_eq!(
+        be.metrics(&source, after_expiry)
+            .await
+            .unwrap()
+            .backlog_count,
+        0
+    );
+    let sent = be
+        .send(&source, &[explicit(b"new-body")], after_expiry + 1)
+        .await
+        .unwrap();
+    assert_eq!(sent.inserted, 1);
+    let pull = be
+        .http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"reuse","visibility_timeout_ms":1000}),
+            after_expiry + 1,
+        )
+        .await
+        .unwrap();
+    let messages = pull["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], "reuse-me");
+    assert_eq!(messages[0]["body"], hex::encode(b"new-body"));
+    assert_eq!(messages[0]["attempts"], 1);
+    assert_eq!(
+        row_count(&source_file(&tmp, &source), "_of_q_http_outbox"),
+        0
+    );
+}
+
+#[tokio::test]
 async fn legacy_orphan_http_outbox_rows_are_recovered_in_bounded_batches() {
     let tmp = TempDir::new().unwrap();
     let source = qid("o");
