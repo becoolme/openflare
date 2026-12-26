@@ -318,6 +318,7 @@ impl S3R2Provider {
             expected_uploaded: expected.map(|(_, uploaded)| uploaded),
             metadata: None,
         };
+        let _guard = self.completion_markers.lock().await;
         self.gc_completion_markers(ctx).await;
         let _ = self
             .write_completion_marker(ctx, &marker, ctx.remaining())
@@ -360,14 +361,18 @@ impl S3R2Provider {
             expected_uploaded: Some(metadata.uploaded),
             metadata: Some(metadata.clone()),
         };
+        let _guard = self.completion_markers.lock().await;
         let _ = self
             .write_completion_marker(ctx, &marker, ctx.remaining())
             .await;
     }
 
-    pub(super) async fn clear_completion_marker(&self, ctx: &BindingContext, upload_id: &str) {
+    pub(super) fn forget_completion_session(&self, ctx: &BindingContext, upload_id: &str) {
         let (tenant, bucket) = Self::upload_scope(ctx);
         self.sessions.forget(tenant, bucket, upload_id);
+    }
+
+    pub(super) async fn clear_completion_marker(&self, ctx: &BindingContext, upload_id: &str) {
         self.delete_completion_marker(ctx, upload_id, ctx.remaining())
             .await;
     }
@@ -440,6 +445,7 @@ impl S3R2Provider {
                 Ok(Some(metadata.completed_multipart()))
             }
             Ok(None) => {
+                self.forget_completion_session(ctx, upload_id);
                 self.clear_completion_marker(ctx, upload_id).await;
                 Err(ProviderError::R2MultipartInvalid)
             }

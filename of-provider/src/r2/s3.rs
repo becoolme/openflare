@@ -141,6 +141,7 @@ pub struct S3R2Provider {
     /// objects under S3 are the source of truth across restarts).
     completions: Mutex<CompletionLedger>,
     sessions: completion::UploadSessions,
+    completion_markers: tokio::sync::Mutex<()>,
 }
 
 #[cfg(test)]
@@ -213,6 +214,7 @@ impl S3R2Provider {
             upload_keys: Arc::default(),
             completions: Mutex::new(CompletionLedger::default()),
             sessions: completion::UploadSessions::default(),
+            completion_markers: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1779,6 +1781,7 @@ impl R2Provider for S3R2Provider {
         let response = self.send(req, ctx.remaining()).await?;
         if response.status().as_u16() == 204 {
             self.forget_upload_key(ctx, upload_id);
+            self.forget_completion_session(ctx, upload_id);
             self.clear_completion_marker(ctx, upload_id).await;
             return Ok(());
         }
