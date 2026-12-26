@@ -239,6 +239,9 @@ fn delete_unlink_does_not_split_concurrent_waiter() {
 fn delete_missing_object_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let store = FsStore::new(dir.path().to_path_buf()).unwrap();
+    let stale_lock = dir.path().join("missing/object.lock");
+    std::fs::create_dir_all(stale_lock.parent().unwrap()).unwrap();
+    std::fs::write(&stale_lock, b"").unwrap();
     block(store.delete("missing/object")).unwrap();
     assert!(block(store.get("missing/object")).unwrap().is_none());
     assert!(
@@ -247,4 +250,8 @@ fn delete_missing_object_is_idempotent() {
     );
     block(store.delete("missing/object")).unwrap();
     assert!(block(store.get("missing/object")).unwrap().is_none());
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "repeated missing-key delete must stay clean"
+    );
 }

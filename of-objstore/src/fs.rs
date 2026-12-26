@@ -207,7 +207,8 @@ impl FsStore {
         }
     }
 
-    /// Sleep before retrying a lock-path race inside the acquisition deadline.
+    /// Sleep before retrying a lock-path or directory race inside the
+    /// acquisition deadline.
     fn lock_retry_wait(
         deadline: Instant,
         poll: &mut Duration,
@@ -218,7 +219,7 @@ impl FsStore {
             return Err(StoreError::unavailable(
                 true,
                 format!(
-                    "flock timeout after {} ms ({reason})",
+                    "lock acquire timeout after {} ms ({reason})",
                     LOCK_ACQUIRE_TIMEOUT.as_millis()
                 ),
             ));
