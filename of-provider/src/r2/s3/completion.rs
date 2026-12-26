@@ -318,8 +318,12 @@ impl S3R2Provider {
             expected_uploaded: expected.map(|(_, uploaded)| uploaded),
             metadata: None,
         };
-        let _guard = self.completion_markers.lock().await;
-        self.gc_completion_markers(ctx).await;
+        // GC is opportunistic: the lock is provider-wide (shared by every
+        // tenant), so a slow LIST for one scope must not stall other
+        // completes or consume their request budget before Complete.
+        if let Ok(_gc) = self.completion_markers.try_lock() {
+            self.gc_completion_markers(ctx).await;
+        }
         let _ = self
             .write_completion_marker(ctx, &marker, ctx.remaining())
             .await;
@@ -361,7 +365,6 @@ impl S3R2Provider {
             expected_uploaded: Some(metadata.uploaded),
             metadata: Some(metadata.clone()),
         };
-        let _guard = self.completion_markers.lock().await;
         let _ = self
             .write_completion_marker(ctx, &marker, ctx.remaining())
             .await;

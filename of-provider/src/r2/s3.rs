@@ -141,6 +141,9 @@ pub struct S3R2Provider {
     /// objects under S3 are the source of truth across restarts).
     completions: Mutex<CompletionLedger>,
     sessions: completion::UploadSessions,
+    /// Admits one completion-marker GC pass at a time. It is shared by
+    /// every tenant of this provider, so callers only `try_lock` it and
+    /// skip GC when busy; marker reads and writes never wait on it.
     completion_markers: tokio::sync::Mutex<()>,
 }
 
