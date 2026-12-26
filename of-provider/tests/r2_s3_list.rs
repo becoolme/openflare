@@ -904,7 +904,7 @@ async fn full_page_list_resolves_metadata_concurrently_within_the_deadline() {
     let c = ctx();
     let started = Instant::now();
 
-    let page = tokio::time::timeout(c.remaining(), p.list(&c, "", None, None, 1000))
+    let page = tokio::time::timeout(c.remaining(), p.list(&c, "", None, None, false, 1000))
         .await
         .expect("a full page must meet the shared operation deadline")
         .expect("valid list response");
@@ -940,7 +940,10 @@ async fn small_page_preserves_order_delimiters_and_skips_vanished_objects() {
     state.lock_missing(&["b"]);
     let p = provider(addr);
 
-    let page = p.list(&ctx(), "", Some("/"), None, 10).await.unwrap();
+    let page = p
+        .list(&ctx(), "", Some("/"), None, false, 10)
+        .await
+        .unwrap();
 
     let got: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
     assert_eq!(got, vec!["c"], "vanished object must be skipped");
@@ -971,9 +974,9 @@ async fn concurrent_list_callers_respect_tenant_and_global_metadata_limits() {
     let c2 = ctx_for(OTHER_TENANT, 30_000);
 
     let (a, b, c) = tokio::join!(
-        p.list(&c1, "", None, None, 16),
-        p.list(&c1, "", None, None, 16),
-        p.list(&c2, "", None, None, 16),
+        p.list(&c1, "", None, None, false, 16),
+        p.list(&c1, "", None, None, false, 16),
+        p.list(&c2, "", None, None, false, 16),
     );
 
     for page in [
@@ -1011,7 +1014,7 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
     let started = Instant::now();
 
     let err = p
-        .list(&short, "", None, None, 200)
+        .list(&short, "", None, None, false, 200)
         .await
         .expect_err("expired list must fail");
     match err {
@@ -1038,10 +1041,13 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
     state.delay_ms.store(5, Ordering::SeqCst);
     state.head_peak.store(0, Ordering::SeqCst);
     let fresh = ctx_for(TENANT, 30_000);
-    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&fresh, "", None, None, 100))
-        .await
-        .expect("metadata capacity was not released after expiry")
-        .expect("fresh list response");
+    let page = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.list(&fresh, "", None, None, false, 100),
+    )
+    .await
+    .expect("metadata capacity was not released after expiry")
+    .expect("fresh list response");
     assert_eq!(page.objects.len(), 100);
     assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
 }
@@ -1053,8 +1059,11 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
     let p = provider(addr);
     let c = ctx_for(TENANT, 30_000);
 
-    let cancelled =
-        tokio::time::timeout(Duration::from_millis(80), p.list(&c, "", None, None, 200)).await;
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(80),
+        p.list(&c, "", None, None, false, 200),
+    )
+    .await;
     assert!(cancelled.is_err(), "list must still be in flight");
     let at_cancel = state.head_requests.load(Ordering::SeqCst);
     assert!(
@@ -1072,10 +1081,13 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
 
     state.delay_ms.store(5, Ordering::SeqCst);
     state.head_peak.store(0, Ordering::SeqCst);
-    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&ctx(), "", None, None, 64))
-        .await
-        .expect("metadata capacity was not released after cancellation")
-        .expect("fresh list response");
+    let page = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.list(&ctx(), "", None, None, false, 64),
+    )
+    .await
+    .expect("metadata capacity was not released after cancellation")
+    .expect("fresh list response");
     assert_eq!(page.objects.len(), 64);
     assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
 }
@@ -1088,7 +1100,7 @@ async fn metadata_error_fails_the_page_and_cancels_remaining_heads() {
     let p = provider(addr);
 
     let err = p
-        .list(&ctx(), "", None, None, 100)
+        .list(&ctx(), "", None, None, false, 100)
         .await
         .expect_err("a rejected metadata HEAD must fail the page");
     assert!(matches!(err, ProviderError::R2ProviderAuth(_)));
