@@ -202,8 +202,8 @@ impl SqliteQueueBackend {
     /// Persist the queue's retention policy at the caller's queue clock. The
     /// update is one ordinary internal transaction, so it survives restart and
     /// carries the same fencing/persistence guarantees as every other queue
-    /// mutation. The clock also fixes the old policy's expiration boundary
-    /// before the new policy can move it backwards.
+    /// mutation. The clock also fixes the expiration boundary in effect
+    /// before and immediately after the policy change.
     pub async fn configure_message_retention(
         &self,
         queue: &QueueId,
@@ -235,16 +235,19 @@ impl SqliteQueueBackend {
             ensure_queue_db(tx)?;
             enforce_owner(tx, owner.as_deref())?;
             // Replacing the policy is the last moment an expiration boundary
-            // under the old policy can be captured. Malformed policy metadata
-            // has no meaningful cutoff; a valid update is its documented
-            // recovery path, so only a readable old policy advances the boundary.
+            // under the old policy can be captured. A reduction also makes
+            // the new policy's later cutoff effective immediately, so retain
+            // the newer of the two. Malformed policy metadata has no meaningful
+            // old cutoff; a valid update is its documented recovery path.
+            let mut boundary = retention_cutoff_for(now_ms, retention_ms);
             match message_retention_ms_of(tx) {
                 Ok(old_retention) => {
-                    remember_expiration_boundary(tx, retention_cutoff_for(now_ms, old_retention))?
+                    boundary = boundary.max(retention_cutoff_for(now_ms, old_retention));
                 }
                 Err(EngineError::Message(_)) => {}
                 Err(error) => return Err(error),
             }
+            remember_expiration_boundary(tx, boundary)?;
             tx.execute(
                 "INSERT OR REPLACE INTO _of_q_meta(k,v) VALUES('message_retention_ms',?1)",
                 params![retention_ms.to_string()],

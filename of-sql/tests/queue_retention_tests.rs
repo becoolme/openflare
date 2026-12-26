@@ -185,6 +185,40 @@ async fn reducing_retention_hides_newly_expired_rows_immediately() {
     assert_eq!(be.metrics(&q, day_five).await.unwrap().backlog_count, 0);
 }
 
+#[tokio::test]
+async fn reducing_then_increasing_retention_does_not_revive_expired_rows() {
+    let tmp = TempDir::new().unwrap();
+    let be = backend(&tmp);
+    let q = qid("v");
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
+        .await
+        .unwrap();
+    be.send(&q, &[msg("expired-by-reduction")], NOW)
+        .await
+        .unwrap();
+
+    let reduced_at = NOW + 5 * DAY_MS;
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, reduced_at)
+        .await
+        .unwrap();
+    assert_eq!(be.backlog(&q, reduced_at).await.unwrap(), 0);
+
+    let extended_at = reduced_at + 1;
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, extended_at)
+        .await
+        .unwrap();
+    assert_eq!(be.backlog(&q, extended_at).await.unwrap(), 0);
+    assert_eq!(be.metrics(&q, extended_at).await.unwrap().backlog_count, 0);
+    let claimed = be
+        .claim(&q, "test", 300_000, 10, None, 60_000, extended_at)
+        .await
+        .unwrap();
+    assert!(
+        claimed.messages.is_empty(),
+        "a row expired by the intermediate shorter policy must stay expired"
+    );
+}
+
 async fn send_numbered(
     be: &SqliteQueueBackend,
     q: &QueueId,

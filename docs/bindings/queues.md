@@ -102,11 +102,12 @@ standalone `of serve` loop (1 s cadence).
   reducing retention hides newly expired rows immediately and a larger
   expired backlog is never visible or delivered. Cleanup operations that
   remove expired rows, and every retention reconfiguration at its processing
-  time, persist the expiration boundary already in effect. Rows at or before
-  the boundary stay expired even if retention is later increased; the bounded
-  purge may still need later operations to remove their bodies, but the
-  boundary is restart-safe and does not depend on which rows the purge
-  happened to visit. There is no independent queue-storage sweeper.
+  time, persist the newest expiration boundary in effect before or
+  immediately after the change. Rows at or before the boundary stay expired
+  even if retention is later increased; the bounded purge may still need
+  later operations to remove their bodies, but the boundary is restart-safe
+  and does not depend on which rows the purge happened to visit. There is no
+  independent queue-storage sweeper.
 - Cloudflare does not have a universal four-day maximum. Cloudflare's
   default is four days, paid plans can configure 60 seconds through 14
   days, and free-plan queues are fixed at 24 hours. OpenFlare's runtime
