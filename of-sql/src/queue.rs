@@ -1150,6 +1150,8 @@ impl SqliteQueueBackend {
         let ctx = self.ctx(&engine);
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
+            advance_counters(tx, now)?;
+            purge_expired(tx, now)?;
             let enabled: bool = tx.query_row(
                 "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'", [], |row| row.get(0)
             ).unwrap_or(false);
@@ -1187,8 +1189,9 @@ impl SqliteQueueBackend {
                 return Ok(Vec::new());
             }
             let mut st = tx.prepare("SELECT o.message_id,o.target,m.body,m.content_type,COALESCE(m.client_ts,m.created_at) \
-                    FROM _of_q_http_outbox o JOIN _of_q_messages m ON m.id=o.message_id LIMIT 100")?;
-            let rows = st.query_map([], |row| Ok((
+                    FROM _of_q_http_outbox o JOIN _of_q_messages m ON m.id=o.message_id \
+                    WHERE m.created_at>?1 ORDER BY m.created_at,m.id LIMIT 100")?;
+            let rows = st.query_map(params![retention_cutoff(tx, now)?], |row| Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
@@ -1407,9 +1410,16 @@ fn http_transaction(
             if let Some(target) = target {
                 QueueId::parse(target).map_err(|e| EngineError::Message(e.to_string()))?;
             }
-            // Refuse a target change until already staged transfers finish.
-            let pending: i64 =
-                tx.query_row("SELECT COUNT(*) FROM _of_q_http_outbox", [], |r| r.get(0))?;
+            // Refuse a target change until live staged transfers finish.
+            // Expired source messages and orphan outbox rows are not
+            // deliverable transfers and must not block configuration.
+            let cutoff = retention_cutoff(tx, now)?;
+            let pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_outbox o \
+                 JOIN _of_q_messages m ON m.id=o.message_id WHERE m.created_at>?1",
+                params![cutoff],
+                |r| r.get(0),
+            )?;
             if pending > 0 {
                 return Err(EngineError::Message(
                     "dead-letter transfers pending; pull again before changing configuration"
@@ -1925,24 +1935,26 @@ fn queue_table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<bool
 }
 
 /// Read-only gate for the DLQ sweeper: true only when the write path has
-/// real work -- a staged outbox row whose message is still present (it must
-/// drain even if HTTP pull was disabled after staging), or HTTP pull enabled
-/// with a DLQ target and at least one exhausted message whose lease is
-/// free/expired (the exact predicate the staging insert uses). Missing
-/// tables mean the schema was never initialized, so there is nothing to do.
-/// Anything else must not pay a durable commit on every sweep tick.
+/// real work -- any staged outbox row (live transfers must drain even if
+/// HTTP pull was disabled after staging, while stale/orphan rows need
+/// retention cleanup), or HTTP pull enabled with a DLQ target and at least
+/// one exhausted message whose lease is free/expired (the exact predicate
+/// the staging insert uses). Missing tables mean the schema was never
+/// initialized, so there is nothing to do. Anything else must not pay a
+/// durable commit on every sweep tick.
 fn http_dlq_sweep_needed_of(
     tx: &rusqlite::Transaction<'_>,
     now_ms: i64,
 ) -> Result<bool, EngineError> {
-    if queue_table_exists(tx, "_of_q_http_outbox")? && queue_table_exists(tx, "_of_q_messages")? {
+    // Any outbox row is real work for the write path: either a live staged
+    // transfer to forward, or a stale/orphan row that retention cleanup must
+    // retire. Keeping the old live-message join here would let orphan rows
+    // left by older builds persist forever when no other operation runs.
+    if queue_table_exists(tx, "_of_q_http_outbox")? {
         let pending: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM _of_q_http_outbox o \
-                 JOIN _of_q_messages m ON m.id=o.message_id)",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT EXISTS(SELECT 1 FROM _of_q_http_outbox)", [], |r| {
+                r.get(0)
+            })
             .map_err(EngineError::Sqlite)?;
         if pending {
             return Ok(true);
