@@ -106,6 +106,10 @@ pub trait LeaseStore: Send + Sync {
         let _ = scope;
         self.held(claim, now)
     }
+    /// Drop process-local bookkeeping for holds that expired before `now`.
+    /// Stores with no local hold map ignore this; callers run it once per
+    /// tick or operation instead of inside each schedule claim path.
+    fn sweep_expired(&self, _now: DateTime<Utc>) {}
 }
 
 /// `Box<dyn LeaseStore>` delegates — lets prod config select the
@@ -137,6 +141,9 @@ impl LeaseStore for Box<dyn LeaseStore> {
     }
     fn held_scoped(&self, scope: &LeaseScope, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
         (**self).held_scoped(scope, claim, now)
+    }
+    fn sweep_expired(&self, now: DateTime<Utc>) {
+        (**self).sweep_expired(now);
     }
 }
 
@@ -170,6 +177,9 @@ impl LeaseStore for std::sync::Arc<dyn LeaseStore> {
     }
     fn held_scoped(&self, scope: &LeaseScope, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
         (**self).held_scoped(scope, claim, now)
+    }
+    fn sweep_expired(&self, now: DateTime<Utc>) {
+        (**self).sweep_expired(now);
     }
 }
 
