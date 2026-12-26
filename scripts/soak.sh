@@ -9,7 +9,7 @@
 #   scripts/soak.sh [--quick] [--ops N] [--out DIR]
 #   cargo xtask soak [--quick] [--ops N] [--out DIR]
 #
-# Requirements: Cargo (stable) and Node.js 24+.
+# Requirements: Cargo (stable) and Node.js 24.x.
 
 set -euo pipefail
 
@@ -21,7 +21,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 2
 fi
 if ! command -v node >/dev/null 2>&1; then
-  echo "soak: node is required (Node.js 24 or newer)" >&2
+  echo "soak: node is required (Node.js 24.x)" >&2
   exit 2
 fi
 

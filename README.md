@@ -317,8 +317,11 @@ and no `.of/`: profile permissions, plane reachability, credential).
 
 ## Building and testing
 
-Requirements: a recent stable Rust toolchain and Node.js 24+. The facade
-build uses Node's built-in TypeScript type stripping.
+Requirements: a recent stable Rust toolchain and Node.js 24.x. The root
+package is pinned to the Node 24 major because the facade generator uses
+Node 24's built-in TypeScript transform (`mode: "transform"`) and the
+committed manifest bytes are tied to that Node major; other majors fail
+early with a diagnostic.
 
 ```sh
 npm run facade:build      # regenerate facade/dist + facade/manifest.json

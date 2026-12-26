@@ -5,13 +5,15 @@
 //   1. walk the static relative-import graph of each system worker's TypeScript
 //      entry module (vendored open-compute uses `.js` specifiers for `.ts`
 //      files, so logical module names are repo-relative paths with `.ts`→`.js`)
-//   2. transpile every module with Node's built-in
+//   2. transpile every module with Node 24's built-in
 //      `module.stripTypeScriptTypes(src, { mode: "transform" })` — the bytes
-//      workerd embeds. Real workerd does NOT strip TypeScript; publishing
-//      source bytes would fail to load (`kv/native-adapter.ts` even uses a
-//      parameter property). Emitted files keep the module's relative path
-//      under facade/dist/ (the dist root mirrors the repo root), so `.js`
-//      specifiers resolve unchanged and need no rewriting.
+//      workerd embeds. Node 26 removed `mode: "transform"`; the generator
+//      requires Node 24.x (matching the root package engines and CI) and
+//      fails early on other majors. Real workerd does NOT strip TypeScript;
+//      publishing source bytes would fail to load (`kv/native-adapter.ts`
+//      even uses a parameter property). Emitted files keep the module's
+//      relative path under facade/dist/ (the dist root mirrors the repo
+//      root), so `.js` specifiers resolve unchanged and need no rewriting.
 //   3. re-scan the emitted dist graph and prove the published closure is
 //      identical to the source closure (same modules, same externals).
 //   4. record per module: logical `name`, `dist`/`source` repo-relative paths,
@@ -54,7 +56,7 @@ import {
 } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { stripTypeScriptTypes } from "node:module";
+import * as nodeModule from "node:module";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FACADE_DIR = resolve(HERE, "..");
@@ -62,6 +64,18 @@ const ROOT = resolve(HERE, "../..");
 const DIST_DIR = resolve(FACADE_DIR, "dist");
 const OUT_FILE = resolve(FACADE_DIR, "manifest.json");
 const NODE_MAJOR = process.versions.node.split(".")[0];
+const SUPPORTED_NODE_MAJOR = "24";
+if (NODE_MAJOR !== SUPPORTED_NODE_MAJOR) {
+  console.error(
+    `gen-manifest: Node.js ${SUPPORTED_NODE_MAJOR}.x is required ` +
+      `(running ${process.versions.node}). The facade manifest bytes are ` +
+      `pinned to Node ${SUPPORTED_NODE_MAJOR} because ` +
+      `stripTypeScriptTypes({ mode: "transform" }) is only deterministic ` +
+      `within one major and is unavailable in newer majors. Install Node ` +
+      `${SUPPORTED_NODE_MAJOR} (CI uses 24.22.1) and retry.`,
+  );
+  process.exit(1);
+}
 
 // Per-invocation budgets for system workers — rendered as
 // `Worker.limits.{cpuMs,memoryMb}` by of-config (0/absent would mean
@@ -437,7 +451,7 @@ function walk(entryFile, container, tries) {
 // Transpile one source file to its published bytes.
 function publish(source, file) {
   if (file.endsWith(".ts")) {
-    const out = stripTypeScriptTypes(source, { mode: "transform" });
+    const out = nodeModule.stripTypeScriptTypes(source, { mode: "transform" });
     return out.endsWith("\n") ? out : `${out}\n`;
   }
   return source;

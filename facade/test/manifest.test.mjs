@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -137,4 +137,30 @@ test("gen-manifest --check passes (no build drift)", () => {
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
   assert.match(out, /up to date/);
+});
+
+test("root package engines match the manifest generator's Node major", () => {
+  const pkg = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
+  assert.equal(pkg.engines.node, ">=24 <25");
+});
+
+test("gen-manifest rejects an unsupported Node major before transpiling", () => {
+  const preload = `data:text/javascript,${encodeURIComponent(
+    'Object.defineProperty(process.versions, "node", { value: "26.13.1", configurable: true });',
+  )}`;
+  const result = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      preload,
+      resolve(FACADE_DIR, "tools/gen-manifest.mjs"),
+      "--check",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Node\.js 24\.x is required/);
+  assert.match(result.stderr, /running 26\.13\.1/);
+  assert.doesNotMatch(result.stderr, /ERR_INVALID_ARG_VALUE|TypeError/);
 });
