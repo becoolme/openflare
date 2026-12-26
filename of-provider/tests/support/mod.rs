@@ -24,6 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 
+pub mod mock_s3;
+
 pub const CELL: &str = "cell-a";
 pub const TENANT: &str = "team-1";
 pub const OTHER_TENANT: &str = "team-2";
