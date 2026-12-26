@@ -17,14 +17,15 @@
 //! allowed when the backend reports a precondition failure mid-flight.
 //! List performs a raw-key scan (S3 delimiter collapsing is NOT used so
 //! `next_after` stays a raw-key resume point, identical to the memory
-//! provider); the scan is bounded at 4 fetches / 4000 keys per call — a
-//! page may under-fill inside very large delimiter groups, which is
-//! documented and safe (keyset resume never repeats or skips keys).
+//! provider); the scan is bounded at 4 fetches / 4000 keys per call. A
+//! page may under-fill inside very large delimiter groups; a provider-
+//! issued resume key identifies the in-flight group through the fixed
+//! prefix and delimiter, so that group is emitted once across requests.
 
 use crate::context::BindingContext;
 use crate::encoding::segment_encode;
 use crate::error::{ProviderError, UpstreamDetail};
-use crate::limits::{R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT};
+use crate::limits::R2_MAX_KEY_BYTES;
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -32,7 +33,7 @@ use of_objstore::xml::from_str_bounded as xml_from_str;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,8 +43,8 @@ use super::completion::CompletionLedger;
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
     resolve_range, validate_complete_parts, MultipartCreateResult, R2Condition, R2HttpMetadata,
-    R2ListEntry, R2ListPage, R2MultipartCreateOptions, R2ObjectMetadata, R2PutOptions, R2Range,
-    R2SsecKey, R2UploadedPart,
+    R2ListPage, R2MultipartCreateOptions, R2ObjectMetadata, R2PutOptions, R2Range, R2SsecKey,
+    R2UploadedPart,
 };
 use super::{R2GetResult, R2Provider};
 use crate::egress_guard::{check_endpoint_host, is_egress_denied, PublicOnlyResolver};
@@ -58,6 +59,7 @@ pub use metadata::{MetadataLimiter, R2_LIST_METADATA_CONCURRENCY};
 pub use of_objstore::sigv4::SecretString;
 
 mod completion;
+mod scan;
 
 const META_PREFIX: &str = "x-amz-meta-of-";
 const LIST_FETCH_BOUND: usize = 4;
@@ -1179,167 +1181,10 @@ impl R2Provider for S3R2Provider {
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<R2ListPage, ProviderError> {
-        if limit == 0 || limit > R2_MAX_LIST_LIMIT || delimiter.is_some_and(str::is_empty) {
-            return Err(ProviderError::R2InvalidOptions);
-        }
-        if prefix.len() > R2_MAX_KEY_BYTES {
-            return Err(ProviderError::R2KeyTooLarge);
-        }
-        let root = self.physical_key(ctx, "");
-        let physical_prefix = format!("{root}{prefix}");
-        let physical_after = after.map(|k| format!("{root}{k}"));
-        #[derive(Deserialize)]
-        struct ListBucketResult {
-            #[serde(rename = "Contents", default)]
-            contents: Vec<Contents>,
-            #[serde(rename = "IsTruncated", default)]
-            truncated: bool,
-            #[serde(rename = "NextContinuationToken")]
-            next_token: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct Contents {
-            #[serde(rename = "Key")]
-            key: String,
-        }
-        let mut selected: Vec<(R2ListEntry, String)> = Vec::with_capacity(limit.into());
-        let mut start_after = physical_after.clone();
-        let mut continuation_token: Option<String> = None;
-        let mut seen_tokens = BTreeSet::new();
-        let mut furthest_key: Option<String> = None;
-        let mut fetches = 0usize;
-        let mut scanned = 0usize;
-        let mut truncated = false;
-        let mut complete = false;
-        'outer: while fetches < LIST_FETCH_BOUND && scanned < LIST_KEY_BOUND {
-            fetches += 1;
-            let mut query = vec![
-                ("list-type".to_string(), "2".to_string()),
-                ("prefix".to_string(), physical_prefix.clone()),
-                ("max-keys".to_string(), "1000".to_string()),
-            ];
-            if let Some(token) = &continuation_token {
-                query.push(("continuation-token".to_string(), token.clone()));
-            } else if let Some(after_key) = &start_after {
-                query.push(("start-after".to_string(), after_key.clone()));
-            }
-            let req = SignedRequest {
-                method: reqwest::Method::GET,
-                path: format!("/{}", self.config.bucket),
-                query,
-                headers: Vec::new(),
-                body: Vec::new(),
-            };
-            let response = self.send(req, ctx.remaining()).await?;
-            if !response.status().is_success() {
-                return Err(self.s3_error(response, ctx.remaining()).await);
-            }
-            let bytes = tokio::time::timeout(
-                ctx.remaining(),
-                read_body_capped(response, S3_MAX_XML_BODY_BYTES),
-            )
-            .await
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-            let page: ListBucketResult = xml_from_str(
-                std::str::from_utf8(&bytes)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
-            )
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-            scanned += page.contents.len();
-            for object in &page.contents {
-                let Some(logical) = object.key.strip_prefix(&root) else {
-                    continue;
-                };
-                if !logical.starts_with(prefix) {
-                    complete = true;
-                    break 'outer;
-                }
-                let entry = delimiter
-                    .and_then(|sep| {
-                        logical[prefix.len()..].find(sep).map(|pos| {
-                            R2ListEntry::DelimitedPrefix(
-                                logical[..prefix.len() + pos + sep.len()].to_owned(),
-                            )
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        R2ListEntry::Object(R2ObjectMetadata {
-                            key: logical.to_string(),
-                            version: String::new(),
-                            size: 0,
-                            etag: String::new(),
-                            http_etag: String::new(),
-                            uploaded: 0,
-                            http_metadata: None,
-                            custom_metadata: None,
-                            range: None,
-                            checksums: Default::default(),
-                            storage_class: "Standard".into(),
-                            ssec_key_md5: None,
-                        })
-                    });
-                if let Some((last_entry, last_raw)) = selected.last_mut() {
-                    if crate::r2::wire::list_entry_key(last_entry)
-                        == crate::r2::wire::list_entry_key(&entry)
-                    {
-                        *last_raw = logical.to_string();
-                        continue;
-                    }
-                }
-                if selected.len() == usize::from(limit) {
-                    truncated = true;
-                    break 'outer;
-                }
-                selected.push((entry, logical.to_string()));
-            }
-            if !page.truncated {
-                complete = true;
-                break;
-            }
-            // A continuation token is opaque, not an object key: echo it
-            // in `continuation-token`. When the endpoint repeats a token,
-            // only real key progress can move the scan forward; otherwise
-            // the next request would repeat this page. Ending here leaves
-            // the scan truncated instead of spinning until the fetch bound.
-            let returned_token = page.next_token;
-            let page_last_key = page.contents.last().map(|c| c.key.clone());
-            let token_progress = returned_token
-                .as_ref()
-                .is_some_and(|token| !seen_tokens.contains(token));
-            let key_progress = page_last_key
-                .as_ref()
-                .is_some_and(|key| furthest_key.as_ref().is_none_or(|furthest| key > furthest));
-            if !token_progress && !key_progress {
-                break;
-            }
-            if key_progress {
-                furthest_key = page_last_key.clone();
-            }
-            if token_progress {
-                continuation_token = returned_token.clone();
-                start_after = None;
-            } else {
-                continuation_token = None;
-                start_after = page_last_key;
-            }
-            if let Some(token) = returned_token {
-                seen_tokens.insert(token);
-            }
-        }
-        let truncated = truncated || !complete;
-        let next_after = truncated
-            .then(|| selected.last().map(|(_, raw)| raw.clone()))
-            .flatten();
-        // Resolve object metadata via bounded concurrent HEAD fanout.
-        let (objects, delimited_prefixes) = self.resolve_list_metadata(ctx, &selected).await?;
-        Ok(R2ListPage {
-            objects,
-            delimited_prefixes,
-            next_after,
-        })
+        scan::scan_list(self, ctx, prefix, delimiter, after, resume, limit).await
     }
 
     async fn create_multipart(

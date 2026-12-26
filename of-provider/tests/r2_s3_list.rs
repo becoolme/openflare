@@ -7,9 +7,12 @@
 mod support;
 
 use of_provider::context::ResourceKind;
+use of_provider::cursor::CursorSigner;
 use of_provider::error::ProviderError;
+use of_provider::limits::R2_JSON_CONTENT_TYPE;
 use of_provider::r2::s3::{S3Config, S3R2Provider, SecretString, R2_LIST_METADATA_CONCURRENCY};
-use of_provider::r2::R2Provider;
+use of_provider::r2::{MemoryR2Provider, R2Provider, R2PutOptions};
+use of_provider::server::TenantService;
 use of_provider::BindingContext;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -98,6 +101,58 @@ fn provider(addr: std::net::SocketAddr) -> S3R2Provider {
         multipart_ttl_ms: 60_000,
     })
     .unwrap()
+}
+
+fn service_with_s3(provider: S3R2Provider) -> (Fixture, Arc<TenantService>) {
+    let f = fixture();
+    let store = store_with(
+        &f,
+        &desired(
+            7,
+            vec![tenant(
+                TENANT,
+                vec![worker(
+                    WORKER,
+                    VERSION,
+                    DIGEST,
+                    vec![r2_binding("BUCKET", BUCKET)],
+                )],
+            )],
+        ),
+        7,
+    );
+    let svc = Arc::new(TenantService {
+        tenant_id: TENANT.to_string(),
+        authorizer: Arc::new(authorizer(store, 30_000)),
+        kv: None,
+        assets: None,
+        r2: Some(Arc::new(provider)),
+        signer: Arc::new(CursorSigner::new(b"cursor-secret")),
+        r2_max_object_bytes: 8 * 1024 * 1024,
+        permits: Arc::new(tokio::sync::Semaphore::new(64)),
+        global_permits: Arc::new(tokio::sync::Semaphore::new(512)),
+        body_read_timeout: std::time::Duration::from_secs(30),
+        d1: None,
+        queue: None,
+        k2: None,
+        email: None,
+        ai: None,
+        pg: None,
+        vectorize: None,
+        mtls: None,
+    });
+    (f, svc)
+}
+
+fn http_r2_headers() -> Vec<(String, String)> {
+    let binding = of_provider::identity::binding_id(WORKER, "BUCKET");
+    let mut headers = standard_headers(&binding, WORKER, VERSION, DIGEST, BUCKET, 7);
+    headers.push(("content-type".to_string(), R2_JSON_CONTENT_TYPE.to_string()));
+    headers
+}
+
+fn http_r2_path() -> String {
+    format!("/internal/bindings/v1/r2/{WORKER}~BUCKET/list")
 }
 
 fn read_request(reader: &mut BufReader<impl Read>) -> (String, String, usize) {
@@ -255,12 +310,146 @@ fn list_targets(state: &Arc<Mutex<MockState>>) -> Vec<String> {
         .collect()
 }
 
+/// Serve a sorted in-memory key set with real 1,000-key ListObjectsV2
+/// pagination. Numeric continuation tokens are still opaque to the
+/// provider, which is all this contract needs.
+fn mock_s3_store(mut logical_keys: Vec<String>) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    logical_keys.sort();
+    let keys = Arc::new(logical_keys);
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let thread_keys = keys.clone();
+    let thread_targets = targets.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut stream = match conn {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let keys = thread_keys.clone();
+            let targets = thread_targets.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (method, target, content_length) = read_request(&mut reader);
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                targets.lock().unwrap().push(format!("{method} {target}"));
+                if method == "GET" && target.contains("list-type=2") {
+                    let url = reqwest::Url::parse(&format!("http://mock{target}")).unwrap();
+                    let query = url
+                        .query_pairs()
+                        .into_owned()
+                        .collect::<std::collections::HashMap<_, _>>();
+                    let prefix = query.get("prefix").cloned().unwrap_or_default();
+                    let matching = keys
+                        .iter()
+                        .map(|key| physical_key(key))
+                        .filter(|key| key.starts_with(&prefix))
+                        .collect::<Vec<_>>();
+                    let start = if let Some(token) = query.get("continuation-token") {
+                        token.parse::<usize>().unwrap()
+                    } else if let Some(after) = query.get("start-after") {
+                        matching
+                            .iter()
+                            .position(|key| key > after)
+                            .unwrap_or(matching.len())
+                    } else {
+                        0
+                    };
+                    let end = start.saturating_add(1000).min(matching.len());
+                    let page_keys = matching[start..end]
+                        .iter()
+                        .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+                        .collect::<String>();
+                    let truncated = end < matching.len();
+                    let token = truncated
+                        .then(|| format!("<NextContinuationToken>{end}</NextContinuationToken>"))
+                        .unwrap_or_default();
+                    let body = format!(
+                        "<ListBucketResult>{page_keys}<IsTruncated>{truncated}</IsTruncated>{token}</ListBucketResult>"
+                    );
+                    respond(&mut stream, "200 OK", &[], body.as_bytes());
+                } else if method == "HEAD" {
+                    respond(&mut stream, "200 OK", &object_head_headers(), &[]);
+                } else {
+                    respond(&mut stream, "404 Not Found", &[], &[]);
+                }
+            });
+        }
+    });
+    (addr, targets)
+}
+
+fn store_list_targets(targets: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    targets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|target| target.starts_with("GET ") && target.contains("list-type=2"))
+        .cloned()
+        .collect()
+}
+
+fn group_keys(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("a/{index:04}")).collect()
+}
+
+struct Traversal {
+    objects: Vec<String>,
+    prefixes: Vec<String>,
+    shapes: Vec<(usize, usize, bool)>,
+}
+
+async fn traverse(provider: &dyn R2Provider) -> Traversal {
+    let c = ctx();
+    let mut after = None;
+    let mut objects = Vec::new();
+    let mut prefixes = Vec::new();
+    let mut shapes = Vec::new();
+    for _ in 0..10 {
+        let page = provider
+            .list(&c, "", Some("/"), after.as_deref(), after.is_some(), 10)
+            .await
+            .unwrap();
+        shapes.push((
+            page.objects.len(),
+            page.delimited_prefixes.len(),
+            page.next_after.is_some(),
+        ));
+        objects.extend(page.objects.iter().map(|object| object.key.clone()));
+        prefixes.extend(page.delimited_prefixes.iter().cloned());
+        let Some(next) = page.next_after else {
+            return Traversal {
+                objects,
+                prefixes,
+                shapes,
+            };
+        };
+        after = Some(next);
+    }
+    panic!("delimiter traversal did not terminate in ten pages: {shapes:?}")
+}
+
+async fn memory_backed_traversal(keys: &[String]) -> Traversal {
+    let provider = MemoryR2Provider::new();
+    let c = ctx();
+    let options = R2PutOptions::default();
+    for key in keys {
+        provider.put(&c, key, b"x", &options).await.unwrap();
+    }
+    traverse(&provider).await
+}
+
 #[tokio::test]
 async fn list_echoes_next_continuation_token_in_the_token_parameter() {
     let (addr, state) = mock_s3(ListMode::TokenPages);
     let p = provider(addr);
 
-    let page = p.list(&ctx(), "", None, Some("0"), 10).await.unwrap();
+    let page = p
+        .list(&ctx(), "", None, Some("0"), false, 10)
+        .await
+        .unwrap();
 
     let keys: Vec<&str> = page
         .objects
@@ -304,7 +493,7 @@ async fn list_falls_back_to_the_pages_last_key_when_no_token_is_returned() {
     let (addr, state) = mock_s3(ListMode::KeyFallbackPages);
     let p = provider(addr);
 
-    let page = p.list(&ctx(), "", None, None, 10).await.unwrap();
+    let page = p.list(&ctx(), "", None, None, false, 10).await.unwrap();
 
     let keys: Vec<&str> = page
         .objects
@@ -328,7 +517,7 @@ async fn repeated_token_without_key_progress_ends_the_scan_truncated() {
 
     let page = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        p.list(&ctx(), "", None, None, 10),
+        p.list(&ctx(), "", None, None, false, 10),
     )
     .await
     .expect("a repeated cursor must end the scan promptly")
@@ -360,7 +549,7 @@ async fn nonconsecutive_repeated_token_without_key_progress_also_stops() {
 
     let page = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        p.list(&ctx(), "", None, None, 10),
+        p.list(&ctx(), "", None, None, false, 10),
     )
     .await
     .expect("an alternating repeated cursor must end the scan promptly")
@@ -381,6 +570,171 @@ async fn nonconsecutive_repeated_token_without_key_progress_also_stops() {
         targets[2].contains(&format!("continuation-token={TOKEN_TWO}")),
         "the third request follows the replacement token: {targets:?}"
     );
+}
+
+#[tokio::test]
+async fn delimiter_group_resume_suppresses_the_prefix_already_emitted() {
+    let mut keys = group_keys(4001);
+    keys.push("b/0".to_string());
+    let (addr, _) = mock_s3_store(keys);
+    let p = provider(addr);
+
+    let first = p
+        .list(&ctx(), "", Some("/"), None, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(first.delimited_prefixes, ["a/"]);
+    assert_eq!(first.next_after.as_deref(), Some("a/3999"));
+
+    let second = p
+        .list(&ctx(), "", Some("/"), first.next_after.as_deref(), true, 10)
+        .await
+        .unwrap();
+    assert_eq!(second.delimited_prefixes, ["b/"]);
+    assert!(second.next_after.is_none());
+}
+
+#[tokio::test]
+async fn caller_supplied_start_after_still_restarts_inside_a_group() {
+    let mut keys = group_keys(4001);
+    keys.push("b/0".to_string());
+    let (addr, _) = mock_s3_store(keys);
+    let p = provider(addr);
+
+    let page = p
+        .list(&ctx(), "", Some("/"), Some("a/2000"), false, 10)
+        .await
+        .unwrap();
+
+    assert_eq!(page.delimited_prefixes, ["a/", "b/"]);
+    assert!(page.next_after.is_none());
+}
+
+#[tokio::test]
+async fn group_ending_exactly_at_the_scan_boundary_does_not_hide_the_next_group() {
+    let mut keys = group_keys(4000);
+    keys.push("b/0".to_string());
+    let (addr, _) = mock_s3_store(keys);
+    let p = provider(addr);
+
+    let first = p
+        .list(&ctx(), "", Some("/"), None, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(first.delimited_prefixes, ["a/"]);
+    assert_eq!(first.next_after.as_deref(), Some("a/3999"));
+
+    let second = p
+        .list(&ctx(), "", Some("/"), first.next_after.as_deref(), true, 10)
+        .await
+        .unwrap();
+    assert_eq!(second.delimited_prefixes, ["b/"]);
+    assert!(second.next_after.is_none());
+}
+
+#[tokio::test]
+async fn eight_thousand_key_group_advances_through_an_empty_resume_page() {
+    let mut keys = group_keys(8001);
+    keys.push("b/0".to_string());
+    let (addr, targets) = mock_s3_store(keys);
+    let p = provider(addr);
+
+    let traversal = traverse(&p).await;
+
+    assert_eq!(traversal.prefixes, ["a/", "b/"]);
+    assert_eq!(
+        traversal.shapes,
+        [(0, 1, true), (0, 0, true), (0, 1, false)]
+    );
+    assert_eq!(store_list_targets(&targets).len(), 9);
+}
+
+#[tokio::test]
+async fn consecutive_empty_resume_pages_still_advance_and_terminate() {
+    let mut keys = group_keys(12_001);
+    keys.push("b/0".to_string());
+    let (addr, targets) = mock_s3_store(keys);
+    let p = provider(addr);
+
+    let traversal = traverse(&p).await;
+
+    assert_eq!(traversal.prefixes, ["a/", "b/"]);
+    assert_eq!(
+        traversal.shapes,
+        [(0, 1, true), (0, 0, true), (0, 0, true), (0, 1, false)]
+    );
+    assert_eq!(store_list_targets(&targets).len(), 13);
+}
+
+#[tokio::test]
+async fn mixed_objects_and_prefixes_match_the_memory_backend() {
+    let mut keys = vec!["0".to_string()];
+    keys.extend(group_keys(4001));
+    keys.extend(["b".to_string(), "c/0".to_string(), "d".to_string()]);
+    let (addr, _) = mock_s3_store(keys.clone());
+    let p = provider(addr);
+
+    let s3 = traverse(&p).await;
+    let memory = memory_backed_traversal(&keys).await;
+
+    assert_eq!(s3.objects, memory.objects);
+    assert_eq!(s3.prefixes, memory.prefixes);
+    assert_eq!(s3.objects, ["0", "b", "d"]);
+    assert_eq!(s3.prefixes, ["a/", "c/"]);
+}
+
+#[tokio::test]
+async fn server_cursor_resumes_inside_a_group_without_repeating_it() {
+    let mut keys = group_keys(8001);
+    keys.push("b/0".to_string());
+    let (addr, _) = mock_s3_store(keys);
+    let (_f, svc) = service_with_s3(provider(addr));
+    let (socket, shutdown) = spawn_tenant(svc).await;
+    let headers = http_r2_headers();
+    let path = http_r2_path();
+    let list = |cursor: Option<&str>| {
+        serde_json::to_vec(&serde_json::json!({
+            "limit": 10,
+            "delimiter": "/",
+            "cursor": cursor,
+        }))
+        .unwrap()
+    };
+
+    let (status, _, body) = http_post(socket, &path, &header_ref(&headers), &list(None)).await;
+    assert_eq!(status, 200, "first list failed");
+    let first: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(first["delimitedPrefixes"], serde_json::json!(["a/"]));
+    assert_eq!(first["truncated"], true);
+    let first_cursor = first["cursor"].as_str().unwrap().to_string();
+
+    let (status, _, body) = http_post(
+        socket,
+        &path,
+        &header_ref(&headers),
+        &list(Some(&first_cursor)),
+    )
+    .await;
+    assert_eq!(status, 200, "second list failed");
+    let second: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(second["objects"], serde_json::json!([]));
+    assert_eq!(second["delimitedPrefixes"], serde_json::json!([]));
+    assert_eq!(second["truncated"], true);
+    let second_cursor = second["cursor"].as_str().unwrap().to_string();
+
+    let (status, _, body) = http_post(
+        socket,
+        &path,
+        &header_ref(&headers),
+        &list(Some(&second_cursor)),
+    )
+    .await;
+    assert_eq!(status, 200, "third list failed");
+    let third: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(third["delimitedPrefixes"], serde_json::json!(["b/"]));
+    assert_eq!(third["truncated"], false);
+
+    let _ = shutdown.send(());
 }
 
 // Concurrent metadata fixture: one complete list page, concurrent
@@ -550,7 +904,7 @@ async fn full_page_list_resolves_metadata_concurrently_within_the_deadline() {
     let c = ctx();
     let started = Instant::now();
 
-    let page = tokio::time::timeout(c.remaining(), p.list(&c, "", None, None, 1000))
+    let page = tokio::time::timeout(c.remaining(), p.list(&c, "", None, None, false, 1000))
         .await
         .expect("a full page must meet the shared operation deadline")
         .expect("valid list response");
@@ -586,7 +940,10 @@ async fn small_page_preserves_order_delimiters_and_skips_vanished_objects() {
     state.lock_missing(&["b"]);
     let p = provider(addr);
 
-    let page = p.list(&ctx(), "", Some("/"), None, 10).await.unwrap();
+    let page = p
+        .list(&ctx(), "", Some("/"), None, false, 10)
+        .await
+        .unwrap();
 
     let got: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
     assert_eq!(got, vec!["c"], "vanished object must be skipped");
@@ -617,9 +974,9 @@ async fn concurrent_list_callers_respect_tenant_and_global_metadata_limits() {
     let c2 = ctx_for(OTHER_TENANT, 30_000);
 
     let (a, b, c) = tokio::join!(
-        p.list(&c1, "", None, None, 16),
-        p.list(&c1, "", None, None, 16),
-        p.list(&c2, "", None, None, 16),
+        p.list(&c1, "", None, None, false, 16),
+        p.list(&c1, "", None, None, false, 16),
+        p.list(&c2, "", None, None, false, 16),
     );
 
     for page in [
@@ -657,7 +1014,7 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
     let started = Instant::now();
 
     let err = p
-        .list(&short, "", None, None, 200)
+        .list(&short, "", None, None, false, 200)
         .await
         .expect_err("expired list must fail");
     match err {
@@ -684,10 +1041,13 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
     state.delay_ms.store(5, Ordering::SeqCst);
     state.head_peak.store(0, Ordering::SeqCst);
     let fresh = ctx_for(TENANT, 30_000);
-    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&fresh, "", None, None, 100))
-        .await
-        .expect("metadata capacity was not released after expiry")
-        .expect("fresh list response");
+    let page = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.list(&fresh, "", None, None, false, 100),
+    )
+    .await
+    .expect("metadata capacity was not released after expiry")
+    .expect("fresh list response");
     assert_eq!(page.objects.len(), 100);
     assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
 }
@@ -699,8 +1059,11 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
     let p = provider(addr);
     let c = ctx_for(TENANT, 30_000);
 
-    let cancelled =
-        tokio::time::timeout(Duration::from_millis(80), p.list(&c, "", None, None, 200)).await;
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(80),
+        p.list(&c, "", None, None, false, 200),
+    )
+    .await;
     assert!(cancelled.is_err(), "list must still be in flight");
     let at_cancel = state.head_requests.load(Ordering::SeqCst);
     assert!(
@@ -718,10 +1081,13 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
 
     state.delay_ms.store(5, Ordering::SeqCst);
     state.head_peak.store(0, Ordering::SeqCst);
-    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&ctx(), "", None, None, 64))
-        .await
-        .expect("metadata capacity was not released after cancellation")
-        .expect("fresh list response");
+    let page = tokio::time::timeout(
+        Duration::from_secs(2),
+        p.list(&ctx(), "", None, None, false, 64),
+    )
+    .await
+    .expect("metadata capacity was not released after cancellation")
+    .expect("fresh list response");
     assert_eq!(page.objects.len(), 64);
     assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
 }
@@ -734,7 +1100,7 @@ async fn metadata_error_fails_the_page_and_cancels_remaining_heads() {
     let p = provider(addr);
 
     let err = p
-        .list(&ctx(), "", None, None, 100)
+        .list(&ctx(), "", None, None, false, 100)
         .await
         .expect_err("a rejected metadata HEAD must fail the page");
     assert!(matches!(err, ProviderError::R2ProviderAuth(_)));

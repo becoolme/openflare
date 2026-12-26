@@ -31,10 +31,10 @@ use std::path::{Path, PathBuf};
 
 use super::completion::CompletedMultipart;
 use super::wire::{
-    canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
-    part_md5_hex, resolve_range, validate_complete_parts, validate_part_number,
-    MultipartCreateResult, R2Condition, R2ListEntry, R2ListPage, R2MultipartCreateOptions,
-    R2ObjectMetadata, R2PutOptions, R2Range, R2SsecKey, R2UploadedPart,
+    canonical_custom_metadata, check_min_part_sizes, delimited_prefix_containing_key, etag_matches,
+    hash_bytes, multipart_etag, part_md5_hex, resolve_range, validate_complete_parts,
+    validate_part_number, MultipartCreateResult, R2Condition, R2ListEntry, R2ListPage,
+    R2MultipartCreateOptions, R2ObjectMetadata, R2PutOptions, R2Range, R2SsecKey, R2UploadedPart,
     R2_MULTIPART_DEFAULT_TTL_MS, R2_MULTIPART_MAX_ACTIVE_UPLOADS,
 };
 use super::{R2GetResult, R2Provider};
@@ -190,16 +190,21 @@ fn empty_page() -> R2ListPage {
     }
 }
 
+struct ListScan<'a> {
+    prefix: &'a str,
+    delimiter: Option<&'a str>,
+    after: Option<&'a str>,
+    suppress_group: Option<String>,
+    limit: u16,
+}
+
 /// Ordered listing over the bucket's key index. Only the objects that
 /// end up on the page get their header read (at most `limit`), and the
 /// scan stops at the first entry past the page instead of enumerating
 /// the whole bucket (#649).
 fn list_blocking(
     dir: &Path,
-    prefix: &str,
-    delimiter: Option<&str>,
-    after: Option<&str>,
-    limit: u16,
+    scan: ListScan<'_>,
     max_scan_keys: usize,
     deadline: tokio::time::Instant,
 ) -> Result<R2ListPage, ProviderError> {
@@ -208,9 +213,12 @@ fn list_blocking(
         // No bucket directory yet: an empty page is complete.
         return Ok(empty_page());
     };
-    let wanted = usize::from(limit);
+    let prefix = scan.prefix;
+    let delimiter = scan.delimiter;
+    let suppress_group = scan.suppress_group;
+    let wanted = usize::from(scan.limit);
     let mut selected: Vec<(R2ListEntry, String)> = Vec::with_capacity(wanted);
-    let mut cursor: Option<String> = after.map(str::to_owned);
+    let mut cursor: Option<String> = scan.after.map(str::to_owned);
     let mut truncated = false;
     let mut scanned = 0usize;
     let mut metadata_bytes = 0usize;
@@ -241,11 +249,24 @@ fn list_blocking(
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             cursor = Some(raw.clone());
 
-            let group = delimiter.and_then(|separator| {
-                raw[prefix.len()..]
-                    .find(separator)
-                    .map(|position| raw[..prefix.len() + position + separator.len()].to_owned())
-            });
+            let group = delimiter
+                .and_then(|separator| delimited_prefix_containing_key(&raw, prefix, separator));
+
+            if let Some(suppressed) = suppress_group
+                .as_deref()
+                .filter(|suppressed| group.as_deref().is_some_and(|group| group == *suppressed))
+            {
+                if let Some(end) = index
+                    .last_key_with_prefix(suppressed.as_bytes(), 0)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                {
+                    cursor = Some(
+                        String::from_utf8(end)
+                            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
+                    );
+                }
+                continue;
+            }
 
             // The group jump below normally makes this unreachable, but
             // a concurrent write can add a key to the last selected
@@ -1649,6 +1670,7 @@ impl R2Provider for FsR2Provider {
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<R2ListPage, ProviderError> {
         if limit == 0 || limit > R2_MAX_LIST_LIMIT || delimiter.is_some_and(str::is_empty) {
@@ -1661,6 +1683,15 @@ impl R2Provider for FsR2Provider {
         let prefix = prefix.to_owned();
         let delimiter = delimiter.map(str::to_owned);
         let after = after.map(str::to_owned);
+        let suppress_group = if resume {
+            after.as_deref().and_then(|key| {
+                delimiter
+                    .as_deref()
+                    .and_then(|separator| delimited_prefix_containing_key(key, &prefix, separator))
+            })
+        } else {
+            None
+        };
         let deadline = ctx.deadline();
         let max_scan_keys = self.inner.max_list_scan_keys;
         // All index and header IO runs on the blocking threadpool so a
@@ -1668,10 +1699,13 @@ impl R2Provider for FsR2Provider {
         tokio::task::spawn_blocking(move || {
             list_blocking(
                 &dir,
-                &prefix,
-                delimiter.as_deref(),
-                after.as_deref(),
-                limit,
+                ListScan {
+                    prefix: &prefix,
+                    delimiter: delimiter.as_deref(),
+                    after: after.as_deref(),
+                    suppress_group,
+                    limit,
+                },
                 max_scan_keys,
                 deadline,
             )

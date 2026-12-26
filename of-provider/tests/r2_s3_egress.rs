@@ -160,7 +160,7 @@ async fn redirects_are_never_followed() {
             "{status} delete"
         );
         assert!(
-            p.list(&c, "", None, None, 10).await.is_err(),
+            p.list(&c, "", None, None, false, 10).await.is_err(),
             "{status} list"
         );
         assert!(
@@ -420,7 +420,7 @@ async fn oversized_list_response_is_rejected() {
         let _ = s.write_all(b"0\r\n\r\n");
     }));
     let p = S3R2Provider::new(config(format!("http://{addr}"), 1024 * 1024)).unwrap();
-    let err = p.list(&ctx(), "", None, None, 10).await.unwrap_err();
+    let err = p.list(&ctx(), "", None, None, false, 10).await.unwrap_err();
     assert!(
         matches!(err, ProviderError::R2ProviderUnavailable(_)),
         "{err:?}"
@@ -441,7 +441,7 @@ async fn oversized_error_body_still_classifies_by_status() {
         let _ = s.write_all(&body);
     }));
     let p = S3R2Provider::new(config(format!("http://{addr}"), 1024 * 1024)).unwrap();
-    let err = p.list(&ctx(), "", None, None, 10).await.unwrap_err();
+    let err = p.list(&ctx(), "", None, None, false, 10).await.unwrap_err();
     let ProviderError::R2ProviderUnavailable(Some(detail)) = &err else {
         panic!("expected unavailable, got {err:?}");
     };

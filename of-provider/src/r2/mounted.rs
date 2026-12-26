@@ -580,11 +580,12 @@ impl R2Provider for MountedR2 {
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<R2ListPage, ProviderError> {
         self.resolve(ctx)
             .await?
-            .list(ctx, prefix, delimiter, after, limit)
+            .list(ctx, prefix, delimiter, after, resume, limit)
             .await
     }
     async fn create_multipart(

@@ -910,6 +910,7 @@ mod tests {
             _prefix: &str,
             _delimiter: Option<&str>,
             _after: Option<&str>,
+            _resume: bool,
             _limit: u16,
         ) -> Result<R2ListPage, ProviderError> {
             unreachable!("delete test does not list objects")
@@ -1718,6 +1719,7 @@ async fn r2_list(
         }
         None => None,
     };
+    let resume = cursor_after.is_some();
     let after = cursor_after.as_deref().or(input.start_after.as_deref());
     let limit = input.limit.max(1);
     let remaining = ctx.remaining();
@@ -1728,6 +1730,7 @@ async fn r2_list(
             &input.prefix,
             input.delimiter.as_deref(),
             after,
+            resume,
             limit,
         ),
     )

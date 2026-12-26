@@ -66,6 +66,9 @@ pub trait R2DataBackend: Send + Sync + Debug {
         keys: &[String],
         budget: Duration,
     ) -> Result<(), ProviderError>;
+    /// List through provider-issued cursor positions. Unlike the tenant
+    /// binding API there is no separate caller `startAfter` here; a
+    /// non-empty `after` is treated as a cursor minted by an earlier page.
     #[allow(clippy::too_many_arguments)]
     async fn data_list(
         &self,
@@ -200,7 +203,8 @@ impl<T: R2Provider> R2DataBackend for T {
         budget: Duration,
     ) -> Result<R2ListPage, ProviderError> {
         let ctx = data_ctx(tenant_id, bucket_id, budget)?;
-        self.list(&ctx, prefix, delimiter, after, limit).await
+        self.list(&ctx, prefix, delimiter, after, after.is_some(), limit)
+            .await
     }
 }
 

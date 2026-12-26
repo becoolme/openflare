@@ -5,13 +5,30 @@ mod support;
 
 use of_provider::cursor::CursorSigner;
 use of_provider::r2::wire::{
-    self, PutWireOptions, R2ChecksumAlgorithm, R2Condition, R2EtagMatch, R2HttpMetadata,
-    R2ObjectMetadata, R2Range,
+    self, delimited_prefix_containing_key, PutWireOptions, R2ChecksumAlgorithm, R2Condition,
+    R2EtagMatch, R2HttpMetadata, R2ObjectMetadata, R2Range,
 };
 use of_provider::ProviderError;
 use serde_json::json;
 use sha2::Digest;
 use std::collections::BTreeMap;
+
+#[test]
+fn delimited_prefix_containing_key_uses_list_grouping() {
+    assert_eq!(
+        delimited_prefix_containing_key("root/a/0001", "root/", "/"),
+        Some("root/a/".to_string())
+    );
+    assert_eq!(
+        delimited_prefix_containing_key("a::0001", "", "::"),
+        Some("a::".to_string())
+    );
+    assert_eq!(delimited_prefix_containing_key("object", "", "/"), None);
+    assert_eq!(
+        delimited_prefix_containing_key("other/a/1", "root/", "/"),
+        None
+    );
+}
 
 fn meta() -> R2ObjectMetadata {
     R2ObjectMetadata {

@@ -92,13 +92,17 @@ pub trait R2Provider: Send + Sync + Debug {
 
     /// Ordered prefix listing with delimiter collapsing; `after` is an
     /// opaque resume key (last raw key scanned) or the caller's
-    /// `startAfter`. `limit >= 1`.
+    /// `startAfter`. `resume` is true only for a provider-issued key: the
+    /// collapsed group containing that position was already emitted and
+    /// must not be emitted again. With the cursor-bound prefix and delimiter
+    /// fixed, that position determines the group. `limit >= 1`.
     async fn list(
         &self,
         ctx: &BindingContext,
         prefix: &str,
         delimiter: Option<&str>,
         after: Option<&str>,
+        resume: bool,
         limit: u16,
     ) -> Result<R2ListPage, ProviderError>;
 

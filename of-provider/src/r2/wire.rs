@@ -635,6 +635,15 @@ pub fn canonical_custom_metadata(
     Ok(bytes)
 }
 
+/// Collapsed delimiter group that contains `key`, using the same first-
+/// delimiter-after-prefix rule as list grouping. `None` when the key is
+/// outside the listed prefix or is a concrete object in the listing.
+pub fn delimited_prefix_containing_key(key: &str, prefix: &str, delimiter: &str) -> Option<String> {
+    let rest = key.strip_prefix(prefix)?;
+    rest.find(delimiter)
+        .map(|position| key[..prefix.len() + position + delimiter.len()].to_owned())
+}
+
 /// Display key used for delimiter-collapse dedupe (upstream
 /// `list_entry_key`): the object key or the delimited prefix.
 pub fn list_entry_key(entry: &R2ListEntry) -> &str {

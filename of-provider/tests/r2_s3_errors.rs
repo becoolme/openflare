@@ -248,7 +248,7 @@ async fn list_skips_an_object_deleted_before_its_head() {
     // HEAD defaults to 404 in the mock: the object disappeared between
     // ListObjects and the metadata fanout. Normal delete churn must not
     // fail the whole page.
-    let page = p.list(&ctx(), "", None, None, 10).await.unwrap();
+    let page = p.list(&ctx(), "", None, None, false, 10).await.unwrap();
     assert!(page.objects.is_empty());
     assert!(page.delimited_prefixes.is_empty());
     assert_eq!(state.lock().unwrap().counts.get("HEAD"), Some(&1));
@@ -395,7 +395,7 @@ async fn access_denied_is_auth_error_with_upstream_detail() {
     // The incident itself: a list against a token without permission.
     let (_state, p) = fail("GET", "403 Forbidden", "AccessDenied", "Access Denied");
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     let ProviderError::R2ProviderAuth(ref detail) = err else {
@@ -422,7 +422,7 @@ async fn access_denied_is_auth_error_with_upstream_detail() {
 async fn auth_error_is_never_retryable() {
     let (_state, p) = fail("GET", "403 Forbidden", "AccessDenied", "Access Denied");
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     assert!(
@@ -438,7 +438,7 @@ async fn auth_error_is_never_retryable() {
         "slow down",
     );
     let err2 = p2
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     assert!(matches!(err2, ProviderError::R2ProviderUnavailable(_)));
@@ -450,7 +450,7 @@ async fn credential_error_codes_classify_as_auth() {
     for code in ["InvalidAccessKeyId", "SignatureDoesNotMatch"] {
         let (_state, p) = fail("GET", "403 Forbidden", code, "bad creds");
         let err = p
-            .list(&ctx(), "", None, None, 10)
+            .list(&ctx(), "", None, None, false, 10)
             .await
             .expect_err("must fail");
         assert!(
@@ -468,7 +468,7 @@ async fn missing_or_invalid_bucket_is_auth_not_unavailable() {
     for code in ["NoSuchBucket", "InvalidBucketName"] {
         let (_state, p) = fail("GET", "404 Not Found", code, "no such bucket");
         let err = p
-            .list(&ctx(), "", None, None, 10)
+            .list(&ctx(), "", None, None, false, 10)
             .await
             .expect_err("must fail");
         assert!(
@@ -484,7 +484,7 @@ async fn bare_403_with_unknown_code_is_still_auth() {
     // a code this build does not know (or nothing parseable at all).
     let (_state, p) = fail("GET", "403 Forbidden", "FutureUnicornCode", "x");
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     assert!(matches!(err, ProviderError::R2ProviderAuth(_)));
@@ -492,7 +492,7 @@ async fn bare_403_with_unknown_code_is_still_auth() {
     // detail preserved either way.
     let (_state2, p2) = fail("GET", "500 Internal Server Error", "FutureUnicornCode", "x");
     let err2 = p2
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     assert!(matches!(err2, ProviderError::R2ProviderUnavailable(_)));
@@ -508,7 +508,7 @@ async fn service_faults_keep_detail() {
         "please retry",
     );
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     assert_eq!(
@@ -631,7 +631,7 @@ async fn connect_failure_is_unavailable_with_transport_detail() {
     drop(listener);
     let p = provider(addr);
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     let ProviderError::R2ProviderUnavailable(Some(ref detail)) = err else {
@@ -651,7 +651,7 @@ async fn timeout_is_unavailable_with_transport_detail() {
     state.lock().unwrap().hang = true;
     let p = provider_timeout(addr, 1);
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     let ProviderError::R2ProviderUnavailable(Some(ref detail)) = err else {
@@ -666,7 +666,7 @@ async fn upstream_message_is_truncated_and_control_stripped() {
     let messy = format!("{long}\u{1b}[31m\u{0}");
     let (_state, p) = fail("GET", "403 Forbidden", "AccessDenied", &messy);
     let err = p
-        .list(&ctx(), "", None, None, 10)
+        .list(&ctx(), "", None, None, false, 10)
         .await
         .expect_err("must fail");
     let detail = err.upstream_detail().unwrap().clone();
@@ -707,7 +707,7 @@ async fn list_rejects_attribute_and_namespace_floods_before_parsing() {
             .insert("GET".to_string(), ("200 OK".to_string(), body));
         let p = provider(addr);
         let err = p
-            .list(&ctx(), "", None, None, 10)
+            .list(&ctx(), "", None, None, false, 10)
             .await
             .expect_err("over-bound list page must be refused");
         assert!(
