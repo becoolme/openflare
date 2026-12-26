@@ -114,6 +114,10 @@ async fn http_dlq_outage_through_source_expiry_retires_outbox_and_allows_config(
             .contains("dead-letter transfers pending"),
         "{blocked}"
     );
+    assert!(
+        !blocked.retryable(),
+        "pending-transfer refusal is non-retryable"
+    );
 
     let after_expiry = NOW + MESSAGE_RETENTION_DEFAULT_MS + 1;
     let metrics = be.metrics(&source, after_expiry).await.unwrap();
