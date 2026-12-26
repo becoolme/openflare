@@ -66,6 +66,9 @@ pub trait R2DataBackend: Send + Sync + Debug {
         keys: &[String],
         budget: Duration,
     ) -> Result<(), ProviderError>;
+    /// List through provider-issued cursor positions. Unlike the tenant
+    /// binding API there is no separate caller `startAfter` here; a
+    /// non-empty `after` is treated as a cursor minted by an earlier page.
     #[allow(clippy::too_many_arguments)]
     async fn data_list(
         &self,

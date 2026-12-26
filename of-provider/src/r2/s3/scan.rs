@@ -184,7 +184,7 @@ pub(super) async fn scan_list(
     }
     let truncated = truncated || !complete;
     let next_after = if truncated {
-        consumed_raw.clone().or_else(|| after.map(str::to_owned))
+        consumed_raw.or_else(|| after.map(str::to_owned))
     } else {
         None
     };
