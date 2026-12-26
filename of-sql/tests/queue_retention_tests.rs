@@ -48,11 +48,11 @@ async fn retention_defaults_to_four_days_and_validates_bounds() {
         MESSAGE_RETENTION_MAX_MS + 1,
     ] {
         assert!(matches!(
-            be.configure_message_retention(&q, invalid).await,
+            be.configure_message_retention(&q, invalid, NOW).await,
             Err(QueueError::InvalidInput(_))
         ));
     }
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
         .await
         .unwrap();
     assert_eq!(
@@ -67,10 +67,10 @@ async fn configured_fourteen_day_retention_delivers_on_day_five_and_expires_at_b
     let be = backend(&tmp);
     let deliver = qid("d");
     let expire = qid("e");
-    be.configure_message_retention(&deliver, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&deliver, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
-    be.configure_message_retention(&expire, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&expire, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
 
@@ -110,7 +110,7 @@ async fn configured_retention_applies_to_http_pull_reads() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("h");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
     be.http_operation(
@@ -143,7 +143,7 @@ async fn delivery_delay_does_not_extend_configured_retention() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("l");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
         .await
         .unwrap();
     let mut delayed = msg("delayed");
@@ -168,13 +168,13 @@ async fn reducing_retention_hides_newly_expired_rows_immediately() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("s");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
     be.send(&q, &[msg("short-lived")], NOW).await.unwrap();
     let day_five = NOW + 5 * DAY_MS;
     assert_eq!(be.backlog(&q, day_five).await.unwrap(), 1);
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, day_five)
         .await
         .unwrap();
     assert_eq!(
@@ -210,7 +210,7 @@ async fn expired_messages_do_not_return_when_retention_increases() {
         let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
         {
             let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs.clone())));
-            be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+            be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
                 .await
                 .unwrap();
             send_numbered(&be, &q, "expired", expired_count, NOW).await;
@@ -224,7 +224,7 @@ async fn expired_messages_do_not_return_when_retention_increases() {
         let reopened = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs)));
         let extended_at = expired_at + 1;
         reopened
-            .configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+            .configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, extended_at)
             .await
             .unwrap();
         assert_eq!(
@@ -252,11 +252,48 @@ async fn expired_messages_do_not_return_when_retention_increases() {
 }
 
 #[tokio::test]
+async fn retention_increase_preserves_expiration_without_cleanup() {
+    let tmp = TempDir::new().unwrap();
+    let dbs = tmp.path().join("dbs");
+    let q = qid("u");
+    {
+        let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs.clone())));
+        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
+            .await
+            .unwrap();
+        be.send(&q, &[msg("expired-without-cleanup")], NOW)
+            .await
+            .unwrap();
+    }
+
+    let reopened = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs)));
+    let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
+    reopened
+        .configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, expired_at)
+        .await
+        .unwrap();
+    let read_at = expired_at + 1;
+    assert_eq!(reopened.backlog(&q, read_at).await.unwrap(), 0);
+    assert_eq!(
+        reopened.metrics(&q, read_at).await.unwrap().backlog_count,
+        0
+    );
+    let claimed = reopened
+        .claim(&q, "test", 300_000, 10, None, 60_000, read_at)
+        .await
+        .unwrap();
+    assert!(
+        claimed.messages.is_empty(),
+        "expiration must not depend on a cleanup operation having observed it"
+    );
+}
+
+#[tokio::test]
 async fn live_and_new_messages_survive_retention_increase() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("n");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
         .await
         .unwrap();
     send_numbered(&be, &q, "expired", 2_001, NOW).await;
@@ -265,7 +302,7 @@ async fn live_and_new_messages_survive_retention_increase() {
     let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
     assert_eq!(be.metrics(&q, expired_at).await.unwrap().backlog_count, 1);
     let extended_at = expired_at + 1;
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, extended_at)
         .await
         .unwrap();
     assert_eq!(be.backlog(&q, extended_at).await.unwrap(), 1);
@@ -298,7 +335,7 @@ async fn http_pull_uses_same_expiration_boundary_after_retention_increase() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("p");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
         .await
         .unwrap();
     be.http_operation(
@@ -315,7 +352,7 @@ async fn http_pull_uses_same_expiration_boundary_after_retention_increase() {
     let expired_at = NOW + MESSAGE_RETENTION_MIN_MS + 1;
     assert_eq!(be.metrics(&q, expired_at).await.unwrap().backlog_count, 1);
     let extended_at = expired_at + 1;
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, extended_at)
         .await
         .unwrap();
 
@@ -371,7 +408,7 @@ async fn dead_letter_retention_starts_at_dead_time() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("x");
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
     be.send(&q, &[msg("dead")], NOW).await.unwrap();
@@ -421,7 +458,7 @@ async fn tenant_attested_configuration_binds_queue_owner() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);
     let q = qid("o");
-    be.configure_message_retention_for_tenant(&q, MESSAGE_RETENTION_MIN_MS, Some("tenant-a"))
+    be.configure_message_retention_for_tenant(&q, MESSAGE_RETENTION_MIN_MS, Some("tenant-a"), NOW)
         .await
         .unwrap();
     be.send_for_tenant(&q, &[msg("owned")], Some("tenant-a"), NOW)
@@ -431,8 +468,13 @@ async fn tenant_attested_configuration_binds_queue_owner() {
         be.send_for_tenant(&q, &[msg("intruder")], Some("tenant-b"), NOW)
             .await
             .map(|_| ()),
-        be.configure_message_retention_for_tenant(&q, MESSAGE_RETENTION_MAX_MS, Some("tenant-b"))
-            .await,
+        be.configure_message_retention_for_tenant(
+            &q,
+            MESSAGE_RETENTION_MAX_MS,
+            Some("tenant-b"),
+            NOW,
+        )
+        .await,
     ] {
         let err = result.unwrap_err();
         assert!(
@@ -454,7 +496,7 @@ async fn malformed_stored_retention_fails_closed_until_reconfigured() {
     let q = qid("m");
     {
         let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs.clone())));
-        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
             .await
             .unwrap();
     }
@@ -471,7 +513,7 @@ async fn malformed_stored_retention_fails_closed_until_reconfigured() {
     let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs)));
     assert!(be.message_retention(&q).await.is_err());
     assert!(be.backlog(&q, NOW).await.is_err());
-    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
         .await
         .unwrap();
     assert_eq!(
@@ -488,7 +530,7 @@ async fn configured_retention_survives_registry_restart() {
     let q = qid("r");
     {
         let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(dbs.clone())));
-        be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS)
+        be.configure_message_retention(&q, MESSAGE_RETENTION_MAX_MS, NOW)
             .await
             .unwrap();
     }
@@ -507,7 +549,7 @@ async fn dropped_queue_rejects_retention_configuration() {
     be.send(&q, &[msg("gone")], NOW).await.unwrap();
     assert!(be.drop_queue(&q).unwrap());
     assert!(matches!(
-        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS, NOW)
             .await,
         Err(QueueError::Dropped)
     ));

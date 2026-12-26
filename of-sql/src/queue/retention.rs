@@ -86,6 +86,21 @@ fn expired_through_ms_of(tx: &rusqlite::Transaction<'_>) -> Result<i64, EngineEr
         .map_err(|_| EngineError::Message("invalid queue expiration boundary metadata".into()))
 }
 
+fn remember_expiration_boundary(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff: i64,
+) -> Result<(), EngineError> {
+    if cutoff <= expired_through_ms_of(tx)? {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO _of_q_meta(k,v) VALUES(?1,?2)",
+        params![EXPIRED_THROUGH_META, cutoff.to_string()],
+    )
+    .map_err(EngineError::Sqlite)?;
+    Ok(())
+}
+
 pub(super) fn retention_cutoff(
     tx: &rusqlite::Transaction<'_>,
     now_ms: i64,
@@ -117,12 +132,8 @@ pub(super) fn purge_expired(
             params![cutoff, PURGE_BATCH as i64],
         )
         .map_err(EngineError::Sqlite)?;
-    if (deleted_messages > 0 || deleted_dead > 0) && policy_cutoff > expired_through {
-        tx.execute(
-            "INSERT OR REPLACE INTO _of_q_meta(k,v) VALUES(?1,?2)",
-            params![EXPIRED_THROUGH_META, policy_cutoff.to_string()],
-        )
-        .map_err(EngineError::Sqlite)?;
+    if deleted_messages > 0 || deleted_dead > 0 {
+        remember_expiration_boundary(tx, policy_cutoff)?;
     }
     purge_http_transfers(tx, now_ms)?;
     Ok(())
@@ -188,15 +199,18 @@ pub(super) fn purge_http_retention(
 }
 
 impl SqliteQueueBackend {
-    /// Persist the queue's retention policy. The update is one ordinary
-    /// internal transaction, so it survives restart and carries the same
-    /// fencing/persistence guarantees as every other queue mutation.
+    /// Persist the queue's retention policy at the caller's queue clock. The
+    /// update is one ordinary internal transaction, so it survives restart and
+    /// carries the same fencing/persistence guarantees as every other queue
+    /// mutation. The clock also fixes the old policy's expiration boundary
+    /// before the new policy can move it backwards.
     pub async fn configure_message_retention(
         &self,
         queue: &QueueId,
         retention_ms: i64,
+        now_ms: i64,
     ) -> Result<(), QueueError> {
-        self.configure_message_retention_for_tenant(queue, retention_ms, None)
+        self.configure_message_retention_for_tenant(queue, retention_ms, None, now_ms)
             .await
     }
 
@@ -208,6 +222,7 @@ impl SqliteQueueBackend {
         queue: &QueueId,
         retention_ms: i64,
         owner_tenant: Option<&str>,
+        now_ms: i64,
     ) -> Result<(), QueueError> {
         validate_message_retention_ms(retention_ms)?;
         if owner_tenant.is_some_and(|owner| !valid_owner(owner)) {
@@ -219,6 +234,17 @@ impl SqliteQueueBackend {
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
             enforce_owner(tx, owner.as_deref())?;
+            // Replacing the policy is the last moment an expiration boundary
+            // under the old policy can be captured. Malformed policy metadata
+            // has no meaningful cutoff; a valid update is its documented
+            // recovery path, so only a readable old policy advances the boundary.
+            match message_retention_ms_of(tx) {
+                Ok(old_retention) => {
+                    remember_expiration_boundary(tx, retention_cutoff_for(now_ms, old_retention))?
+                }
+                Err(EngineError::Message(_)) => {}
+                Err(error) => return Err(error),
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO _of_q_meta(k,v) VALUES('message_retention_ms',?1)",
                 params![retention_ms.to_string()],
