@@ -74,10 +74,26 @@ pub(super) fn purge_expired(
     now_ms: i64,
 ) -> Result<(), EngineError> {
     let cutoff = retention_cutoff(tx, now_ms)?;
+    let has_outbox = queue_table_exists(tx, "_of_q_http_outbox")?;
+    if has_outbox {
+        // Retire staged DLQ outbox state in the same transaction as the
+        // source message it references. Without this an unavailable target
+        // plus source retention leaves an orphan row that blocks
+        // configuration forever (issue #1411). The selection is the exact
+        // bounded batch deleted from `_of_q_messages` below; live staged
+        // transfers are untouched.
+        tx.execute(
+            "DELETE FROM _of_q_http_outbox WHERE message_id IN \
+               (SELECT id FROM _of_q_messages WHERE created_at <= ?1 \
+                ORDER BY created_at,id LIMIT ?2)",
+            params![cutoff, PURGE_BATCH as i64],
+        )
+        .map_err(EngineError::Sqlite)?;
+    }
     tx.execute(
         "DELETE FROM _of_q_messages WHERE id IN \
            (SELECT id FROM _of_q_messages WHERE created_at <= ?1 \
-            ORDER BY created_at LIMIT ?2)",
+            ORDER BY created_at,id LIMIT ?2)",
         params![cutoff, PURGE_BATCH as i64],
     )
     .map_err(EngineError::Sqlite)?;
@@ -88,6 +104,19 @@ pub(super) fn purge_expired(
         params![cutoff, PURGE_BATCH as i64],
     )
     .map_err(EngineError::Sqlite)?;
+    if has_outbox {
+        // Recover orphan rows left by older builds or crash windows where
+        // the source message was already gone. One bounded batch per call
+        // drains any legacy backlog over repeated operations.
+        tx.execute(
+            "DELETE FROM _of_q_http_outbox WHERE message_id IN \
+               (SELECT o.message_id FROM _of_q_http_outbox o \
+                WHERE NOT EXISTS(SELECT 1 FROM _of_q_messages m WHERE m.id=o.message_id) \
+                ORDER BY o.message_id LIMIT ?1)",
+            params![PURGE_BATCH as i64],
+        )
+        .map_err(EngineError::Sqlite)?;
+    }
     purge_http_transfers(tx, now_ms)?;
     Ok(())
 }

@@ -7,12 +7,16 @@
 mod support;
 
 use of_provider::context::ResourceKind;
-use of_provider::r2::s3::{S3Config, S3R2Provider, SecretString};
+use of_provider::error::ProviderError;
+use of_provider::r2::s3::{S3Config, S3R2Provider, SecretString, R2_LIST_METADATA_CONCURRENCY};
 use of_provider::r2::R2Provider;
 use of_provider::BindingContext;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use support::*;
 
 const TOKEN: &str = "opaque-token-one";
@@ -38,27 +42,47 @@ struct MockState {
     targets: Vec<String>,
 }
 
-fn ctx() -> BindingContext {
+fn ctx_for(tenant_id: &str, timeout_ms: u64) -> BindingContext {
     let f = fixture();
     let store = store_with(
         &f,
         &desired(
             7,
-            vec![tenant(
-                TENANT,
-                vec![worker(
-                    WORKER,
-                    VERSION,
-                    DIGEST,
-                    vec![r2_binding("BUCKET", BUCKET)],
-                )],
-            )],
+            vec![
+                tenant(
+                    TENANT,
+                    vec![worker(
+                        WORKER,
+                        VERSION,
+                        DIGEST,
+                        vec![r2_binding("BUCKET", BUCKET)],
+                    )],
+                ),
+                tenant(
+                    OTHER_TENANT,
+                    vec![worker(
+                        "w-other",
+                        VERSION,
+                        DIGEST,
+                        vec![r2_binding("BUCKET", BUCKET)],
+                    )],
+                ),
+            ],
         ),
         7,
     );
-    let auth = authorizer(store, 30_000);
-    let id = identity(WORKER, "BUCKET", WORKER, VERSION, DIGEST, BUCKET, 7);
-    authorize(&auth, TENANT, &id, ResourceKind::R2).unwrap()
+    let auth = authorizer(store, timeout_ms);
+    let worker_id = if tenant_id == TENANT {
+        WORKER
+    } else {
+        "w-other"
+    };
+    let id = identity(worker_id, "BUCKET", worker_id, VERSION, DIGEST, BUCKET, 7);
+    authorize(&auth, tenant_id, &id, ResourceKind::R2).unwrap()
+}
+
+fn ctx() -> BindingContext {
+    ctx_for(TENANT, 30_000)
 }
 
 fn provider(addr: std::net::SocketAddr) -> S3R2Provider {
@@ -356,5 +380,373 @@ async fn nonconsecutive_repeated_token_without_key_progress_also_stops() {
     assert!(
         targets[2].contains(&format!("continuation-token={TOKEN_TWO}")),
         "the third request follows the replacement token: {targets:?}"
+    );
+}
+
+// Concurrent metadata fixture: one complete list page, concurrent
+// connection handling, a per-HEAD delay, and counters for request totals,
+// peak in-flight HEADs and per-tenant peak concurrency.
+
+struct MetadataMockState {
+    keys: Vec<String>,
+    delay_ms: AtomicU64,
+    missing: Mutex<HashSet<String>>,
+    fail_key: Mutex<Option<String>>,
+    list_requests: AtomicUsize,
+    head_requests: AtomicUsize,
+    head_current: AtomicUsize,
+    head_peak: AtomicUsize,
+    tenant_current_peak: Mutex<HashMap<String, (usize, usize)>>,
+}
+
+impl MetadataMockState {
+    fn tenant_peak(&self, tenant: &str) -> usize {
+        self.tenant_current_peak
+            .lock()
+            .unwrap()
+            .get(tenant)
+            .map(|(_, peak)| *peak)
+            .unwrap_or(0)
+    }
+}
+
+fn respond_lenient(
+    stream: &mut impl Write,
+    status: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) {
+    let declared = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| body.len().to_string());
+    let mut out =
+        format!("HTTP/1.1 {status}\r\ncontent-length: {declared}\r\nconnection: close\r\n");
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("content-length") {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    out.push_str("\r\n");
+    let _ = stream.write_all(out.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn update_peak(peak: &AtomicUsize, current: usize) {
+    let mut seen = peak.load(Ordering::SeqCst);
+    while current > seen {
+        match peak.compare_exchange(seen, current, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(next) => seen = next,
+        }
+    }
+}
+
+fn list_prefix_from_target(target: &str) -> String {
+    target
+        .split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or("")
+        .split('&')
+        .find_map(|part| part.strip_prefix("prefix="))
+        .map(|value| value.replace("%2F", "/").replace("%3A", ":"))
+        .unwrap_or_default()
+}
+
+fn tenant_from_head_target(target: &str) -> String {
+    target
+        .strip_prefix("/physical/of/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn metadata_mock(keys: Vec<String>, delay_ms: u64) -> (SocketAddr, Arc<MetadataMockState>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(MetadataMockState {
+        keys,
+        delay_ms: AtomicU64::new(delay_ms),
+        missing: Mutex::default(),
+        fail_key: Mutex::default(),
+        list_requests: AtomicUsize::new(0),
+        head_requests: AtomicUsize::new(0),
+        head_current: AtomicUsize::new(0),
+        head_peak: AtomicUsize::new(0),
+        tenant_current_peak: Mutex::default(),
+    });
+    let st = state.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            let st = st.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (method, target, content_length) = read_request(&mut reader);
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+                if method == "GET" && target.contains("list-type=2") {
+                    st.list_requests.fetch_add(1, Ordering::SeqCst);
+                    let prefix = list_prefix_from_target(&target);
+                    let contents = st
+                        .keys
+                        .iter()
+                        .map(|key| format!("<Contents><Key>{prefix}{key}</Key></Contents>"))
+                        .collect::<String>();
+                    let body = format!(
+                        "<ListBucketResult>{contents}<IsTruncated>false</IsTruncated></ListBucketResult>"
+                    );
+                    respond_lenient(&mut stream, "200 OK", &[], body.as_bytes());
+                } else if method == "HEAD" {
+                    st.head_requests.fetch_add(1, Ordering::SeqCst);
+                    let current = st.head_current.fetch_add(1, Ordering::SeqCst) + 1;
+                    update_peak(&st.head_peak, current);
+                    let tenant = tenant_from_head_target(&target);
+                    {
+                        let mut per_tenant = st.tenant_current_peak.lock().unwrap();
+                        let entry = per_tenant.entry(tenant.clone()).or_insert((0, 0));
+                        entry.0 += 1;
+                        entry.1 = entry.1.max(entry.0);
+                    }
+                    let delay = st.delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        std::thread::sleep(Duration::from_millis(delay));
+                    }
+                    let logical = target
+                        .strip_prefix(&format!("/physical/{ROOT}"))
+                        .unwrap_or("")
+                        .to_string();
+                    let missing = st.missing.lock().unwrap().contains(&logical);
+                    let fail = st.fail_key.lock().unwrap().as_deref() == Some(logical.as_str());
+                    st.head_current.fetch_sub(1, Ordering::SeqCst);
+                    {
+                        let mut per_tenant = st.tenant_current_peak.lock().unwrap();
+                        if let Some(entry) = per_tenant.get_mut(&tenant) {
+                            entry.0 = entry.0.saturating_sub(1);
+                        }
+                    }
+                    if fail {
+                        respond_lenient(&mut stream, "403 Forbidden", &[], &[]);
+                    } else if missing {
+                        respond_lenient(&mut stream, "404 Not Found", &[], &[]);
+                    } else {
+                        respond_lenient(&mut stream, "200 OK", &object_head_headers(), &[]);
+                    }
+                } else {
+                    respond_lenient(&mut stream, "404 Not Found", &[], &[]);
+                }
+            });
+        }
+    });
+    (addr, state)
+}
+
+#[tokio::test]
+async fn full_page_list_resolves_metadata_concurrently_within_the_deadline() {
+    let keys: Vec<String> = (0..1000).map(|i| format!("key-{i:04}")).collect();
+    let (addr, state) = metadata_mock(keys.clone(), 35);
+    let p = provider(addr);
+    let c = ctx();
+    let started = Instant::now();
+
+    let page = tokio::time::timeout(c.remaining(), p.list(&c, "", None, None, 1000))
+        .await
+        .expect("a full page must meet the shared operation deadline")
+        .expect("valid list response");
+
+    let got: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    let expected: Vec<&str> = keys.iter().map(String::as_str).collect();
+    assert_eq!(got, expected, "objects must stay in listing order");
+    assert!(page.next_after.is_none());
+    assert!(page.delimited_prefixes.is_empty());
+    assert_eq!(state.list_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(state.head_requests.load(Ordering::SeqCst), 1000);
+
+    let peak = state.head_peak.load(Ordering::SeqCst);
+    assert!(peak > 1, "metadata lookups must overlap: peak {peak}");
+    assert!(
+        peak <= R2_LIST_METADATA_CONCURRENCY,
+        "metadata fanout must be bounded: peak {peak}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "controlled 35 ms HEADs at concurrency {peak} took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn small_page_preserves_order_delimiters_and_skips_vanished_objects() {
+    let keys: Vec<String> = ["a/1", "a/2", "b", "c", "d/1"]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+    let (addr, state) = metadata_mock(keys, 5);
+    state.lock_missing(&["b"]);
+    let p = provider(addr);
+
+    let page = p.list(&ctx(), "", Some("/"), None, 10).await.unwrap();
+
+    let got: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(got, vec!["c"], "vanished object must be skipped");
+    assert_eq!(page.delimited_prefixes, vec!["a/", "d/"]);
+    assert!(page.next_after.is_none());
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        2,
+        "delimited prefixes must not trigger metadata HEADs"
+    );
+}
+
+impl MetadataMockState {
+    fn lock_missing(&self, keys: &[&str]) {
+        let mut missing = self.missing.lock().unwrap();
+        for key in keys {
+            missing.insert((*key).to_string());
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_list_callers_respect_tenant_and_global_metadata_limits() {
+    let keys: Vec<String> = (0..16).map(|i| format!("key-{i:02}")).collect();
+    let (addr, state) = metadata_mock(keys.clone(), 30);
+    let p = provider(addr).with_metadata_limits(4, 6);
+    let c1 = ctx_for(TENANT, 30_000);
+    let c2 = ctx_for(OTHER_TENANT, 30_000);
+
+    let (a, b, c) = tokio::join!(
+        p.list(&c1, "", None, None, 16),
+        p.list(&c1, "", None, None, 16),
+        p.list(&c2, "", None, None, 16),
+    );
+
+    for page in [
+        a.expect("tenant A first"),
+        b.expect("tenant A second"),
+        c.expect("tenant B"),
+    ] {
+        let got: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+        let expected: Vec<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(got, expected);
+    }
+    let global_peak = state.head_peak.load(Ordering::SeqCst);
+    assert!(
+        global_peak <= 6 && global_peak > 4,
+        "global metadata limit 6 must be respected and shared: peak {global_peak}"
+    );
+    assert!(
+        state.tenant_peak(TENANT) <= 4,
+        "tenant A metadata limit 4 exceeded: {}",
+        state.tenant_peak(TENANT)
+    );
+    assert!(
+        state.tenant_peak(OTHER_TENANT) <= 4,
+        "tenant B metadata limit 4 exceeded: {}",
+        state.tenant_peak(OTHER_TENANT)
+    );
+}
+
+#[tokio::test]
+async fn expired_list_stops_scheduling_and_releases_capacity() {
+    let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
+    let (addr, state) = metadata_mock(keys, 80);
+    let p = provider(addr);
+    let short = ctx_for(TENANT, 150);
+    let started = Instant::now();
+
+    let err = p
+        .list(&short, "", None, None, 200)
+        .await
+        .expect_err("expired list must fail");
+    match err {
+        ProviderError::R2ProviderUnavailable(Some(detail)) => {
+            assert_eq!(detail.code, "timeout");
+        }
+        other => panic!("expected timeout unavailable, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let after_expiry = state.head_requests.load(Ordering::SeqCst);
+    assert!(
+        after_expiry > 0 && after_expiry < 200,
+        "expiry must stop scheduling before the whole page: {after_expiry}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        after_expiry,
+        "no metadata work may be scheduled after expiry"
+    );
+    assert_eq!(state.head_current.load(Ordering::SeqCst), 0);
+
+    state.delay_ms.store(5, Ordering::SeqCst);
+    state.head_peak.store(0, Ordering::SeqCst);
+    let fresh = ctx_for(TENANT, 30_000);
+    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&fresh, "", None, None, 100))
+        .await
+        .expect("metadata capacity was not released after expiry")
+        .expect("fresh list response");
+    assert_eq!(page.objects.len(), 100);
+    assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
+}
+
+#[tokio::test]
+async fn cancelled_list_stops_scheduling_and_releases_capacity() {
+    let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
+    let (addr, state) = metadata_mock(keys, 200);
+    let p = provider(addr);
+    let c = ctx_for(TENANT, 30_000);
+
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(80), p.list(&c, "", None, None, 200)).await;
+    assert!(cancelled.is_err(), "list must still be in flight");
+    let at_cancel = state.head_requests.load(Ordering::SeqCst);
+    assert!(
+        at_cancel > 0 && at_cancel <= R2_LIST_METADATA_CONCURRENCY,
+        "cancellation must keep in-flight work bounded: {at_cancel}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        at_cancel,
+        "a cancelled list must not schedule more metadata work"
+    );
+    assert_eq!(state.head_current.load(Ordering::SeqCst), 0);
+
+    state.delay_ms.store(5, Ordering::SeqCst);
+    state.head_peak.store(0, Ordering::SeqCst);
+    let page = tokio::time::timeout(Duration::from_secs(2), p.list(&ctx(), "", None, None, 64))
+        .await
+        .expect("metadata capacity was not released after cancellation")
+        .expect("fresh list response");
+    assert_eq!(page.objects.len(), 64);
+    assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
+}
+
+#[tokio::test]
+async fn metadata_error_fails_the_page_and_cancels_remaining_heads() {
+    let keys: Vec<String> = (0..100).map(|i| format!("key-{i:04}")).collect();
+    let (addr, state) = metadata_mock(keys, 20);
+    *state.fail_key.lock().unwrap() = Some("key-0005".to_string());
+    let p = provider(addr);
+
+    let err = p
+        .list(&ctx(), "", None, None, 100)
+        .await
+        .expect_err("a rejected metadata HEAD must fail the page");
+    assert!(matches!(err, ProviderError::R2ProviderAuth(_)));
+    let started = state.head_requests.load(Ordering::SeqCst);
+    assert!(
+        started < 100,
+        "the failing page must not run every HEAD: {started}"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        started,
+        "no new HEADs may start after the failure"
     );
 }

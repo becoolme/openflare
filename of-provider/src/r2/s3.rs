@@ -50,6 +50,9 @@ use crate::egress_guard::{check_endpoint_host, is_egress_denied, PublicOnlyResol
 use crate::upstream_body::read_body_capped;
 use of_objstore::sigv4::{self, SignedRequest, Signer};
 
+mod metadata;
+pub use metadata::{MetadataLimiter, R2_LIST_METADATA_CONCURRENCY};
+
 /// T36: SecretString/SignedRequest/SigV4 are shared from of-objstore (extracted,
 /// not copied). `of_provider::r2::s3::SecretString` is re-exported to keep the original path.
 pub use of_objstore::sigv4::SecretString;
@@ -145,6 +148,8 @@ pub struct S3R2Provider {
     /// every tenant of this provider, so callers only `try_lock` it and
     /// skip GC when busy; marker reads and writes never wait on it.
     completion_markers: tokio::sync::Mutex<()>,
+    /// Bounded concurrency for per-object metadata HEAD lookups.
+    metadata_limiter: Arc<MetadataLimiter>,
 }
 
 #[cfg(test)]
@@ -218,6 +223,7 @@ impl S3R2Provider {
             completions: Mutex::new(CompletionLedger::default()),
             sessions: completion::UploadSessions::default(),
             completion_markers: tokio::sync::Mutex::new(()),
+            metadata_limiter: Arc::default(),
         }
     }
 
@@ -1327,26 +1333,8 @@ impl R2Provider for S3R2Provider {
         let next_after = truncated
             .then(|| selected.last().map(|(_, raw)| raw.clone()))
             .flatten();
-        // Resolve object metadata via HEAD fanout (bounded by limit).
-        let mut objects = Vec::new();
-        let mut delimited_prefixes = Vec::new();
-        for (entry, _) in &selected {
-            match entry {
-                R2ListEntry::DelimitedPrefix(p) => delimited_prefixes.push(p.clone()),
-                R2ListEntry::Object(meta) => {
-                    let physical = self.checked_physical_key(ctx, &meta.key)?;
-                    let Some(headers) = self.s3_head(&physical, None, ctx.remaining()).await?
-                    else {
-                        // The object vanished between ListObjects and
-                        // this HEAD. That is ordinary delete churn, not
-                        // a backend failure of the whole page (the fs
-                        // backend hides the same race).
-                        continue;
-                    };
-                    objects.push(self.decode_head(&meta.key, &headers, None)?);
-                }
-            }
-        }
+        // Resolve object metadata via bounded concurrent HEAD fanout.
+        let (objects, delimited_prefixes) = self.resolve_list_metadata(ctx, &selected).await?;
         Ok(R2ListPage {
             objects,
             delimited_prefixes,
