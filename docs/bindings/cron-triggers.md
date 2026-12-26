@@ -104,7 +104,10 @@ and renew are conditional writes (`If-None-Match: *` on create,
 corrupt record is lease loss (fail closed).
 
 - The object key is per worker Cron `(tenant, worker, schedule)`, not per
-  cell, and the stored holder is `<cell_id>/<cron_holder>`. Two cells
+  cell, and the stored holder is
+  `<cell_id>/<cron_holder>/<lease_instance>`. The lease instance is unique
+  to one controller process start, so overlapping controllers that reuse
+  an explicit `cron_holder` cannot renew each other's records. Two cells
   sharing a bucket/prefix can therefore run different workers in parallel
   while a given schedule fires on only one cell.
 - The record carries the worker's `placementGeneration` from

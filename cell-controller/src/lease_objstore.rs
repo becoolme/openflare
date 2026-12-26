@@ -5,7 +5,7 @@
 //! prefix) use this store so only one cell owns a given worker Cron
 //! schedule at a time:
 //! - the key is derived from `(tenant, worker, schedule)`, never the cell;
-//! - the holder is `<cellId>/<replica holder>`;
+//! - the holder is `<cellId>/<replica holder>/<lease instance>`;
 //! - acquire and renew are conditional writes (`If-None-Match: *` on
 //!   create, `If-Match` with the observed ETag on takeover/renewal);
 //! - every store error or corrupt record maps to `LeaseError::Unavailable`
@@ -15,6 +15,16 @@
 //!   and the previous holder loses when its next renewal reads the newer
 //!   record. Every holder change increments the epoch, so of-host's
 //!   `leaseEpoch` fence rejects a delayed trigger from the old holder.
+//!
+//! The lease instance suffix is unique to one `ObjstoreLeaseStore`
+//! instance (wall-clock nanos, a process-local sequence and per-process
+//! OS randomness). Two overlapping controllers may therefore share their
+//! configured replica holder string without becoming interchangeable: a
+//! peer's write is a foreign holder, while this instance's own writes
+//! still renew normally. A restart is a new instance and cannot renew
+//! the old process's unexpired record; it takes over after expiry (or
+//! immediately through a newer placement generation) instead of risking
+//! two live owners.
 //!
 //! The cell-wide `claim` path uses a separate per-cell key (replica
 //! leader election for callers such as browser ops that have no worker
@@ -26,6 +36,7 @@ use of_objstore::{ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Root key prefix for cron lease records. Object-store backends apply
@@ -49,6 +60,10 @@ struct LeaseRecord {
 pub struct ObjstoreLeaseStore {
     store: Arc<dyn ObjectStore>,
     cell_id: String,
+    /// Instance identity appended to every stored holder. This is what
+    /// keeps two overlapping controllers that reuse one configured
+    /// `cron_holder` from being able to renew each other's writes.
+    instance_id: String,
     /// Local view of the holds this process last won, keyed by object key.
     /// `held()`/`held_scoped()` never round-trip to the store.
     last: Mutex<BTreeMap<String, LeaseClaim>>,
@@ -69,12 +84,13 @@ impl ObjstoreLeaseStore {
         Self {
             store,
             cell_id: cell_id.into(),
+            instance_id: new_instance_id(),
             last: Mutex::new(BTreeMap::new()),
         }
     }
 
     fn effective_holder(&self, holder: &str) -> String {
-        format!("{}/{}", self.cell_id, holder)
+        format!("{}/{}/{}", self.cell_id, holder, self.instance_id)
     }
 
     fn cell_key(&self) -> String {
@@ -233,6 +249,28 @@ impl ObjstoreLeaseStore {
     }
 }
 
+static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique identity for one lease-store instance. The PID is deliberately
+/// not enough (it is commonly 1 in every container); the process-local
+/// sequence distinguishes stores created in one process, nanos plus
+/// `RandomState`'s OS-seeded keys distinguish overlapping processes and
+/// restarts. This identity is not a secret: it only has to be unique.
+fn new_instance_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(nanos);
+    h.write_u64(seq);
+    h.write_u32(std::process::id());
+    format!("{nanos:x}-{seq:x}-{:016x}", h.finish())
+}
+
 /// Injective key-safe encoding: ASCII letters/digits, `-` and `=` stay,
 /// every other byte (including `_`, `.` and `/`) becomes `_xx`. This
 /// keeps tenant/worker/schedule ids from escaping their key segment and
@@ -345,7 +383,7 @@ mod tests {
             LeaseOutcome::Held(claim) => claim,
             LeaseOutcome::Lost => panic!("cell-wide claim must hold"),
         };
-        assert_eq!(claim.holder, "cell-a/replica-0");
+        assert!(claim.holder.starts_with("cell-a/replica-0/"));
         assert!(replica_a.held(&claim, now));
         assert_eq!(
             replica_b.claim("replica-1", ttl, now).await.unwrap(),
