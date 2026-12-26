@@ -16,7 +16,6 @@ use of_objstore::xml::from_str_bounded as xml_from_str;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_list(
     provider: &S3R2Provider,
     ctx: &BindingContext,
@@ -110,13 +109,8 @@ pub(super) async fn scan_list(
                 break 'outer;
             }
             let entry = delimiter
-                .and_then(|sep| {
-                    logical[prefix.len()..].find(sep).map(|pos| {
-                        R2ListEntry::DelimitedPrefix(
-                            logical[..prefix.len() + pos + sep.len()].to_owned(),
-                        )
-                    })
-                })
+                .and_then(|sep| delimited_prefix_containing_key(logical, prefix, sep))
+                .map(R2ListEntry::DelimitedPrefix)
                 .unwrap_or_else(|| {
                     R2ListEntry::Object(R2ObjectMetadata {
                         key: logical.to_string(),

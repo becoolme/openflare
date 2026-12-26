@@ -92,7 +92,8 @@ pub trait R2Provider: Send + Sync + Debug {
     /// opaque resume key (last raw key scanned) or the caller's
     /// `startAfter`. `resume` is true only for a provider-issued key: the
     /// collapsed group containing that position was already emitted and
-    /// must not be emitted again. `limit >= 1`.
+    /// must not be emitted again. With the cursor-bound prefix and delimiter
+    /// fixed, that position determines the group. `limit >= 1`.
     async fn list(
         &self,
         ctx: &BindingContext,

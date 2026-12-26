@@ -274,13 +274,8 @@ impl R2Provider for MemoryR2Provider {
                 break;
             }
             let entry = delimiter
-                .and_then(|separator| {
-                    raw_key[prefix.len()..].find(separator).map(|position| {
-                        R2ListEntry::DelimitedPrefix(
-                            raw_key[..prefix.len() + position + separator.len()].to_owned(),
-                        )
-                    })
-                })
+                .and_then(|separator| delimited_prefix_containing_key(raw_key, prefix, separator))
+                .map(R2ListEntry::DelimitedPrefix)
                 .unwrap_or_else(|| R2ListEntry::Object(object.metadata.clone()));
             if suppress_group
                 .as_deref()

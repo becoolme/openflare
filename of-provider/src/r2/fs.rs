@@ -246,11 +246,8 @@ fn list_blocking(
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             cursor = Some(raw.clone());
 
-            let group = delimiter.and_then(|separator| {
-                raw[prefix.len()..]
-                    .find(separator)
-                    .map(|position| raw[..prefix.len() + position + separator.len()].to_owned())
-            });
+            let group = delimiter
+                .and_then(|separator| delimited_prefix_containing_key(&raw, prefix, separator));
 
             if let Some(suppressed) = suppress_group
                 .as_deref()
