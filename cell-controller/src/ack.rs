@@ -96,6 +96,12 @@ pub struct AckCapabilities {
     pub edge_security_v2: bool,
     /// Cron delivery wired (pods + single-replica lease).
     pub cron: bool,
+    /// `WorkerDesired.placementGeneration` is understood by this cell's
+    /// snapshot parser and shared Cron lease handover. The field is part of
+    /// this generation unconditionally; omit the bit while false so older
+    /// strict control planes keep accepting acks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placement_generation: bool,
     /// ASSETS materialization available (host asset sync + provider).
     pub assets: bool,
     /// T35: D1 ops executor wired ([d1sql] config present) — the

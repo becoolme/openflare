@@ -692,6 +692,7 @@ fn desired_ack_fixture() {
         tenant_failures: Some(Vec::new()),
         capabilities: Some(AckCapabilities {
             cron: true,
+            placement_generation: true,
             assets: true,
             d1: true,
             queue: true,

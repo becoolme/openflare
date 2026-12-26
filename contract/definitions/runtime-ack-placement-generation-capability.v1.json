@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.ack.placementGeneration",
+  "version": 1,
+  "owner": "cell-controller",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/ack.rs#AckCapabilities"
+  },
+  "adapter": "ack-capabilities-serde",
+  "evidenceTest": "cell-controller/tests/placement_generation_capability_wire.rs#placement_generation_capability_wire_shape",
+  "cases": [
+    {
+      "id": "true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true
+    },
+    {
+      "id": "false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false
+    },
+    {
+      "id": "null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": null
+      },
+      "accept": false
+    },
+    {
+      "id": "string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": "true"
+      },
+      "accept": false
+    },
+    {
+      "id": "number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": 1
+      },
+      "accept": false
+    },
+    {
+      "id": "array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "placementGeneration": []
+      },
+      "accept": false
+    }
+  ]
+}
