@@ -183,8 +183,7 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("r2_public_beta_bindings")
       $compatDisableFlag("r2_internal_beta_bindings")
       $compatEnableAllDates;
-  # R2 public beta bindings are the default.
-  # R2 internal beta bindings is back-compat.
+  # Obsolete. Both flag names still validate, but all buckets use the public API.
 
   obsolete14 @14 :Bool
       $compatEnableFlag("durable_object_alarms");
@@ -1986,8 +1985,40 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   udpEgress @219 :Bool
       $compatEnableFlag("udp_egress")
       $experimental;
-  # Enables connect(address, { protocol: "udp" }). UDP sockets use value-mode streams of
-  # Uint8Array reads and BufferSource writes, with one chunk per packet.
+  # Enables connect(address, { protocol: "udp" }) and the functional `node:dgram` implementation.
+  # UDP sockets use value-mode streams of Uint8Array reads and BufferSource writes, with one chunk
+  # per packet.
   # Temporary rollout flag for this additive API. At general availability, remove its checks
   # and rename the field obsolete instead of assigning a compatibility enable date.
+
+  rpcStubsCaptureAsyncContext @220 :Bool
+      $compatEnableFlag("rpc_stubs_capture_async_context")
+      $compatDisableFlag("no_rpc_stubs_capture_async_context");
+  # An RPC stub remembers the async context in which it was made, and every call or property read
+  # that arrives through it runs in that context. In the target's methods and getters,
+  # `AsyncLocalStorage.getStore()` returns what it returned where the stub was made, and the `env`
+  # and `exports` imported from `cloudflare:workers` are the ones `withEnv()` and `withExports()`
+  # had set there. Without the flag, such a call runs with no async context: `getStore()` returns
+  # undefined.
+  #
+  # A stub is made by `new RpcStub(value)`, and when an RpcTarget or a function is serialized. An
+  # argument is serialized where the call is made. A return value is serialized after the method
+  # has returned, in the async context the method was called in, not in one the method entered
+  # itself. So an RpcTarget returned by a call on a stub inherits that stub's context, while one
+  # returned by a WorkerEntrypoint or Durable Object method inherits nothing, even when the method
+  # created it inside `AsyncLocalStorage.run()`. Wrapping it in `new RpcStub()` inside `run()`
+  # captures the store.
+  #
+  # Calls to the methods of a WorkerEntrypoint or Durable Object are unchanged. So is the
+  # `Symbol.dispose` method of a stub's target, which runs in the context the stub was made in
+  # with or without the flag.
+
+  websocketSendUsvString @221 :Bool
+      $compatEnableFlag("websocket_send_usv_string")
+      $compatDisableFlag("websocket_send_legacy_string")
+      $compatEnableDate("2027-01-26")
+      $impliedByAfterDate(name = "pedanticWpt", date = "2027-01-26");
+  # Makes `WebSocket.send()` convert a string message to a USVString, as the WHATWG WebSockets spec
+  # requires, so each unpaired surrogate is sent as U+FFFD. Without the flag an unpaired surrogate
+  # is sent as its WTF-8 bytes, which makes the text frame invalid UTF-8.
 }
