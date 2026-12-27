@@ -122,8 +122,9 @@ __OF_GEOIP_MMDB__
 # releasesApiUrl = ""                                # empty = mirror mode (no GitHub API; refreshes on file age)
 # downloadUrl = "https://mirror.example.com/Merged-IP.mmdb"
 # API-supplied asset links are untrusted: only the exact
-# github.com / objects.githubusercontent.com hosts (https, :443, no
-# userinfo) are accepted, redirects must stay on them, the body is
+# github.com / release-assets.githubusercontent.com /
+# objects.githubusercontent.com hosts (https, :443, no userinfo) are
+# accepted, redirects must stay on them, the body is
 # capped at 512 MiB, and the installed file's SHA-256 is re-checked
 # before a "same tag" restart trusts it.
 # Optional env: OF_GEOIP_GITHUB_TOKEN raises the GitHub API rate

@@ -56,8 +56,9 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// https plus the exact GitHub release hosts so a compromised
 /// release/mirror cannot point the cell at `http://169.254.169.254/`
 /// or an internal https service (SSRF from inside the cluster).
-/// `github.com` serves the release link; `objects.githubusercontent.com`
-/// is where the GitHub CDN redirects the asset body — nothing else is
+/// `github.com` serves the release link; the GitHub CDN redirects the
+/// asset body to `release-assets.githubusercontent.com` (current) or
+/// `objects.githubusercontent.com` (legacy) — nothing else is
 /// acceptable. Operator-configured `downloadUrl` is exempt — its own
 /// https check lives in config.rs.
 fn validate_asset_url(url: &str) -> Result<(), String> {
@@ -74,7 +75,9 @@ fn validate_asset_url(url: &str) -> Result<(), String> {
         return Err(format!("asset url must use port 443: {url}"));
     }
     match parsed.host_str().unwrap_or("") {
-        "github.com" | "objects.githubusercontent.com" => Ok(()),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
+            Ok(())
+        }
         host => Err(format!("asset url host not allowed: {host}")),
     }
 }
@@ -466,6 +469,7 @@ mod tests {
         for ok in [
             "https://github.com/NetworkCats/Merged-IP-Data/releases/download/v1/Merged-IP.mmdb",
             "https://objects.githubusercontent.com/github-production-release-asset/x",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x",
         ] {
             validate_asset_url(ok).unwrap();
         }
@@ -473,6 +477,8 @@ mod tests {
             "http://github.com/x.mmdb",
             "https://github.com.evil.test/x.mmdb",
             "https://evil.githubusercontent.com/x.mmdb",
+            "https://release-assets.githubusercontent.com.evil.test/x.mmdb",
+            "https://release-assets.githubusercontent.com:8443/x.mmdb",
             "https://api.github.com/x.mmdb",
             "https://user:pw@github.com/x.mmdb",
             "https://github.com:8443/x.mmdb",
