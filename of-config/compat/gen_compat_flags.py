@@ -34,8 +34,8 @@ LOCK = pathlib.Path(__file__).parent.parent.parent / "deploy" / "docker" / "work
 # https://raw.githubusercontent.com/cloudflare/workerd/<upstream.commit>/src/workerd/io/compatibility-date.capnp
 # The fork release's own `workerd.capnp` asset is the config schema, NOT
 # this list — vendoring it would drop every `$compatEnableFlag`.
-SOURCE_WORKERD_VERSION = "1.20261217.1"
-SOURCE_CAPNP_SHA256 = "513ff830f6c38e1917bac72f740bfc897f46ce14be5c7eb762c755ed6eef9b9f"
+SOURCE_WORKERD_VERSION = "1.20261223.1"
+SOURCE_CAPNP_SHA256 = "b66beb26d038a6071fd4e3affd5e5bb26051a5182886910ac91bb5b8fad975c2"
 
 _lock = json.loads(LOCK.read_text())
 # A fork pin names its own release (of-<date>-<sha>); the workerd version it is based on lives in
