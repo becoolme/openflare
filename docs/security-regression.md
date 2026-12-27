@@ -211,9 +211,12 @@ rendered config and logs. The binary should come from
   the corpus after the Rust real-workerd tests, against the same verified
   binary. Every pull request therefore reports it, and an automated pin-bump
   PR cannot merge with a failing reproduction.
-- `.github/workflows/pin-workerd.yml` opens the pin PR and, when
-  `GITHUB_TOKEN` does not trigger `pull_request` checks, dispatches `ci.yml`
-  on the branch, so the same suite still runs.
+- `.github/workflows/pin-workerd.yml` opens its pin PR with a dedicated
+  GitHub App installation token, so the PR's normal `pull_request` checks
+  start on their own. The workflow's `GITHUB_TOKEN` stays read-only; the App
+  client id and private key are stored in the
+  `APP_WORKERD_PIN_CLIENT_ID` and `APP_WORKERD_PIN_PRIVATE_KEY` Actions
+  secrets, and the workflow fails with a clear error when either is missing.
 - `.github/workflows/security-regression.yml` runs the corpus nightly
   against the pinned binary and uploads `security.json`/`security.md`. It is
   useful when no pin bump was proposed, and for rerunning the corpus after an

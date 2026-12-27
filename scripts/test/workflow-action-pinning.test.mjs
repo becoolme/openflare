@@ -14,10 +14,10 @@ const byName = new Map(workflows.map(({ name, source }) => [name, source]));
 const pinWorkflow = byName.get("pin-workerd.yml");
 const releaseWorkflow = byName.get("release.yml");
 
-// The pin job can push branches, open pull requests and dispatch workflows
-// with GITHUB_TOKEN, and the release workflow publishes artifacts with a
-// write-scoped token. Every action those workflows run must therefore be an
-// immutable commit, not a tag the action's owner can move.
+// The pin job mints a write-scoped GitHub App token for the push and pull
+// request, and the release workflow publishes artifacts with a write-scoped
+// token. Every action those workflows run must therefore be an immutable
+// commit, not a tag the action's owner can move.
 function actionUses(source) {
   const entries = [];
   for (const [index, line] of source.split("\n").entries()) {
@@ -46,22 +46,22 @@ function missingVersionComments(source) {
   );
 }
 
-test("pin-workerd keeps the write scope that makes action pinning necessary", () => {
-  for (const permission of ["contents: write", "pull-requests: write", "actions: write"]) {
+test("pin-workerd mints its write scope through a pinned GitHub App action", () => {
+  for (const permission of ["permission-contents: write", "permission-pull-requests: write"]) {
     assert.match(
       pinWorkflow,
       new RegExp(`^\\s+${permission.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "m"),
-      `pin-workerd must still grant ${permission}; review this test if the job no longer writes`,
+      `pin-workerd must still request ${permission}; review this test if the job no longer writes`,
     );
   }
 });
 
 test("pin-workerd pins every action to a full commit SHA", () => {
   const entries = actionUses(pinWorkflow);
-  assert.ok(entries.length >= 2, "the pin workflow must run checkout and setup-node");
+  assert.ok(entries.length >= 3, "the pin workflow must run checkout, setup-node and create-github-app-token");
   assert.deepEqual(
     entries.map(({ value }) => value.slice(0, value.lastIndexOf("@"))).sort(),
-    ["actions/checkout", "actions/setup-node"],
+    ["actions/checkout", "actions/create-github-app-token", "actions/setup-node"],
   );
   assert.deepEqual(unpinnedActions(pinWorkflow), []);
 });

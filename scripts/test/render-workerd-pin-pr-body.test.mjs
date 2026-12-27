@@ -52,7 +52,8 @@ test("renders the bump, the upstream workerd and every digest", () => {
   assert.match(body, new RegExp(`\`workerd.capnp\` sha256: \`${CAPNP}\``));
   // The reproduce command has to name the version the lock records.
   assert.match(body, /--upstream-version 1\.20261120\.1 --check/);
-  assert.match(body, /gh workflow run ci\.yml --ref chore\/pin-workerd-of-20261121-abc1234/);
+  assert.match(body, /GitHub App installation token/);
+  assert.doesNotMatch(body, /gh workflow run|dispatches `ci\.yml`/);
 });
 
 test("takes the upstream version from the lock when no override is given", () => {
