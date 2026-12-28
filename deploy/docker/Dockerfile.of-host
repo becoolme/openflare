@@ -13,14 +13,14 @@
 ARG WORKERD_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_SOURCE=none
 
-FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /build
 COPY . .
 RUN set -eux; \
     cargo build --release --locked -p of-host --bin of-host; \
     install -D -m 0755 target/release/of-host /out/of-host
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS workerd-file
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS workerd-file
 ARG WORKERD_SHA256
 # RV-R83: buildx sets TARGETARCH from --platform; the ELF machine of the
 # supplied binary must match it (a linux-x64 workerd in an arm64 image
@@ -50,7 +50,7 @@ RUN set -eux; \
     esac; \
     install -D -m 0755 /usr/local/bin/workerd /opt/of/workerd
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS workerd-none
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS workerd-none
 RUN install -d /opt/of
 
 FROM workerd-${WORKERD_SOURCE} AS workerd-pick
@@ -60,7 +60,7 @@ FROM workerd-${WORKERD_SOURCE} AS workerd-pick
 # state dirs) is part of the support contract for a supervisor; slim
 # gives /bin/sh + coreutils at ~30MB. Root filesystem stays read-only
 # in the manifests — writable state lives on the mounted volume.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 ARG OF_UID=10001
 ARG OF_GID=10001
 # MIG-10: ca-certificates is LOAD-BEARING — workerd's outbound-network
