@@ -1092,6 +1092,26 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
     assert!(state.head_peak.load(Ordering::SeqCst) <= R2_LIST_METADATA_CONCURRENCY);
 }
 
+/// Return the mock's HEAD count once no HEAD is in flight and the count has
+/// stayed the same for a short window, so requests sent before a failure are
+/// counted before a test compares against later activity.
+async fn settled_head_requests(state: &MetadataMockState) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut last = state.head_requests.load(Ordering::SeqCst);
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = state.head_requests.load(Ordering::SeqCst);
+        if now == last && state.head_current.load(Ordering::SeqCst) == 0 {
+            return now;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "metadata HEADs kept starting after the failure: {now}"
+        );
+        last = now;
+    }
+}
+
 #[tokio::test]
 async fn metadata_error_fails_the_page_and_cancels_remaining_heads() {
     let keys: Vec<String> = (0..100).map(|i| format!("key-{i:04}")).collect();
@@ -1104,7 +1124,11 @@ async fn metadata_error_fails_the_page_and_cancels_remaining_heads() {
         .await
         .expect_err("a rejected metadata HEAD must fail the page");
     assert!(matches!(err, ProviderError::R2ProviderAuth(_)));
-    let started = state.head_requests.load(Ordering::SeqCst);
+    // The mock counts a HEAD when its handler thread reads the request, so a
+    // request the client sent before the failure can still be counted a
+    // moment after `list` returns. Wait for the in-flight count to drain and
+    // the total to stay unchanged before taking the baseline.
+    let started = settled_head_requests(&state).await;
     assert!(
         started < 100,
         "the failing page must not run every HEAD: {started}"
