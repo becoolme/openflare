@@ -54,7 +54,7 @@ mod tests {
 
     #[test]
     fn serialized_limit_includes_escapes_metadata_and_envelope() {
-        let request = |n| serde_json::json!({"key":"中文","value":format!("\n{}", "x".repeat(n)), "metadata":{"a":"✨"}});
+        let request = |n| serde_json::json!({"key":"éλ","value":format!("\n{}", "x".repeat(n)), "metadata":{"a":"✨"}});
         let overhead =
             serde_json::to_vec(&scoped_cell_op_body("KV_PUT", request(0), MAX, "kv").unwrap())
                 .unwrap()
