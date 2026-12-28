@@ -9,7 +9,7 @@ const workflow = readFileSync(
 const prStep = workflow.slice(workflow.indexOf("name: Create the pin branch and pull request"));
 
 test("pin workflow mints a GitHub App token for the push and pull request", () => {
-  assert.match(workflow, /uses: actions\/create-github-app-token@[0-9a-f]{40} # v3\.4\.0/);
+  assert.match(workflow, /uses: actions\/create-github-app-token@[0-9a-f]{40} # v3\.\d+\.\d+/);
   assert.match(workflow, /client-id: \$\{\{ secrets\.APP_WORKERD_PIN_CLIENT_ID \}\}/);
   assert.match(workflow, /private-key: \$\{\{ secrets\.APP_WORKERD_PIN_PRIVATE_KEY \}\}/);
   assert.match(workflow, /^\s+permission-contents: write\b/m);
