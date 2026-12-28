@@ -7,7 +7,7 @@ use super::cell_ops::{
 };
 use super::output::{json_mode, print_json};
 use super::plane::{cell_op_wait_ms, plane_context, resource_list, wait_plane_op};
-use std::io::Read;
+
 use std::path::Path;
 
 async fn r2_cell_op(
@@ -207,19 +207,7 @@ fn r2_put_body(args: &[String], pos: &[String]) -> Result<Vec<u8>, String> {
     }
     let body = match (inline, file) {
         (Some(body), None) if !pipe => body.as_bytes().to_vec(),
-        (None, Some("-")) | (None, None) => {
-            // `--pipe` is the explicit wrangler spelling of this same stdin
-            // mode; keeping stdin as the default preserves the original `of`
-            // contract and makes `--file -` unambiguous.
-            let mut body = Vec::new();
-            std::io::stdin()
-                .read_to_end(&mut body)
-                .map_err(|e| format!("read r2 object body from stdin: {e}"))?;
-            body
-        }
-        (None, Some(path)) if !pipe => {
-            std::fs::read(path).map_err(|e| format!("read r2 object file '{path}': {e}"))?
-        }
+        (None, path) => super::storage_input::read(path, 4, "r2 object body")?,
         _ => unreachable!("conflicting r2 put inputs rejected above"),
     };
     if body.len() > 4 * 1024 * 1024 {

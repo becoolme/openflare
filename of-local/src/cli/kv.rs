@@ -7,7 +7,6 @@ use super::cell_ops::{
 };
 use super::output::print_json;
 use super::plane::{cell_op_wait_ms, plane_context, resource_list};
-use std::io::Read;
 
 const KV_VALUE_OPTIONS: &[&str] = &[
     "--profile",
@@ -188,15 +187,7 @@ fn kv_put_value(args: &[String], pos: &[String]) -> Result<String, String> {
     let value = match (inline, path) {
         (Some(_), Some(_)) => return Err("use either an inline value or --path, not both".into()),
         (Some(value), None) => value.clone(),
-        (None, Some("-")) | (None, None) => {
-            let mut value = String::new();
-            std::io::stdin()
-                .read_to_string(&mut value)
-                .map_err(|e| format!("read kv value from stdin: {e}"))?;
-            value
-        }
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .map_err(|e| format!("read kv value file '{path}': {e}"))?,
+        (None, path) => super::storage_input::text(path, 1, "kv value")?,
     };
     if value.len() > 1024 * 1024 {
         return Err("kv value must be at most 1 MiB for control-plane ops".into());
@@ -270,17 +261,7 @@ fn kv_bulk_input(pos: &[String]) -> Result<String, String> {
     if !(2..=3).contains(&pos.len()) {
         return Err("usage: of kv bulk put|delete [json-file|-] [namespace args]".into());
     }
-    let raw = match pos.get(2).map(String::as_str) {
-        None | Some("-") => {
-            let mut raw = String::new();
-            std::io::stdin()
-                .read_to_string(&mut raw)
-                .map_err(|e| format!("read kv bulk JSON from stdin: {e}"))?;
-            raw
-        }
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| format!("read kv bulk JSON file '{path}': {e}"))?,
-    };
+    let raw = super::storage_input::text(pos.get(2).map(String::as_str), 8, "kv bulk JSON")?;
     if raw.is_empty() {
         return Err("kv bulk input must be a non-empty JSON array".into());
     }
@@ -290,10 +271,9 @@ fn kv_bulk_input(pos: &[String]) -> Result<String, String> {
 fn kv_bulk_json_array(raw: &str, action: &str) -> Result<Vec<serde_json::Value>, String> {
     let parsed: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("kv bulk {action} input must be a JSON array: {e}"))?;
-    let values = parsed
-        .as_array()
-        .ok_or_else(|| format!("kv bulk {action} input must be a JSON array"))?
-        .clone();
+    let serde_json::Value::Array(values) = parsed else {
+        return Err(format!("kv bulk {action} input must be a JSON array"));
+    };
     if values.is_empty() || values.len() > 1000 {
         return Err(format!("kv bulk {action} accepts 1-1000 entries"));
     }
