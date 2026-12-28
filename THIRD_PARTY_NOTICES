@@ -241,7 +241,7 @@ Components and declared license expressions:
 - lz4_flex 0.14.2: MIT
 - matchers 0.2.0: MIT
 - matchit 0.8.4: MIT AND BSD-3-Clause
-- maxminddb 0.33.0: ISC
+- maxminddb 0.34.1: ISC
 - md5 0.8.1: Apache-2.0 OR MIT
 - memchr 2.8.3: Unlicense OR MIT
 - mime 0.3.17: MIT OR Apache-2.0
@@ -11448,7 +11448,7 @@ third-party/chromium/LICENSE.
 ### ISC License
 
 Used by:
-- maxminddb 0.33.0
+- maxminddb 0.34.1
 
 ISC License
 

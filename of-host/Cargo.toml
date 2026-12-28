@@ -29,7 +29,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 libc = "0.2"
-maxminddb = "0.33"
+maxminddb = "0.34"
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }
