@@ -18,7 +18,7 @@ pub const TOKEN_FILE_NAME: &str = cell_controller::control_auth::TOKEN_FILE_NAME
 pub fn token_path(root: &Path) -> PathBuf {
     let from_config = std::fs::read_to_string(crate::layout::config_dir(root).join("of-host.toml"))
         .ok()
-        .and_then(|text| text.parse::<toml::Value>().ok())
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
         .and_then(|value| {
             value
                 .get("desired")?
