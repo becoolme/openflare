@@ -384,7 +384,7 @@ fn seq() -> u64 {
 pub(crate) fn host_quotas_enforced(root: &Path) -> bool {
     std::fs::read_to_string(root.join("config/of-host.toml"))
         .ok()
-        .and_then(|raw| raw.parse::<toml::Value>().ok())
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
         .and_then(|doc| {
             doc.get("render")
                 .map(|r| r.get("quotas").and_then(|v| v.as_bool()).unwrap_or(true))
@@ -399,8 +399,7 @@ fn read_host_config(root: &Path) -> Result<Option<HostCfg>, LocalError> {
         Ok(r) => r,
         Err(_) => return Ok(None),
     };
-    let doc: toml::Value = raw
-        .parse()
+    let doc: toml::Value = toml::from_str(&raw)
         .map_err(|_| LocalError::Op("deploy check", "of-host.toml parse".into()))?;
     // Only a render-capable host root opts in: `of init` always
     // writes `[render]`; a toml without it (stub, serve-only, custom)

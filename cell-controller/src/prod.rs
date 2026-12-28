@@ -440,7 +440,7 @@ fn default_replicas() -> u32 {
 /// grows first during a plane-first upgrade.
 fn parse_config(text: &str) -> Result<(ProdConfig, Vec<String>), toml::de::Error> {
     let mut ignored = BTreeSet::new();
-    let config = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
+    let config = serde_ignored::deserialize(toml::Deserializer::parse(text)?, |path| {
         if let serde_ignored::Path::Map {
             parent: serde_ignored::Path::Root,
             key,
