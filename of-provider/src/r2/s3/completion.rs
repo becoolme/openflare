@@ -1,8 +1,8 @@
 //! Durable, bounded completion evidence for S3 multipart retries.
 //!
 //! Each upload attempt gets one small marker object under a reserved
-//! top-level prefix. A marker is written as pending before the Complete
-//! request and promoted to committed only after the commit is confirmed.
+//! top-level prefix. Create saves the upload identity, Complete adds the
+//! expected composite etag, and only a matching HEAD can add metadata.
 //! Markers are keyed per exact upload id, carry their own expiry, and are
 //! garbage-collected on later writes (expired first, then oldest past the
 //! per-bucket cap).
@@ -26,7 +26,7 @@ const COMPLETION_PREFIX: &str = "of-mp-complete";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CompletionMarker {
+pub(super) struct CompletionMarker {
     upload_id: String,
     key: String,
     expected_etag: String,
@@ -37,6 +37,14 @@ struct CompletionMarker {
     expected_uploaded: Option<i64>,
     /// Present only once this exact upload is proven committed.
     metadata: Option<R2ObjectMetadata>,
+}
+
+impl CompletionMarker {
+    fn matches_object(&self, metadata: &R2ObjectMetadata) -> bool {
+        self.expected_version.as_ref() == Some(&metadata.version)
+            && self.expected_uploaded == Some(metadata.uploaded)
+            && etag_matches(&self.expected_etag, &metadata.etag)
+    }
 }
 
 /// Create-time identity for in-flight uploads on this provider instance.
@@ -299,34 +307,91 @@ impl S3R2Provider {
         }
     }
 
-    pub(super) async fn record_pending_completion(
+    // Persist the create-time identity before handing the id to a caller.
+    // An empty etag represents a creation, never evidence of a completion.
+    // The in-memory session also works when durable markers are unavailable.
+    pub(super) async fn record_upload_intent(
         &self,
         ctx: &BindingContext,
         upload_id: &str,
         key: &str,
-        expected_etag: &str,
-    ) {
+        expected_etag: Option<&str>,
+    ) -> Result<CompletionMarker, ProviderError> {
         let now = now_ms();
         let (tenant, bucket) = Self::upload_scope(ctx);
-        let expected = self.sessions.get(tenant, bucket, upload_id, now);
+        let (version, uploaded) = match self.sessions.get(tenant, bucket, upload_id, now) {
+            Some(identity) => identity,
+            None => {
+                // A different replica may have created the upload. Never
+                // replace its identity with an etag-only pending marker.
+                let previous = self
+                    .read_completion_marker(ctx, upload_id, ctx.remaining())
+                    .await?
+                    .filter(|m| m.upload_id == upload_id && m.key == key && m.expires_at_ms > now)
+                    .ok_or(ProviderError::R2ResultUnknown(None))?;
+                previous
+                    .expected_version
+                    .zip(previous.expected_uploaded)
+                    .ok_or(ProviderError::R2ResultUnknown(None))?
+            }
+        };
         let marker = CompletionMarker {
             upload_id: upload_id.to_string(),
             key: key.to_string(),
-            expected_etag: expected_etag.to_string(),
-            expires_at_ms: now.saturating_add(self.config.multipart_ttl_ms),
-            expected_version: expected.as_ref().map(|(version, _)| version.clone()),
-            expected_uploaded: expected.map(|(_, uploaded)| uploaded),
+            expected_etag: expected_etag.unwrap_or_default().to_string(),
+            expires_at_ms: uploaded.saturating_add(self.config.multipart_ttl_ms),
+            expected_version: Some(version),
+            expected_uploaded: Some(uploaded),
             metadata: None,
         };
-        // GC is opportunistic: the lock is provider-wide (shared by every
-        // tenant), so a slow LIST for one scope must not stall other
-        // completes or consume their request budget before Complete.
-        if let Ok(_gc) = self.completion_markers.try_lock() {
-            self.gc_completion_markers(ctx).await;
+        // Collect before adding a new marker. Never wait for another
+        // tenant's LIST or evict our own identity during confirmation.
+        if expected_etag.is_none() {
+            if let Ok(_gc) = self.completion_markers.try_lock() {
+                self.gc_completion_markers(ctx).await;
+            }
         }
         let _ = self
             .write_completion_marker(ctx, &marker, ctx.remaining())
             .await;
+        Ok(marker)
+    }
+
+    /// Both a successful Complete and a lost response race with other
+    /// writers to this key. Identical part bytes alone cannot select a writer.
+    pub(super) async fn confirm_completion_head(
+        &self,
+        ctx: &BindingContext,
+        physical: &str,
+        marker: &CompletionMarker,
+        result_etag: Option<&str>,
+        ssec: Option<&R2SsecKey>,
+    ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
+        let headers = match self.s3_head(physical, ssec, ctx.remaining()).await {
+            Ok(Some(headers)) => headers,
+            Ok(None) if result_etag.is_none() => {
+                // A still-live upload can retry on another replica.
+                return Err(ProviderError::R2ProviderUnavailable(None));
+            }
+            Ok(None) => return Err(ProviderError::R2ResultUnknown(None)),
+            Err(e) => return Err(ProviderError::R2ResultUnknown(e.upstream_detail().cloned())),
+        };
+        let committed = self.decode_head(&marker.key, &headers, None)?;
+        if !marker.matches_object(&committed)
+            || result_etag.is_some_and(|etag| !etag_matches(etag, &committed.etag))
+        {
+            return Err(ProviderError::R2ResultUnknown(None));
+        }
+        self.record_committed_completion(
+            ctx,
+            &marker.upload_id,
+            &marker.key,
+            &marker.expected_etag,
+            &committed,
+        )
+        .await;
+        self.forget_upload_key(ctx, &marker.upload_id);
+        Ok(Some(committed.completed_multipart()))
     }
 
     pub(super) async fn record_committed_completion(
@@ -424,23 +489,8 @@ impl S3R2Provider {
         // whose body matches this exact upload attempt).
         match self.s3_head(physical, ssec, ctx.remaining()).await {
             Ok(Some(headers)) => {
-                let head_etag = headers
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.trim_matches('"').to_string())
-                    .unwrap_or_default();
-                if !etag_matches(&head_etag, expected_etag) {
-                    return Err(ProviderError::R2MultipartInvalid);
-                }
                 let metadata = self.decode_head(key, &headers, None)?;
-                if marker
-                    .expected_version
-                    .as_deref()
-                    .is_some_and(|version| metadata.version != version)
-                    || marker
-                        .expected_uploaded
-                        .is_some_and(|uploaded| metadata.uploaded != uploaded)
-                {
+                if !marker.matches_object(&metadata) {
                     return Err(ProviderError::R2MultipartInvalid);
                 }
                 self.record_committed_completion(ctx, upload_id, key, expected_etag, &metadata)
