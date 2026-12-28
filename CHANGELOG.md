@@ -13,11 +13,59 @@ or minor releases and are called out explicitly.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-28
+
 ### Added
 
 - Added `of features list|impact|enable|disable|reset` to read and switch
   control-plane features for a team or, with the master admin token, the
   installation.
+- Added the runtime side of lost-cell recovery: cross-cell Durable Object
+  failover fences relayed by the cell-controller, object-store D1 writer
+  takeover, container migration prepare ops, and placement generation, D1
+  takeover and storage-domain fingerprint capabilities in the ACK.
+- Added shared object-store cron leases bound to cell instances, with a
+  bound on concurrent scoped lease claims.
+- Exported Durable Objects from cold storage.
+
+### Changed
+
+- Pinned workerd to the OpenFlare build `of-20261227-69fd2c2`
+  (upstream `v1.20261223.1`).
+- A tenant cold start after a host restart now holds ingress requests
+  instead of answering `503 host_starting`, and fails fast when a tenant
+  launch keeps failing.
+- A Durable Object class that fails to launch is left out behind a
+  stand-in that answers with a retryable error, and a background probe
+  switches back to the full generation once it passes. Restore time no
+  longer counts against the launch budget, the integrity check has a
+  per-class deadline, and unfinished checks raise an alert and are
+  re-checked.
+- Releases ship third-party license texts and notices, checked on pull
+  requests.
+
+### Security
+
+- Required a bearer token on control listener admin routes.
+- Confined the container create network mode to sidecar or session
+  networks.
+- Redacted credentials from cell-controller and SQL Debug output and
+  tightened secret file checks.
+- Verified the upload identity before confirming an R2 multipart write,
+  and required evidence for multipart retries.
+
+### Fixed
+
+- Accepted the GitHub release-assets CDN host for GeoIP downloads, so
+  country analytics no longer fall back to unknown.
+- Bounded Durable Object snapshot disk use, the local restore scan and S3
+  list metadata HEAD fanout; fsynced parent directories in WAL replay.
+- Kept R2 delimiter groups unique across pages, excluded lock-only
+  directories from filesystem listings, fenced delayed KV cache fills,
+  preserved the expired queue retention boundary and retired expired HTTP
+  DLQ outbox rows.
+- Hardened SQL writer takeover retries and reclaimed idle snapshots with a
+  timer and byte budget.
 
 ## [0.1.22] - 2026-12-22
 
@@ -354,6 +402,7 @@ or minor releases and are called out explicitly.
 - Published Linux and macOS CLI binaries with checksums and the installer
   script.
 
+[0.1.23]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.23
 [0.1.22]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.22
 [0.1.21]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.21
 [0.1.20]: https://github.com/becoolme/openflare/releases/tag/of-v0.1.20
