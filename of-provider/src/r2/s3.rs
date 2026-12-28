@@ -662,57 +662,6 @@ impl S3R2Provider {
         Ok(out)
     }
 
-    /// Post-failure verification for an ambiguous
-    /// `CompleteMultipartUpload`: HEAD the object; commit is confirmed
-    /// only when its etag equals the composite derived from the
-    /// request's own part etags (same model as `put`'s version check).
-    /// Anything else → `R2_RESULT_UNKNOWN`, never a false success.
-    async fn confirm_ambiguous_complete(
-        &self,
-        ctx: &BindingContext,
-        physical: &str,
-        key: &str,
-        upload_id: &str,
-        expected_etag: &str,
-        ssec: Option<&R2SsecKey>,
-    ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
-        match self.s3_head(physical, ssec, ctx.remaining()).await {
-            Ok(Some(headers)) => {
-                let head_etag = headers
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.trim_matches('"').to_string())
-                    .unwrap_or_default();
-                if etag_matches(&head_etag, expected_etag) {
-                    let committed = self.decode_head(key, &headers, None)?;
-                    self.record_committed_completion(
-                        ctx,
-                        upload_id,
-                        key,
-                        expected_etag,
-                        &committed,
-                    )
-                    .await;
-                    Ok(Some(committed.completed_multipart()))
-                } else {
-                    // Object exists but under a different etag — the
-                    // state is real but not ours to explain.
-                    Err(ProviderError::R2ResultUnknown(None))
-                }
-            }
-            // HEAD 404: the object definitively did NOT commit — a
-            // retryable service failure, not an unknown.
-            Ok(None) => {
-                self.clear_completion_marker(ctx, upload_id).await;
-                Err(ProviderError::R2ProviderUnavailable(None))
-            }
-            // The confirmation itself failed — its detail (e.g. an
-            // upstream auth rejection) is the operator's only window
-            // into WHY the outcome is unconfirmable.
-            Err(e) => Err(ProviderError::R2ResultUnknown(e.upstream_detail().cloned())),
-        }
-    }
-
     /// Read a non-2xx S3 error body and map to a typed error. The
     /// upstream `<Code>` drives classification (a 404 is `NoSuchUpload`
     /// OR `NoSuchBucket` — opposite families — so the status alone
@@ -1298,6 +1247,9 @@ impl R2Provider for S3R2Provider {
                 now,
             );
         }
+        let _ = self
+            .record_upload_intent(ctx, &parsed.upload_id, key, None)
+            .await;
         Ok(MultipartCreateResult {
             upload_id: parsed.upload_id,
             expires_at_ms,
@@ -1378,9 +1330,8 @@ impl R2Provider for S3R2Provider {
         parts: &[R2UploadedPart],
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
         validate_complete_parts(parts)?;
-        // Etag hex-format check + expected composite — derivable from
-        // the request itself, so an ambiguous complete can be confirmed
-        // by comparing HEAD's etag to this value.
+        // The composite etag verifies the parts. The create-time identity
+        // identifies this upload even if another writer used the same parts.
         let expected_etag = multipart_etag(
             &parts
                 .iter()
@@ -1452,8 +1403,9 @@ impl R2Provider for S3R2Provider {
                 .collect(),
         })
         .map_err(|_| ProviderError::Internal)?;
-        self.record_pending_completion(ctx, upload_id, key, &expected_etag)
-            .await;
+        let marker = self
+            .record_upload_intent(ctx, upload_id, key, Some(&expected_etag))
+            .await?;
         let req = SignedRequest {
             method: reqwest::Method::POST,
             path: format!(
@@ -1482,15 +1434,8 @@ impl R2Provider for S3R2Provider {
             Err(e) => {
                 return match e {
                     ProviderError::R2ProviderUnavailable(_) => {
-                        self.confirm_ambiguous_complete(
-                            ctx,
-                            &physical,
-                            key,
-                            upload_id,
-                            &expected_etag,
-                            ssec,
-                        )
-                        .await
+                        self.confirm_completion_head(ctx, &physical, &marker, None, ssec)
+                            .await
                     }
                     _ => Err(e),
                 };
@@ -1547,15 +1492,8 @@ impl R2Provider for S3R2Provider {
                 self.clear_completion_marker(ctx, upload_id).await;
                 Err(classified)
             } else {
-                self.confirm_ambiguous_complete(
-                    ctx,
-                    &physical,
-                    key,
-                    upload_id,
-                    &expected_etag,
-                    ssec,
-                )
-                .await
+                self.confirm_completion_head(ctx, &physical, &marker, None, ssec)
+                    .await
             };
         }
         #[derive(Deserialize)]
@@ -1569,31 +1507,8 @@ impl R2Provider for S3R2Provider {
             .ok()
             .map(|p| p.etag.trim_matches('"').to_string())
             .filter(|e| !e.is_empty());
-        let Some(result_etag) = result_etag else {
-            return self
-                .confirm_ambiguous_complete(ctx, &physical, key, upload_id, &expected_etag, ssec)
-                .await;
-        };
-        // Verify commit: HEAD must show the object with the etag the
-        // complete response reported. Anything else is unconfirmed.
-        match self.s3_head(&physical, ssec, ctx.remaining()).await? {
-            Some(headers) => {
-                let head_etag = headers
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.trim_matches('"').to_string())
-                    .unwrap_or_default();
-                if !etag_matches(&head_etag, &result_etag) {
-                    return Err(ProviderError::R2ResultUnknown(None));
-                }
-                let metadata = self.decode_head(key, &headers, None)?;
-                self.record_committed_completion(ctx, upload_id, key, &expected_etag, &metadata)
-                    .await;
-                self.forget_upload_key(ctx, upload_id);
-                Ok(Some(metadata.completed_multipart()))
-            }
-            None => Err(ProviderError::R2ResultUnknown(None)),
-        }
+        self.confirm_completion_head(ctx, &physical, &marker, result_etag.as_deref(), ssec)
+            .await
     }
 
     async fn abort_multipart(

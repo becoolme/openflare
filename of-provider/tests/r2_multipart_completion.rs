@@ -306,3 +306,78 @@ async fn s3_pending_retry_rejects_same_bytes_overwrite() {
         meta_c
     );
 }
+
+#[tokio::test]
+async fn s3_ambiguous_complete_cannot_claim_an_older_same_bytes_object() {
+    for (restart, label) in [(false, "B"), (true, "B"), (true, "A")] {
+        let (addr, state) = mock_s3();
+        let p = s3_provider(addr);
+        let c = ctx_for_tid(TENANT, BUCKET);
+        let key = "mp/preexisting";
+        let (old_id, old_part) = upload_single(&p, &c, key, "A").await;
+        let old = p
+            .complete_multipart(&c, key, &old_id, &[old_part])
+            .await
+            .unwrap()
+            .unwrap();
+        let (id, part) = upload_single(&p, &c, key, label).await;
+        let p = if restart { s3_provider(addr) } else { p };
+        state.lock().unwrap().complete_fault = Some((CompleteFault::Status500, false));
+        let outcome = p
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await;
+        assert!(
+            matches!(outcome, Err(ProviderError::R2ResultUnknown(_))),
+            "{outcome:?}"
+        );
+
+        // A real commit of the same bytes must still be confirmable after
+        // switching replicas, even when the successful response was lost.
+        let next = s3_provider(addr);
+        state.lock().unwrap().complete_fault = Some((CompleteFault::Status500, true));
+        let committed = next
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(committed.version, old.version);
+        assert_eq!(committed.custom_metadata.as_ref().unwrap()["k"], label);
+        assert_eq!(
+            s3_provider(addr)
+                .complete_multipart(&c, key, &id, &[part])
+                .await
+                .unwrap()
+                .unwrap(),
+            committed
+        );
+    }
+}
+
+#[tokio::test]
+async fn s3_an_uncommitted_attempt_does_not_leave_a_success_marker() {
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let key = "mp/uncommitted";
+    let (old, first) = upload_single(&p, &c, key, "old").await;
+    p.complete_multipart(&c, key, &old, &[first])
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, part) = upload_single(&p, &c, key, "new").await;
+    state.lock().unwrap().complete_fault = Some((CompleteFault::Status500, false));
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ResultUnknown(_))
+    ));
+    p.abort_multipart(&c, key, &id).await.unwrap();
+    for provider in [p, s3_provider(addr)] {
+        assert!(matches!(
+            provider
+                .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+                .await,
+            Err(ProviderError::R2MultipartInvalid)
+        ));
+    }
+}
