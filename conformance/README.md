@@ -239,15 +239,20 @@ environment. A repository maintainer must create that environment, restrict
 deployments to `main`, and add `CF_API_TOKEN` and
 `CF_ACCOUNT_ID` there before the scheduled comparison can use the real
 account. Do not require manual environment approval for this job: the weekly
-run is unattended and would wait instead of producing evidence. Do not paste
-credential values into issues, pull requests or workflow logs.
+run is unattended and would wait instead of producing evidence. Do not add
+same-named repository or organization secrets for this workflow: they are
+also visible to the job and would bypass the approved environment boundary
+without being distinguishable in the run. Do not paste credential values
+into issues, pull requests or workflow logs.
 
 If either secret is absent, the workflow still fails, but first publishes
 `diff.json` and `diff.md` with status `configuration-unavailable`; that
 artifact means no comparison ran and is neither a parity pass nor a
-parity failure. Once configuration is available, `diff.mjs` exits 1 on
-any `diverged`/`missing` case unless `--no-fail`; `not-recorded`
-verdicts mean one side ran without `--record`.
+parity failure. A completed comparison instead carries status
+`comparison-completed` and `comparisonCompleted: true` in `diff.json`,
+whether or not individual cases diverged. Once configuration is available,
+`diff.mjs` exits 1 on any `diverged`/`missing` case unless `--no-fail`;
+`not-recorded` verdicts mean one side ran without `--record`.
 
 ## Running against workerd's bundled modules
 

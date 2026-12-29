@@ -15,9 +15,10 @@ name: Conformance diff vs Cloudflare
 # Secrets required: CF_API_TOKEN (Workers + KV/R2/D1/queues edit) and
 # CF_ACCOUNT_ID. The approved location is the `cloudflare-conformance`
 # GitHub environment, so environment deployment rules can protect the real
-# account credentials. Repository secrets remain visible to the job as a
-# fallback for manual testing, but the scheduled credential should live on
-# the environment.
+# account credentials. Do not use same-named repository or organization
+# secrets for the scheduled evidence: GitHub Actions would also expose them
+# to the job, bypassing the environment boundary without making that source
+# visible to the preflight.
 
 on:
   workflow_dispatch:
@@ -65,7 +66,7 @@ jobs:
           if [ -n "$missing" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "missing=$missing" >> "$GITHUB_OUTPUT"
-            echo "::warning::Cloudflare configuration unavailable: missing $missing in the cloudflare-conformance environment"
+            echo "::warning::Cloudflare configuration unavailable: missing $missing for the cloudflare-conformance job"
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
             echo "missing=" >> "$GITHUB_OUTPUT"

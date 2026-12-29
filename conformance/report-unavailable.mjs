@@ -76,10 +76,12 @@ export function renderUnavailableMarkdown(report) {
     "## Required maintainer action",
     "",
     `Add the missing secrets to the \`${report.configuration.environment}\` ` +
-      "GitHub environment with the repository's approved deployment restrictions, " +
-      "then rerun the weekly workflow or dispatch it manually. After configuration " +
-      "is available, the same artifact path contains the complete field-by-field " +
-      "comparison and any divergence is reported as a parity failure.",
+      "GitHub environment and restrict deployments to `main`. Do not require " +
+      "manual environment approval for this job: the weekly run is unattended " +
+      "and would wait instead of producing evidence. Then rerun the workflow. " +
+      "After configuration is available, the same artifact path contains the " +
+      "complete field-by-field comparison and any divergence is reported as a " +
+      "parity failure.",
     "",
   ].join("\n");
 }

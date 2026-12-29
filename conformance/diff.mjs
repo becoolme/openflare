@@ -128,6 +128,9 @@ export function diffReports(a, b) {
   for (const c of cases) summary[c.verdict] = (summary[c.verdict] ?? 0) + 1;
   return {
     schemaVersion: 1,
+    type: "conformance-diff",
+    status: "comparison-completed",
+    comparisonCompleted: true,
     generatedAt: new Date().toISOString(),
     a: { url: a.url, stack: a.stack, generatedAt: a.generatedAt },
     b: { url: b.url, stack: b.stack, generatedAt: b.generatedAt },

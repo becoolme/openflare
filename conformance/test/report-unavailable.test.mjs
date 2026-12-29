@@ -55,6 +55,8 @@ test("renderUnavailableMarkdown distinguishes configuration absence from parity 
   assert.match(markdown, /not a\s+Cloudflare parity failure/);
   assert.match(markdown, /`CF_API_TOKEN`/);
   assert.match(markdown, /`cloudflare-conformance`/);
+  assert.match(markdown, /restrict deployments to `main`/);
+  assert.match(markdown, /Do not require\s+manual environment approval/);
   assert.match(markdown, /complete field-by-field\s+comparison/);
 });
 
