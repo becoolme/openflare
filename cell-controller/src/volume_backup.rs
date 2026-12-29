@@ -271,13 +271,13 @@ impl BackupPlane {
         if !safe_id(cell_id) {
             return Err("backup plane cell id is invalid".into());
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("backup plane http client: {e}"))?;
-        let s3 = reqwest::Client::builder()
+        let s3 = of_tls::client_builder()
             .timeout(part_timeout)
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())

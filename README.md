@@ -141,6 +141,7 @@ control plane — is documented in [`docs/metering.md`](docs/metering.md).
 | `of-container-agent` | per-tenant Docker API proxy that runs Durable Object containers (experimental) |
 | `of-container-gateway` | project-network DNS and container → Worker gateway for standalone containers (experimental) |
 | `of-securefs` | hardened shared-filesystem helpers (0700 dirs, atomic writes, safe path segments) |
+| `of-tls` | operator-supplied extra TLS trust anchors (`OF_TLS_EXTRA_CA_FILE`) for outbound HTTPS from `of-host` and `cell-controller` |
 | `of-objstore`, `of-metrics` | shared object-store and metrics helpers |
 | `facade/` | TypeScript system workers that expose bindings to user code inside workerd |
 | `contract/` | cross-language contract fixtures (TS ⇄ Rust) and drift checks |

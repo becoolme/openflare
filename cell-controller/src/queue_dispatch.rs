@@ -263,7 +263,7 @@ impl QueueSqlClient {
                 return Err("of-sql addr scheme must be http(s)".into());
             }
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .redirect(reqwest::redirect::Policy::none())
@@ -612,7 +612,7 @@ impl HttpQueueInvoker {
             }
             map.insert(id.clone(), base.trim_end_matches('/').to_string());
         }
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()

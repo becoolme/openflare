@@ -16,6 +16,7 @@ members = [
     "of-config",
     "of-provider",
     "of-securefs",
+    "of-tls",
     "of-host",
     "cell-controller",
     "of-local",

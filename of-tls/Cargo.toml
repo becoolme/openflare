@@ -1,0 +1,17 @@
+[package]
+name = "of-tls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Operator-supplied extra TLS trust anchors (OF_TLS_EXTRA_CA_FILE) for the outbound HTTPS clients of of-host and cell-controller, added on top of the bundled webpki roots."
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+# Test-only certificate minting and a loopback TLS server, aws-lc-rs backend
+# like the of-provider TLS tests (no second crypto stack in the build).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = "0.23"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio-rustls = "0.26"

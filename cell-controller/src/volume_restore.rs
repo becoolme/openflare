@@ -395,13 +395,13 @@ impl RestorePlane {
         if !safe_id(cell_id) {
             return Err("restore plane cell id is invalid".into());
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("restore plane http client: {e}"))?;
-        let object = reqwest::Client::builder()
+        let object = of_tls::client_builder()
             .timeout(download_timeout)
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())

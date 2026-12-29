@@ -48,7 +48,7 @@ impl D1CapabilityProbe {
         // The probe runs before reconcile, so the data-plane request timeout
         // (an op execution tuning) must be capped tightly for this cheap read.
         let timeout = Duration::from_secs(config.timeout_secs.max(1)).min(PROBE_TIMEOUT_CAP);
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .redirect(reqwest::redirect::Policy::none())

@@ -458,7 +458,7 @@ impl HttpRenderInputsSource {
             }
             other => return Err(format!("render-inputs url scheme {other:?} unsupported")),
         }
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|e| format!("client: {e}"))?;

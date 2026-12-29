@@ -376,7 +376,7 @@ impl HttpBrowserRunArtifactSink {
         if !valid_id(cell_id) {
             return Err("browser artifact cell id is invalid".into());
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()
@@ -470,7 +470,7 @@ impl BrowserRunExecutor {
             ));
         }
         let timeout = Duration::from_millis(config.timeout_ms);
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .redirect(reqwest::redirect::Policy::none())

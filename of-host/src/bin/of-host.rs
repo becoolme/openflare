@@ -73,6 +73,17 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // Extra plane CA anchors (OF_TLS_EXTRA_CA_FILE) must be in place before
+    // any HTTPS client is built. A configured but unusable bundle is fatal.
+    match of_tls::init_from_env() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(anchors = n, "extra TLS trust anchors loaded"),
+        Err(e) => {
+            tracing::error!(error = %e, "extra TLS trust anchors unusable");
+            eprintln!("of-host: {e}");
+            return ExitCode::from(2);
+        }
+    }
     // PREVIEW ACCESS: resolve the domain + verification key at startup
     // (after the subscriber, so the "domain without a secret" warning
     // is actually emitted). A configured-but-broken secret fails

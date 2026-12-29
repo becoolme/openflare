@@ -124,7 +124,7 @@ pub async fn run(
 ) {
     let token = std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty());
     let build = |redirect: reqwest::redirect::Policy| {
-        reqwest::Client::builder()
+        of_tls::client_builder()
             .user_agent(concat!("of-host/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .redirect(redirect)

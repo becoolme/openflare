@@ -93,7 +93,7 @@ impl HttpDesiredSource {
         timeout: Duration,
         plan: RetryPlan,
     ) -> Result<Self, SourceError> {
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|_| SourceError::Transport)?;

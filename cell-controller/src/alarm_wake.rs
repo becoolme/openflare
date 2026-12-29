@@ -111,7 +111,7 @@ pub struct HttpAlarmWake {
 
 impl HttpAlarmWake {
     pub fn new(pods: &[(String, String)], timeout: Duration) -> Result<Self, String> {
-        let client = Client::builder()
+        let client = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|e| format!("alarm wake client: {e}"))?;

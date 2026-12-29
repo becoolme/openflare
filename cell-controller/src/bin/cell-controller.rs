@@ -53,6 +53,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .json()
         .init();
 
+    // Extra plane CA anchors (OF_TLS_EXTRA_CA_FILE) must be in place before
+    // any HTTPS client is built. A configured but unusable bundle is fatal.
+    match of_tls::init_from_env() {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(anchors = n, "extra TLS trust anchors loaded"),
+        Err(e) => {
+            tracing::error!(error = %e, "extra TLS trust anchors unusable");
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+
     let config_path = std::env::args().nth(1).unwrap_or_else(default_config_path);
     // All construction goes through `prod::` — the SAME path tests
     // exercise (T13/H1); nothing here may re-wire deps by hand.

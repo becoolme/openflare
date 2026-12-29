@@ -286,7 +286,7 @@ impl DoPreDeployExecutor {
             }
             map.insert(id.clone(), base.trim_end_matches('/').to_string());
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()
             .map_err(|e| format!("do pre-deploy http client: {e}"))?;
