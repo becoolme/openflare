@@ -354,6 +354,188 @@ async fn s3_ambiguous_complete_cannot_claim_an_older_same_bytes_object() {
 }
 
 #[tokio::test]
+async fn s3_rejected_completion_keeps_identity_for_fresh_provider() {
+    for (fault, auth_rejection) in [
+        (CompleteFault::AccessDenied, true),
+        (CompleteFault::InvalidPart, false),
+    ] {
+        let (addr, state) = mock_s3();
+        let p = s3_provider(addr);
+        let c = ctx_for_tid(TENANT, BUCKET);
+        let key = "mp/rejected";
+        let (id, part) = upload_single(&p, &c, key, "rejected").await;
+        state.lock().unwrap().complete_fault = Some((fault, false));
+        let err = p
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await
+            .unwrap_err();
+        if auth_rejection {
+            assert!(matches!(err, ProviderError::R2ProviderAuth(_)), "{err:?}");
+        } else {
+            assert!(matches!(err, ProviderError::R2MultipartInvalid), "{err:?}");
+        }
+
+        let reset_written = state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(method, path, headers)| {
+                method == "PUT"
+                    && path.contains("of-mp-complete")
+                    && headers
+                        .iter()
+                        .any(|(k, v)| k == "if-match" && !v.is_empty())
+            });
+        assert!(
+            reset_written,
+            "rejection must clear completion evidence conditionally"
+        );
+
+        // The upload is still open. A fresh provider (also a restart) must
+        // recover the create-time identity and commit it.
+        let committed = s3_provider(addr)
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await
+            .unwrap()
+            .expect("fresh provider commits after rejection");
+        assert_eq!(committed.custom_metadata.as_ref().unwrap()["k"], "rejected");
+        assert_eq!(
+            s3_provider(addr)
+                .complete_multipart(&c, key, &id, &[part])
+                .await
+                .unwrap()
+                .unwrap(),
+            committed
+        );
+    }
+}
+
+#[tokio::test]
+async fn s3_rejected_completion_allows_corrected_parts_retry() {
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let key = "mp/corrected";
+    let (id, part) = upload_single(&p, &c, key, "v").await;
+    let wrong = R2UploadedPart {
+        part_number: 1,
+        etag: "0".repeat(32),
+    };
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, &[wrong]).await,
+        Err(ProviderError::R2MultipartInvalid)
+    ));
+    state.lock().unwrap().complete_fault = Some((CompleteFault::AccessDenied, false));
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ProviderAuth(_))
+    ));
+
+    // The open upload accepts a corrected part after both rejections.
+    let corrected = p
+        .upload_part(&c, key, &id, 1, b"fixed", None)
+        .await
+        .unwrap();
+    assert_ne!(corrected.etag, part.etag);
+    let meta = s3_provider(addr)
+        .complete_multipart(&c, key, &id, std::slice::from_ref(&corrected))
+        .await
+        .unwrap()
+        .expect("fresh provider commits corrected part");
+    assert_eq!(meta.size, 5);
+    assert_eq!(meta.custom_metadata.as_ref().unwrap()["k"], "v");
+}
+
+#[tokio::test]
+async fn s3_rejected_completion_identity_ends_on_abort_and_expiry() {
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let key = "mp/aborted";
+    let (id, part) = upload_single(&p, &c, key, "abort").await;
+    state.lock().unwrap().complete_fault = Some((CompleteFault::AccessDenied, false));
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ProviderAuth(_))
+    ));
+    p.abort_multipart(&c, key, &id).await.unwrap();
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, &[part.clone()]).await,
+        Err(ProviderError::R2MultipartInvalid)
+    ));
+    assert!(matches!(
+        s3_provider(addr)
+            .complete_multipart(&c, key, &id, &[part])
+            .await,
+        Err(ProviderError::R2MultipartInvalid)
+    ));
+
+    let (addr, state) = mock_s3();
+    let short = s3_provider_with_ttl(addr, 150);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let key = "mp/expired";
+    let (id, part) = upload_single(&short, &c, key, "expiry").await;
+    state.lock().unwrap().complete_fault = Some((CompleteFault::AccessDenied, false));
+    assert!(matches!(
+        short
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ProviderAuth(_))
+    ));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let out = s3_provider_with_ttl(addr, 150)
+        .complete_multipart(&c, key, &id, &[part])
+        .await;
+    assert!(
+        matches!(out, Err(ProviderError::R2ResultUnknown(_))),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn s3_rejected_completion_cannot_claim_older_same_bytes_object() {
+    let (addr, state) = mock_s3();
+    let p = s3_provider(addr);
+    let c = ctx_for_tid(TENANT, BUCKET);
+    let key = "mp/rejected-older";
+    let (old_id, old_part) = upload_single(&p, &c, key, "old").await;
+    let old = p
+        .complete_multipart(&c, key, &old_id, &[old_part])
+        .await
+        .unwrap()
+        .unwrap();
+    let (id, part) = upload_single(&p, &c, key, "new").await;
+    state.lock().unwrap().complete_fault = Some((CompleteFault::AccessDenied, false));
+    assert!(matches!(
+        p.complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ProviderAuth(_))
+    ));
+
+    // An ambiguous retry must not confirm the older object, even though
+    // its bytes and composite etag are identical.
+    state.lock().unwrap().complete_fault = Some((CompleteFault::Status500, false));
+    assert!(matches!(
+        s3_provider(addr)
+            .complete_multipart(&c, key, &id, std::slice::from_ref(&part))
+            .await,
+        Err(ProviderError::R2ResultUnknown(_))
+    ));
+
+    state.lock().unwrap().complete_fault = Some((CompleteFault::Status500, true));
+    let committed = s3_provider(addr)
+        .complete_multipart(&c, key, &id, &[part])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(committed.version, old.version);
+    assert_eq!(committed.custom_metadata.as_ref().unwrap()["k"], "new");
+}
+
+#[tokio::test]
 async fn s3_an_uncommitted_attempt_does_not_leave_a_success_marker() {
     let (addr, state) = mock_s3();
     let p = s3_provider(addr);

@@ -1459,7 +1459,7 @@ impl R2Provider for S3R2Provider {
         // confirmation HEAD before we answer anything.
         if !(200..300).contains(&status) || text.contains("<Error") {
             if let Some(err) = classify_ssec_failure(status, ssec) {
-                self.clear_completion_marker(ctx, upload_id).await;
+                self.clear_rejected_completion(ctx, &marker).await;
                 return Err(err);
             }
             let code = Self::xml_error_tag(text, "Code");
@@ -1480,7 +1480,7 @@ impl R2Provider for S3R2Provider {
                 self.forget_upload_key(ctx, upload_id);
                 out
             } else if matches!(classified, ProviderError::R2MultipartInvalid) {
-                self.clear_completion_marker(ctx, upload_id).await;
+                self.clear_rejected_completion(ctx, &marker).await;
                 Err(ProviderError::R2MultipartInvalid)
             } else if matches!(classified, ProviderError::R2ProviderAuth(_))
                 && !(200..300).contains(&status)
@@ -1489,7 +1489,7 @@ impl R2Provider for S3R2Provider {
                 // before execution — Complete never ran, the outcome
                 // is definitively not committed, and no confirmation
                 // HEAD (which would hit the same rejection) is needed.
-                self.clear_completion_marker(ctx, upload_id).await;
+                self.clear_rejected_completion(ctx, &marker).await;
                 Err(classified)
             } else {
                 self.confirm_completion_head(ctx, &physical, &marker, None, ssec)
