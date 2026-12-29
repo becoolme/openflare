@@ -790,6 +790,16 @@ jobs:
           OF_BIN: ${{ github.workspace }}/target/debug/of
           OF_WORKERD_BIN: ${{ github.workspace }}/.ci/workerd/workerd
         run: node --test examples/test-server/worker.test.mjs
+      # Inbound TCP (`connect` handler) cases through `of dev` and the
+      # pinned workerd: echo, half-close, Durable Object and service-binding
+      # hand-off. The expected bytes are the ones `wrangler dev` produces
+      # for the same projects (see conformance/README.md).
+      - name: Inbound TCP conformance (of dev)
+        timeout-minutes: 10
+        run: |
+          node conformance/tcp/run.mjs \
+            --of "$GITHUB_WORKSPACE/target/debug/of" \
+            --workerd "$GITHUB_WORKSPACE/.ci/workerd/workerd"
       # Published workerd/V8/Brotli vulnerability reproductions. Each case is
       # its own workerd process under the tenant sandbox policy (egress deny
       # private/local, quota limits) with CPU-time/wall-clock/fd bounds; a

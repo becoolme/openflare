@@ -1,0 +1,8 @@
+name = "tcp-echo"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+no_bundle = true
+
+[[connect]]
+protocol = "tcp"
+port = {{PORT}}

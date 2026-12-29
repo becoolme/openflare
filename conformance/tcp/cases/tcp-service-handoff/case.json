@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "tcp-service-handoff",
+  "title": "a connection handed through env.SVC.connect() reaches the entrypoint's connect handler",
+  "evidence": [
+    "https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/",
+    "https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/"
+  ],
+  "steps": [
+    {
+      "name": "request reaches the entrypoint and the reply comes back",
+      "exchange": [{ "send": "hi" }],
+      "final": "backend:hi"
+    }
+  ]
+}

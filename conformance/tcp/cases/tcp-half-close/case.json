@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "tcp-half-close",
+  "title": "the Worker keeps writing after the client half-closes",
+  "evidence": [
+    "https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/"
+  ],
+  "steps": [
+    {
+      "name": "two writes, FIN, then the whole reply",
+      "exchange": [{ "send": "ping " }, { "send": "pong" }],
+      "final": "len=9:ping pong"
+    },
+    {
+      "name": "empty request still gets a reply",
+      "exchange": [],
+      "final": "len=0:"
+    }
+  ]
+}

@@ -132,6 +132,36 @@ Exit code: `0` when nothing failed (skips are fine unless
 `--fail-on-skip` is passed), `1` on any failed step (or on a skip with
 `--fail-on-skip`), `2` on usage/manifest errors.
 
+## Inbound TCP (`connect` handler)
+
+`conformance/tcp/` checks the `connect(socket, env, ctx)` handler. On
+Cloudflare that handler is reached through Spectrum, which the HTTP runner
+cannot drive, so the reference is `wrangler dev` with wrangler's local
+`connect` entries. `of dev` serves the same entries (see
+[Worker TCP ingress](../docs/worker-tcp-ingress.md#local-development-of-dev)).
+
+Each case under `conformance/tcp/cases/<id>/` is a `case.json`, a
+`worker.js` and a `wrangler.toml` whose `{{PORT}}` the runner fills with a
+free port. A step writes each `exchange[].send`, reads each `reply` before
+any close, half-closes, and expects exactly `final` before the server's
+EOF. Cases: `tcp-echo`, `tcp-half-close`, `tcp-do-handoff`
+(`stub.connect()` to a Durable Object's `connect` handler) and
+`tcp-service-handoff` (`env.SVC.connect()` to a `WorkerEntrypoint`).
+
+```sh
+# OpenFlare (the real-workerd CI job runs this)
+node conformance/tcp/run.mjs --of target/debug/of --workerd <workerd>
+
+# Reference: the pinned wrangler from conformance/cf-tooling
+npm ci --prefix conformance/cf-tooling --ignore-scripts --no-audit --no-fund
+node conformance/tcp/run.mjs \
+  --wrangler conformance/cf-tooling/node_modules/.bin/wrangler \
+  --of target/debug/of --workerd <workerd>
+```
+
+Every target named must produce the expected bytes. Run the reference when
+you add or change a case; CI runs only the `of` target.
+
 ## Release gate
 
 `.github/workflows/conformance.yml` runs this suite weekly and on
@@ -394,6 +424,10 @@ stack), not that it passed.
 
 ## Changelog
 
+- 2026-12-29: Added `conformance/tcp/`: inbound TCP cases (echo,
+  half-close, Durable Object and service-binding hand-off) run under
+  `of dev` in CI and checked against `wrangler dev`; see
+  [Inbound TCP](#inbound-tcp-connect-handler).
 - 2026-12-16: `release.yml` now gates every release on a green Binding
   conformance run (exact release commit or default-branch run completed
   within 14 days), with a recorded dispatch override reason; see

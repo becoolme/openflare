@@ -123,6 +123,10 @@ connection to it reaches the Worker's `connect` handler through the same
 - `of deploy`, `of build` and `of check` drop the entries. Public ports
   come from control-plane TCP routes, never from the project file.
 
+`conformance/tcp/` runs echo, half-close, Durable Object hand-off and
+service-binding hand-off cases through `of dev`, with `wrangler dev` as the
+reference. See [conformance/README.md](../conformance/README.md#inbound-tcp-connect-handler).
+
 ## Known gaps
 
 - `socket.opened.remoteAddress` is `undefined`. Cloudflare documents that

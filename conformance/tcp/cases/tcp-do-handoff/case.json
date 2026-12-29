@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "tcp-do-handoff",
+  "title": "a connection handed to a Durable Object through stub.connect() reaches the object's connect handler",
+  "evidence": [
+    "https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/",
+    "https://developers.cloudflare.com/durable-objects/"
+  ],
+  "steps": [
+    {
+      "name": "request reaches the object and the reply comes back",
+      "exchange": [{ "send": "join" }],
+      "final": "room:join"
+    }
+  ]
+}
