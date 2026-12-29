@@ -678,6 +678,7 @@ dependencies = [
  "of-provider",
  "of-securefs",
  "of-sql",
+ "of-tls",
  "parquet",
  "reqwest",
  "rusqlite",
@@ -3102,6 +3103,7 @@ dependencies = [
  "of-provider",
  "of-securefs",
  "of-sql",
+ "of-tls",
  "parquet",
  "redis",
  "reqwest",
@@ -3266,6 +3268,17 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "of-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

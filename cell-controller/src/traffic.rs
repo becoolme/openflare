@@ -949,7 +949,7 @@ impl HttpTrafficSource {
             map.insert(id.clone(), base.trim_end_matches('/').to_string());
         }
         let timeout = Duration::from_millis(config.timeout_ms);
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()
@@ -1033,7 +1033,7 @@ impl HttpTrafficSink {
         token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(5)))
             .build()

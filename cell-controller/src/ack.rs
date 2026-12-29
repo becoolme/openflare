@@ -644,7 +644,7 @@ impl HttpAckSink {
         timeout: std::time::Duration,
         plan: RetryPlan,
     ) -> Result<Self, AckError> {
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|_| AckError::Transport)?;

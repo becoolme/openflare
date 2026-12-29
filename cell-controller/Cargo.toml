@@ -10,6 +10,7 @@ default-run = "cell-controller"
 datafusion = { version = "56", default-features = false, features = ["parquet", "sql", "unicode_expressions"] }
 object_store = { version = "0.14", default-features = false }
 of-objstore = { path = "../of-objstore" }
+of-tls = { path = "../of-tls" }
 bytes = "1"
 futures = "0.3"
 url = "2"

@@ -233,7 +233,7 @@ impl CachePurgeExecutor {
                 return Err(format!("pod {id} base must be loopback"));
             }
         }
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(Duration::from_millis(config.timeout_ms))
             .build()
             .map_err(|e| format!("cache purge http client: {e}"))?;

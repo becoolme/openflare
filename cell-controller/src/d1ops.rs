@@ -599,7 +599,7 @@ impl D1OpsExecutor {
         .map_err(|e| format!("d1sql.auth_secret_file unusable: {e}"))?
         .into_bytes();
         let timeout = Duration::from_secs(config.timeout_secs.max(1));
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             // A signed request must never follow a redirect to another host.
@@ -1487,7 +1487,7 @@ impl HttpD1OpsSource {
         token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|e| format!("ops source http: {e}"))?;
@@ -1545,7 +1545,7 @@ impl HttpD1OpsAckSink {
         token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .timeout(timeout)
             .build()
             .map_err(|e| format!("ops ack http: {e}"))?;

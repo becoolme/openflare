@@ -50,6 +50,7 @@ of-metrics = { path = "../of-metrics" }
 of-securefs = { path = "../of-securefs" }
 of-objstore = { path = "../of-objstore" }
 of-sql = { path = "../of-sql" }
+of-tls = { path = "../of-tls" }
 # W6-r2: reclaim-time empty-DB check (`_cf_KV.INSTANCE_METADATA`)
 # in wf_delete — same pinned version as of-sql, no new dependency.
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }

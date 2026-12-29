@@ -68,7 +68,7 @@ pub struct HttpBundleSource {
 impl HttpBundleSource {
     /// New source; builds a redirect-refusing client.
     pub fn new(config: HttpBundleConfig) -> Result<Self, ArtifactError> {
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ArtifactError::Unavailable(format!("client: {e}")))?;

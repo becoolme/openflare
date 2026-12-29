@@ -388,7 +388,7 @@ impl R2OpsExecutor {
         let Ok(peers) = std::env::var("OF_R2_PROVIDER_READY_URLS") else {
             return failed(op, "R2 proxy provider checks unconfigured");
         };
-        let http = reqwest::Client::builder()
+        let http = of_tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()

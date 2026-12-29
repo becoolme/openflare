@@ -290,7 +290,7 @@ impl HttpAutoDeps {
         token: impl IntoTokenProvider,
         auth_secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
+        let client = of_tls::client_builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
