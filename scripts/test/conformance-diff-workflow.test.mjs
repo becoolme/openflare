@@ -22,6 +22,12 @@ function stepBlock(name) {
   return next === -1 ? rest : rest.slice(0, next);
 }
 
+function stepIndex(name) {
+  const index = workflow.indexOf(`      - name: ${name}\n`);
+  assert.notEqual(index, -1, `workflow is missing the step named ${name}`);
+  return index;
+}
+
 function owningStep(lines, index) {
   for (let cursor = index; cursor >= 0; cursor -= 1) {
     const match = lines[cursor].match(/^ {6}- name: (.+)$/);
@@ -71,7 +77,7 @@ test("conformance-diff disables install scripts and never uses a floating wrangl
 
 test("Cloudflare credentials are scoped to the trusted credential check and wrangler steps", () => {
   const allowedSteps = [
-    "Fail fast when Cloudflare credentials are not configured",
+    "Check Cloudflare configuration",
     "Record the Cloudflare pass",
     "Tear down Cloudflare resources",
   ];
@@ -93,4 +99,64 @@ test("Cloudflare credentials are scoped to the trusted credential check and wran
 
   assert.doesNotMatch(stepBlock("Install wrangler"), /CLOUDFLARE_(API_TOKEN|ACCOUNT_ID)/);
   assert.doesNotMatch(workflow, /^ {2}CLOUDFLARE_(API_TOKEN|ACCOUNT_ID):/m);
+});
+
+test("the scheduled comparison reads credentials through the approved environment", () => {
+  assert.match(workflow, /^  schedule:\n(?:    .*\n)+    - cron: "17 5 \* \* 1"$/m);
+  assert.match(workflow, /^    environment: cloudflare-conformance$/m);
+  assert.match(workflow, /^concurrency:\n  group: conformance-diff-cloudflare\n  cancel-in-progress: false$/m);
+});
+
+test("comparison steps do not run when Cloudflare configuration is unavailable", () => {
+  const gated = [
+    "Install wrangler",
+    "Read the pinned workerd version and digest",
+    "Cache workerd binary",
+    "Fetch the pinned workerd binary",
+    "Verify the binary and stage it for the compose build",
+    "Build and start the standalone stack",
+    "Record the openflare pass",
+    "Record the Cloudflare pass",
+    "Diff the recordings",
+  ];
+  for (const step of gated) {
+    assert.match(
+      stepBlock(step),
+      /if: steps\.cloudflare-config\.outputs\.configured == 'true'/,
+      `${step} must be gated on the credential preflight`,
+    );
+  }
+
+  const preflight = stepBlock("Check Cloudflare configuration");
+  assert.match(preflight, /echo "configured=false" >> "\$GITHUB_OUTPUT"/);
+  assert.match(preflight, /echo "configured=true" >> "\$GITHUB_OUTPUT"/);
+  assert.match(preflight, /echo "missing=\$missing" >> "\$GITHUB_OUTPUT"/);
+
+  assert.match(
+    stepBlock("Tear down Cloudflare resources"),
+    /if: always\(\) && steps\.cloudflare-config\.outputs\.configured == 'true'/,
+    "teardown must not receive a partial credential set when deployment never started",
+  );
+});
+
+test("missing configuration publishes an explicit diagnostic before failing the job", () => {
+  const publish = stepBlock("Publish configuration-unavailable report");
+  assert.match(publish, /if: steps\.cloudflare-config\.outputs\.configured == 'false'/);
+  assert.match(publish, /node conformance\/report-unavailable\.mjs/);
+  assert.match(publish, /--environment cloudflare-conformance/);
+  assert.match(
+    publish,
+    /--missing "\$\{\{ steps\.cloudflare-config\.outputs\.missing \}\}"/,
+  );
+
+  const fail = stepBlock("Fail when Cloudflare configuration is unavailable");
+  assert.match(fail, /if: always\(\) && steps\.cloudflare-config\.outputs\.configured == 'false'/);
+  assert.match(fail, /not a parity result/);
+  assert.match(fail, /exit 1/);
+
+  const publishIndex = stepIndex("Publish configuration-unavailable report");
+  const uploadIndex = stepIndex("Upload the report");
+  const failIndex = stepIndex("Fail when Cloudflare configuration is unavailable");
+  assert.ok(publishIndex < uploadIndex, "the diagnostic artifact must exist before upload");
+  assert.ok(uploadIndex < failIndex, "the artifact must upload before the job is marked failed");
 });

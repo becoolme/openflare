@@ -47,6 +47,9 @@ test("diffReports aligns cases and classifies verdicts", () => {
     { id: "norec", status: "passed", steps: [step("s", "passed", { status: 200, body: "x" })] },
   ]);
   const d = diffReports(a, b);
+  assert.equal(d.type, "conformance-diff");
+  assert.equal(d.status, "comparison-completed");
+  assert.equal(d.comparisonCompleted, true);
   const verdicts = Object.fromEntries(d.cases.map((c) => [c.id, c.verdict]));
   assert.equal(verdicts.same, "identical");
   assert.equal(verdicts.drift, "diverged");
@@ -69,6 +72,7 @@ test("renderDiffMarkdown lists only non-identical cases", () => {
     { id: "drift", status: "passed", steps: [step("s", "passed", { status: 200, body: 2 })] },
   ]);
   const md = renderDiffMarkdown(diffReports(a, b));
+  assert.match(md, /status: `comparison-completed`/);
   assert.match(md, /drift — diverged/);
   assert.doesNotMatch(md, /same — /);
 });

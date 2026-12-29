@@ -128,6 +128,9 @@ export function diffReports(a, b) {
   for (const c of cases) summary[c.verdict] = (summary[c.verdict] ?? 0) + 1;
   return {
     schemaVersion: 1,
+    type: "conformance-diff",
+    status: "comparison-completed",
+    comparisonCompleted: true,
     generatedAt: new Date().toISOString(),
     a: { url: a.url, stack: a.stack, generatedAt: a.generatedAt },
     b: { url: b.url, stack: b.stack, generatedAt: b.generatedAt },
@@ -143,6 +146,7 @@ export function renderDiffMarkdown(report) {
     "",
     `a: \`${report.a.url}\` (${report.a.stack})`,
     `b: \`${report.b.url}\` (${report.b.stack})`,
+    "status: `comparison-completed`",
     "",
     `**${s.identical ?? 0} identical, ${s.diverged ?? 0} diverged, ` +
       `${(s["missing-a"] ?? 0) + (s["missing-b"] ?? 0)} missing, ` +
