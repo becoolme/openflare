@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::*;
 
@@ -741,6 +741,11 @@ async fn server_cursor_resumes_inside_a_group_without_repeating_it() {
 // connection handling, a per-HEAD delay, and counters for request totals,
 // peak in-flight HEADs and per-tenant peak concurrency.
 
+struct HeadArrivalGate {
+    closed: bool,
+    waiting: usize,
+}
+
 struct MetadataMockState {
     keys: Vec<String>,
     delay_ms: AtomicU64,
@@ -751,6 +756,8 @@ struct MetadataMockState {
     head_current: AtomicUsize,
     head_peak: AtomicUsize,
     tenant_current_peak: Mutex<HashMap<String, (usize, usize)>>,
+    head_gate: Mutex<HeadArrivalGate>,
+    head_gate_cv: Condvar,
 }
 
 impl MetadataMockState {
@@ -761,6 +768,35 @@ impl MetadataMockState {
             .get(tenant)
             .map(|(_, peak)| *peak)
             .unwrap_or(0)
+    }
+
+    fn close_head_gate(&self) {
+        self.head_gate.lock().unwrap().closed = true;
+    }
+
+    fn open_head_gate(&self) {
+        let mut gate = self.head_gate.lock().unwrap();
+        gate.closed = false;
+        self.head_gate_cv.notify_all();
+    }
+
+    fn waiting_at_head_gate(&self) -> usize {
+        self.head_gate.lock().unwrap().waiting
+    }
+
+    /// Mimic a HEAD that was put on the wire before the request stopped but
+    /// only reaches the mock later: the handler blocks before it counts the
+    /// request.
+    fn wait_at_head_gate(&self) {
+        let mut gate = self.head_gate.lock().unwrap();
+        if !gate.closed {
+            return;
+        }
+        gate.waiting += 1;
+        while gate.closed {
+            gate = self.head_gate_cv.wait(gate).unwrap();
+        }
+        gate.waiting -= 1;
     }
 }
 
@@ -829,6 +865,11 @@ fn metadata_mock(keys: Vec<String>, delay_ms: u64) -> (SocketAddr, Arc<MetadataM
         head_current: AtomicUsize::new(0),
         head_peak: AtomicUsize::new(0),
         tenant_current_peak: Mutex::default(),
+        head_gate: Mutex::new(HeadArrivalGate {
+            closed: false,
+            waiting: 0,
+        }),
+        head_gate_cv: Condvar::new(),
     });
     let st = state.clone();
     std::thread::spawn(move || {
@@ -853,6 +894,7 @@ fn metadata_mock(keys: Vec<String>, delay_ms: u64) -> (SocketAddr, Arc<MetadataM
                     );
                     respond_lenient(&mut stream, "200 OK", &[], body.as_bytes());
                 } else if method == "HEAD" {
+                    st.wait_at_head_gate();
                     st.head_requests.fetch_add(1, Ordering::SeqCst);
                     let current = st.head_current.fetch_add(1, Ordering::SeqCst) + 1;
                     update_peak(&st.head_peak, current);
@@ -1005,18 +1047,61 @@ async fn concurrent_list_callers_respect_tenant_and_global_metadata_limits() {
     );
 }
 
+/// Wait until at least `expected` HEAD handlers are parked at the arrival
+/// gate. This synchronizes the test with requests dispatched before expiry
+/// or cancellation, including arrivals delayed by load.
+async fn wait_for_head_gate(state: &MetadataMockState, expected: usize) -> usize {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let waiting = state.waiting_at_head_gate();
+        if waiting >= expected {
+            return waiting;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {waiting} of {expected} in-flight HEADs reached the mock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Wait for the handlers released from the arrival gate to record their HEAD
+/// and leave the in-flight set.
+async fn wait_for_head_gate_drain(state: &MetadataMockState, released: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let waiting = state.waiting_at_head_gate();
+        let current = state.head_current.load(Ordering::SeqCst);
+        let requests = state.head_requests.load(Ordering::SeqCst);
+        if waiting == 0 && current == 0 && requests >= released {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "released HEADs did not drain: waiting {waiting}, in flight {current}, total {requests}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn expired_list_stops_scheduling_and_releases_capacity() {
     let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
-    let (addr, state) = metadata_mock(keys, 80);
+    let (addr, state) = metadata_mock(keys, 0);
+    // Hold every HEAD at the mock until after expiry, so the count changes
+    // after the list returns even though the requests were dispatched before
+    // expiry. The gate makes pre-expiry in-flight work observable without
+    // relying on when the mock happens to count an arrival.
+    state.close_head_gate();
     let p = provider(addr);
-    let short = ctx_for(TENANT, 150);
+    let short = ctx_for(TENANT, 500);
     let started = Instant::now();
 
-    let err = p
-        .list(&short, "", None, None, false, 200)
-        .await
-        .expect_err("expired list must fail");
+    let (result, arrived) = tokio::join!(
+        p.list(&short, "", None, None, false, 200),
+        wait_for_head_gate(&state, R2_LIST_METADATA_CONCURRENCY),
+    );
+    let err = result.expect_err("expired list must fail");
     match err {
         ProviderError::R2ProviderUnavailable(Some(detail)) => {
             assert_eq!(detail.code, "timeout");
@@ -1024,18 +1109,34 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
         other => panic!("expected timeout unavailable, got {other:?}"),
     }
     assert!(started.elapsed() < Duration::from_secs(2));
-    let after_expiry = state.head_requests.load(Ordering::SeqCst);
-    assert!(
-        after_expiry > 0 && after_expiry < 200,
-        "expiry must stop scheduling before the whole page: {after_expiry}"
+    assert_eq!(
+        arrived, R2_LIST_METADATA_CONCURRENCY,
+        "expiry must stop scheduling before the whole concurrency window: {arrived}"
+    );
+    assert_eq!(
+        state.waiting_at_head_gate(),
+        arrived,
+        "no metadata work may be scheduled after expiry: {}",
+        state.waiting_at_head_gate()
     );
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Releasing the gate after expiry delivers the delayed pre-expiry
+    // arrivals. Any additional HEAD from here on was scheduled after expiry.
+    state.open_head_gate();
+    wait_for_head_gate_drain(&state, arrived).await;
     assert_eq!(
         state.head_requests.load(Ordering::SeqCst),
-        after_expiry,
+        arrived,
         "no metadata work may be scheduled after expiry"
     );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        arrived,
+        "no metadata work may be scheduled after expiry"
+    );
+    assert_eq!(state.waiting_at_head_gate(), 0);
     assert_eq!(state.head_current.load(Ordering::SeqCst), 0);
 
     state.delay_ms.store(5, Ordering::SeqCst);
@@ -1055,28 +1156,45 @@ async fn expired_list_stops_scheduling_and_releases_capacity() {
 #[tokio::test]
 async fn cancelled_list_stops_scheduling_and_releases_capacity() {
     let keys: Vec<String> = (0..200).map(|i| format!("key-{i:04}")).collect();
-    let (addr, state) = metadata_mock(keys, 200);
+    let (addr, state) = metadata_mock(keys, 0);
+    state.close_head_gate();
     let p = provider(addr);
     let c = ctx_for(TENANT, 30_000);
 
     let cancelled = tokio::time::timeout(
-        Duration::from_millis(80),
+        Duration::from_millis(200),
         p.list(&c, "", None, None, false, 200),
     )
     .await;
     assert!(cancelled.is_err(), "list must still be in flight");
-    let at_cancel = state.head_requests.load(Ordering::SeqCst);
-    assert!(
-        at_cancel > 0 && at_cancel <= R2_LIST_METADATA_CONCURRENCY,
-        "cancellation must keep in-flight work bounded: {at_cancel}"
+    let arrived = wait_for_head_gate(&state, R2_LIST_METADATA_CONCURRENCY).await;
+    assert_eq!(
+        arrived, R2_LIST_METADATA_CONCURRENCY,
+        "cancellation must keep in-flight work bounded: {arrived}"
+    );
+    assert_eq!(
+        state.waiting_at_head_gate(),
+        arrived,
+        "a cancelled list must not schedule more metadata work: {}",
+        state.waiting_at_head_gate()
     );
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Release the delayed pre-cancel arrivals after cancellation. Any extra
+    // HEAD from here on was scheduled after the list was cancelled.
+    state.open_head_gate();
+    wait_for_head_gate_drain(&state, arrived).await;
     assert_eq!(
         state.head_requests.load(Ordering::SeqCst),
-        at_cancel,
+        arrived,
         "a cancelled list must not schedule more metadata work"
     );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        state.head_requests.load(Ordering::SeqCst),
+        arrived,
+        "a cancelled list must not schedule more metadata work"
+    );
+    assert_eq!(state.waiting_at_head_gate(), 0);
     assert_eq!(state.head_current.load(Ordering::SeqCst), 0);
 
     state.delay_ms.store(5, Ordering::SeqCst);
