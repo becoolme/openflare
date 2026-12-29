@@ -36,6 +36,7 @@ pub mod queues;
 pub mod r2;
 pub mod secret;
 pub mod secrets_store;
+mod storage_input;
 pub mod vectorize;
 pub mod wfop;
 pub mod worker_lifecycle;

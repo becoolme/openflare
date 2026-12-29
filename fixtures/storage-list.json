@@ -1,0 +1,92 @@
+{
+  "scopes": {
+    "kv": {
+      "tenantId": "team_abc123",
+      "namespaceId": "ofkv_testns123"
+    },
+    "r2": {
+      "tenantId": "team_abc123",
+      "bucketId": "of-0123456789abcdef"
+    }
+  },
+  "kv": [
+    {
+      "id": "0",
+      "payload": {
+        "limit": 0
+      },
+      "cell": {
+        "status": "FAILED",
+        "error": "KV_INVALID_OPTIONS"
+      }
+    },
+    {
+      "id": "1",
+      "payload": {
+        "limit": 1
+      },
+      "cell": {
+        "status": "DONE"
+      }
+    },
+    {
+      "id": "1000",
+      "payload": {
+        "limit": 1000
+      },
+      "cell": {
+        "status": "DONE"
+      }
+    },
+    {
+      "id": "1001",
+      "payload": {
+        "limit": 1001
+      },
+      "cell": {
+        "status": "FAILED",
+        "error": "KV_INVALID_OPTIONS"
+      }
+    }
+  ],
+  "r2": [
+    {
+      "id": "0",
+      "payload": {
+        "limit": 0
+      },
+      "cell": {
+        "status": "FAILED",
+        "error": "R2_INVALID_OPTIONS"
+      }
+    },
+    {
+      "id": "1",
+      "payload": {
+        "limit": 1
+      },
+      "cell": {
+        "status": "DONE"
+      }
+    },
+    {
+      "id": "1000",
+      "payload": {
+        "limit": 1000
+      },
+      "cell": {
+        "status": "DONE"
+      }
+    },
+    {
+      "id": "1001",
+      "payload": {
+        "limit": 1001
+      },
+      "cell": {
+        "status": "FAILED",
+        "error": "R2_INVALID_OPTIONS"
+      }
+    }
+  ]
+}
