@@ -16,6 +16,9 @@ pub struct HostReport {
     pub sampled_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_usage_ratio: Option<f64>,
+    /// Online logical CPUs of the machine, never a container CPU limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,6 +137,18 @@ fn parse_cpu(stat: &str) -> Option<(u64, u64)> {
     Some((cols[3] + cols[4], cols.iter().sum()))
 }
 
+/// Online logical CPUs: the `cpuN` lines of `/proc/stat`. That file is
+/// host-wide inside a container too, unlike the affinity- and quota-aware
+/// `std::thread::available_parallelism`.
+fn parse_cpu_count(stat: &str) -> Option<u32> {
+    let count = stat
+        .lines()
+        .filter_map(|l| l.split_whitespace().next()?.strip_prefix("cpu"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .count();
+    u32::try_from(count).ok().filter(|n| *n > 0)
+}
+
 fn meminfo_kb(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| {
         let rest = l.strip_prefix(key)?.strip_prefix(':')?;
@@ -153,7 +168,9 @@ impl<P: ProcSource> HostSampler<P> {
 
     /// `None` when nothing at all could be read (e.g. non-Linux).
     pub fn sample(&mut self, now_ms: i64) -> Option<HostReport> {
-        let cpu_usage_ratio = self.sample_cpu();
+        let stat = self.proc.read("/proc/stat");
+        let cpu_usage_ratio = stat.as_deref().and_then(|t| self.sample_cpu(t));
+        let cpu_count = stat.as_deref().and_then(parse_cpu_count);
         let meminfo = self.proc.read("/proc/meminfo");
         let mem_total_bytes = meminfo
             .as_deref()
@@ -181,6 +198,7 @@ impl<P: ProcSource> HostSampler<P> {
             })
             .collect();
         if cpu_usage_ratio.is_none()
+            && cpu_count.is_none()
             && mem_total_bytes.is_none()
             && mem_available_bytes.is_none()
             && load1.is_none()
@@ -192,6 +210,7 @@ impl<P: ProcSource> HostSampler<P> {
             node: self.node.clone(),
             sampled_at_ms: now_ms,
             cpu_usage_ratio,
+            cpu_count,
             mem_total_bytes,
             mem_available_bytes,
             load1,
@@ -199,8 +218,8 @@ impl<P: ProcSource> HostSampler<P> {
         })
     }
 
-    fn sample_cpu(&mut self) -> Option<f64> {
-        let cur = parse_cpu(&self.proc.read("/proc/stat")?)?;
+    fn sample_cpu(&mut self, stat: &str) -> Option<f64> {
+        let cur = parse_cpu(stat)?;
         let prev = self.prev_cpu.replace(cur)?;
         let d_total = cur.1.checked_sub(prev.1)?;
         let d_idle = cur.0.checked_sub(prev.0)?;
@@ -269,6 +288,21 @@ mod tests {
         let r = sampler(&fake).sample(1).unwrap();
         assert_eq!(r.cpu_usage_ratio, None);
         assert_eq!(r.load1, Some(0.5));
+    }
+
+    #[test]
+    fn cpu_count_counts_per_cpu_lines_only() {
+        let stat = "cpu  4 0 4 4 0 0 0 0\ncpu0 1 0 1 1\ncpu1 1 0 1 1\ncpu10 1 0 1 1\n\
+                    cpufreq 9\nintr 5\nctxt 7\n";
+        assert_eq!(parse_cpu_count(stat), Some(3));
+        assert_eq!(parse_cpu_count("cpu  4 0 4 4 0 0 0 0\n"), None);
+        assert_eq!(parse_cpu_count(""), None);
+
+        // Known from the first sample on, before any usage ratio exists.
+        let fake = std::sync::Arc::new(FakeProc::default());
+        fake.set("/proc/stat", STAT1);
+        let r = sampler(&fake).sample(1).unwrap();
+        assert_eq!((r.cpu_usage_ratio, r.cpu_count), (None, Some(1)));
     }
 
     #[test]
@@ -363,6 +397,7 @@ mod tests {
             node: "n".into(),
             sampled_at_ms: 5,
             cpu_usage_ratio: Some(0.5),
+            cpu_count: Some(4),
             mem_total_bytes: Some(10),
             mem_available_bytes: Some(4),
             load1: Some(1.5),
@@ -376,7 +411,7 @@ mod tests {
         assert_eq!(
             v,
             serde_json::json!({
-                "node": "n", "sampledAtMs": 5, "cpuUsageRatio": 0.5,
+                "node": "n", "sampledAtMs": 5, "cpuUsageRatio": 0.5, "cpuCount": 4,
                 "memTotalBytes": 10, "memAvailableBytes": 4, "load1": 1.5,
                 "disks": [{"mount": "/", "totalBytes": 9, "freeBytes": 3}]
             })
@@ -385,6 +420,7 @@ mod tests {
             node: "n".into(),
             sampled_at_ms: 5,
             cpu_usage_ratio: None,
+            cpu_count: None,
             mem_total_bytes: None,
             mem_available_bytes: None,
             load1: None,

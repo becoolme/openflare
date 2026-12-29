@@ -15,6 +15,8 @@
 //! The wire shape is mirrored by `plane/src/routes.ts` and
 //! `apps/console/app/pages/kit/api.vue`; see `fixtures/of-wire/cell-report.json`.
 
+mod push;
+
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
 use crate::assign::PodAssignment;
 use crate::control_auth::ControlAuth;
@@ -2443,35 +2445,7 @@ impl ReportIo for HttpReportIo {
     }
 
     async fn push(&self, report: &CellReport) -> Result<(), String> {
-        let url = format!(
-            "{}/api/internal/clusters/{}/of/metrics",
-            self.control_plane_url, self.cell_id
-        );
-        let bytes = serde_json::to_vec(report).map_err(|e| format!("encode: {e}"))?;
-        if bytes.len() > MAX_REPORT_BYTES {
-            return Err("report too large".into());
-        }
-        let resp = tokio::time::timeout(
-            self.timeout,
-            self.http
-                .post(&url)
-                .header("authorization", format!("Bearer {}", self.token.token()))
-                .header("content-type", "application/json")
-                .body(bytes)
-                .send(),
-        )
-        .await
-        .map_err(|_| "report push timeout".to_string())?
-        .map_err(|e| format!("report push transport: {e}"))?;
-        let status = resp.status();
-        // Drain a bounded slice of the body so the connection can be
-        // reused; the body is diagnostic only, so a huge chunked error
-        // body must not be buffered whole before the cap stops the drain.
-        drain_response_body(resp, MAX_PUSH_DRAIN_BYTES).await;
-        if !status.is_success() {
-            return Err(format!("report push status {status}"));
-        }
-        Ok(())
+        self.push_report(report).await
     }
 }
 
@@ -2824,6 +2798,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             node: "n".into(),
             sampled_at_ms: 1,
             cpu_usage_ratio: None,
+            cpu_count: None,
             mem_total_bytes: None,
             mem_available_bytes: None,
             load1: None,
