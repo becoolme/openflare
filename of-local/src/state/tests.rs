@@ -45,6 +45,7 @@ fn pkg() -> crate::worker_pkg::PackedWorker {
         quotas: WorkerQuotas::platform_default(),
         first_deploy_id: "0123456789abcdef".into(),
         pending_assets: None,
+        tcp_ports: Vec::new(),
         tag: String::new(),
     }
 }
@@ -682,4 +683,82 @@ fn legacy_state_normalizes_lifecycle() {
         decoded.workers["svc"].active_version_id.as_deref(),
         Some(id.as_str())
     );
+}
+
+/// `of dev` `connect` ports are worker-level: they project as TCP routes
+/// on the active instance, follow the latest activation, and never reach
+/// a preview instance.
+#[test]
+fn dev_tcp_ports_project_as_active_tcp_routes() {
+    let mut st = LocalState::new("local", "local");
+    st.revision = 1;
+    let mut active = pkg();
+    active.tcp_ports = vec![8788];
+    st.apply_deploy(&active, 1).unwrap();
+    let mut preview = pkg();
+    preview.compatibility_flags = vec!["nodejs_compat".into()];
+    preview.tcp_ports = vec![9000];
+    st.apply_preview(&preview, 2).unwrap();
+    let desired = st.to_desired().unwrap();
+    desired.validate().unwrap();
+    let workers = &desired.tenants[0].workers;
+    let prod = workers.iter().find(|w| w.preview.is_none()).unwrap();
+    assert_eq!(prod.tcp_routes.len(), 1);
+    assert_eq!(prod.tcp_routes[0].port, 8788);
+    let pv = workers.iter().find(|w| w.preview.is_some()).unwrap();
+    assert!(pv.tcp_routes.is_empty());
+
+    let mut redeploy = pkg();
+    redeploy.compatibility_flags = vec!["nodejs_compat_v2".into()];
+    st.apply_deploy(&redeploy, 3).unwrap();
+    let desired = st.to_desired().unwrap();
+    let prod = desired.tenants[0]
+        .workers
+        .iter()
+        .find(|w| w.preview.is_none())
+        .unwrap();
+    assert!(
+        prod.tcp_routes.is_empty(),
+        "a deploy without connect drops the routes"
+    );
+}
+
+/// A Worker may bind itself through an entrypoint (the TCP service hand-off
+/// does). On its first deploy it has no record, so the self-target must
+/// resolve to the derived id instead of failing as a missing Worker; any
+/// other unknown target still fails closed.
+#[test]
+fn self_service_binding_resolves_on_first_deploy() {
+    use crate::worker_pkg::{pack_with_resolver, worker_id_for_name, DeployOverrides};
+    use snapshot_protocol::compute_desired::BindingDesired;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |target: &str| {
+        std::fs::write(
+            dir.path().join("of.toml"),
+            format!(
+                "name = \"me\"\nmainModule = \"m.js\"\ncompatibilityDate = \"2025-01-01\"\n\n\
+                 [bindings.service]\nS = {{ service = \"{target}\", entrypoint = \"Svc\" }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::write(dir.path().join("m.js"), "export default {}").unwrap();
+    let overrides = DeployOverrides::default();
+    write("me");
+    let pkg = pack_with_resolver(dir.path(), &overrides, "tenant", &|_| None).unwrap();
+    let svc = pkg
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            BindingDesired::Service(s) => Some(s),
+            _ => None,
+        })
+        .expect("service binding packed");
+    assert_eq!(svc.worker_id, worker_id_for_name("me"));
+    assert_eq!(svc.entrypoint.as_deref(), Some("Svc"));
+    write("other");
+    let err = pack_with_resolver(dir.path(), &overrides, "tenant", &|_| None)
+        .err()
+        .expect("unknown target fails closed");
+    assert!(format!("{err:?}").contains("service target"), "{err:?}");
 }

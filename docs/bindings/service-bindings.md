@@ -151,6 +151,8 @@ inside the tenant's process.
 - The target must be deployed before the referencing worker (deploy
   order matters); there is no Cloudflare-style account-wide registry —
   only the tenant's own workers.
+  A Worker may bind itself (usually to a named entrypoint); that
+  target resolves on its first deploy too.
 
 ## Control-plane deploy
 

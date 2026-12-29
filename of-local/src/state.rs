@@ -78,6 +78,10 @@ pub struct WorkerRecord {
     pub worker_id: String,
     #[serde(default)]
     pub hostnames: Vec<String>,
+    /// `of dev` inbound TCP ports (wrangler `connect`), worker-level
+    /// like hostnames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_ports: Vec<u16>,
     /// Immutable versions; `active_version_id` selects which serves.
     #[serde(default)]
     pub versions: Vec<VersionRecord>,
@@ -427,6 +431,7 @@ impl LocalState {
             .or_insert_with(|| WorkerRecord {
                 worker_id: format!("w_{}", &pkg.first_deploy_id),
                 hostnames: Vec::new(),
+                tcp_ports: Vec::new(),
                 versions: Vec::new(),
                 active_version_id: None,
             })
@@ -458,6 +463,7 @@ impl LocalState {
             if !pkg.hostnames.is_empty() {
                 record.hostnames = pkg.hostnames.clone();
             }
+            record.tcp_ports = pkg.tcp_ports.clone();
             let mut new_record = Self::version_record(pkg, version_id.clone());
             new_record.status = VersionStatus::Active;
             new_record.created_at_unix_ms = now_unix_ms;
@@ -726,7 +732,7 @@ impl LocalState {
             let (tag, created_at) = version_metadata_fields(active);
             workers.push(WorkerDesired {
                 network_id: None,
-                tcp_routes: Vec::new(),
+                tcp_routes: crate::dev::tcp::routes(&w.tcp_ports),
                 cache: None,
                 worker_id: w.worker_id.clone(),
                 name: name.clone(),

@@ -2161,6 +2161,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             // re-validates it strictly at session start via
             // `parse_dev_table` on the env-resolved config.
             "dev" => {}
+            // wrangler `connect` (local-only inbound TCP): same rule as
+            // `[dev]` — dropped here, validated by `of dev` at start.
+            "connect" => {}
             "vars" => {
                 let vars = value
                     .as_object()
@@ -4211,11 +4214,17 @@ pub(crate) fn load_dev_table_for_env(
     let (_config, resolved, _shadowed) =
         load_wrangler_project_config_inner(worker_dir, None, env_name, Some(&mut Vec::new()))
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-    resolved
+    let mut dev = resolved
         .get("dev")
         .map(parse_dev_table)
         .transpose()
-        .map_err(|e| LocalError::WorkerOwned(e.to_string()))
+        .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+    if let Some(connect) = resolved.get("connect") {
+        let ports = crate::dev::tcp::normalize_connect(connect)
+            .map_err(|e| LocalError::WorkerOwned(invalid("connect", &e).to_string()))?;
+        dev.get_or_insert_with(Default::default).tcp_ports = ports;
+    }
+    Ok(dev)
 }
 
 /// T31c: normalize `run_worker_first` — Wrangler semantics:
@@ -6297,6 +6306,7 @@ console.log("after the payload");
             is_preview: false,
             config_sandbox: Default::default(),
             local_dev: false,
+            tcp_ports: vec![],
         };
         let pkg = crate::worker_pkg::pack(&fixture, &overrides, "tenant").unwrap();
         assert_eq!(pkg.name, "cf-config-fixture");
@@ -7236,6 +7246,7 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
                 is_preview: false,
                 config_sandbox: Default::default(),
                 local_dev: false,
+                tcp_ports: vec![],
             };
             pack_with_resolver(dir.path(), &overrides, "tenant", &|_| {
                 Some("w-target".into())

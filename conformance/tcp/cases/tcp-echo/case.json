@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "tcp-echo",
+  "title": "connect handler echoes each chunk while the connection is open, then closes after the client's FIN",
+  "evidence": [
+    "https://developers.cloudflare.com/workers/runtime-apis/handlers/connect/",
+    "https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/"
+  ],
+  "steps": [
+    {
+      "name": "two round trips before close, then EOF",
+      "exchange": [
+        { "send": "hello", "reply": "hello" },
+        { "send": "world", "reply": "world" }
+      ],
+      "final": ""
+    }
+  ]
+}
