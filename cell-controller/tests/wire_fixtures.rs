@@ -757,6 +757,8 @@ fn desired_ack_fixture() {
             storage_domain: None,
             do_failover_fence: false,
             do_placement_store: None,
+            tcp_ingress: false,
+            tcp_ingress_ports: None,
         }),
     };
     let mut edge = report.capabilities.clone().unwrap();

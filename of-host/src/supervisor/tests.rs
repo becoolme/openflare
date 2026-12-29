@@ -505,6 +505,7 @@ fn taint_worker(
     };
     WorkerDesired {
         network_id: None,
+        tcp_routes: Vec::new(),
         cache: None,
         containers: vec![],
         worker_id: worker_id.into(),

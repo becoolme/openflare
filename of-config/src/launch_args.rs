@@ -161,6 +161,7 @@ mod tests {
     fn worker() -> WorkerDesired {
         WorkerDesired {
             network_id: None,
+            tcp_routes: Vec::new(),
             cache: None,
             worker_id: "w_0123456789abcdef".into(),
             name: "w1".into(),

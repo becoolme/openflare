@@ -773,6 +773,7 @@ mod tests {
     fn worker(containers: Vec<ContainerDesired>) -> WorkerDesired {
         WorkerDesired {
             network_id: None,
+            tcp_routes: Vec::new(),
             cache: None,
             containers,
             worker_id: "w".into(),

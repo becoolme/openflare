@@ -93,6 +93,9 @@ pub struct PodProbeResult {
     /// placement or hosts too old to report it.
     pub do_placement_store:
         Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    /// Inbound TCP port range the host serves. `None` when not configured
+    /// or on hosts too old to report it.
+    pub tcp_ingress: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// Reasons a pod may report that are INFORMATIONAL (ready=true, e.g.
@@ -193,6 +196,9 @@ pub struct MemoryPodChannel {
     /// Scripted shared placement-store descriptor per pod.
     do_placement_store:
         Mutex<BTreeMap<String, snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>>,
+    /// Scripted inbound TCP range per pod.
+    tcp_ingress:
+        Mutex<BTreeMap<String, snapshot_protocol::cell_capabilities::TcpIngressCapability>>,
 }
 
 #[derive(Debug)]
@@ -265,6 +271,24 @@ impl MemoryPodChannel {
             pods.insert(pod_id.to_string());
         } else {
             pods.remove(pod_id);
+        }
+    }
+
+    /// Script the inbound TCP range a pod reports. `None` models a host
+    /// without the listener or an older host.
+    pub fn set_tcp_ingress(
+        &self,
+        pod_id: &str,
+        range: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
+    ) {
+        let mut pods = self.tcp_ingress.lock().unwrap_or_else(|e| e.into_inner());
+        match range {
+            Some(range) => {
+                pods.insert(pod_id.to_string(), range);
+            }
+            None => {
+                pods.remove(pod_id);
+            }
         }
     }
 
@@ -446,6 +470,12 @@ impl PodChannel for MemoryPodChannel {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(pod_id)
                 .cloned(),
+            tcp_ingress: self
+                .tcp_ingress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(pod_id)
+                .cloned(),
         })
     }
 }
@@ -499,6 +529,7 @@ mod tests {
             tenant_failures: failures,
             edge_security_v2: false,
             do_placement_store: None,
+            tcp_ingress: None,
         }
     }
 

@@ -3096,6 +3096,7 @@ dependencies = [
  "libc",
  "maxminddb",
  "of-config",
+ "of-container-gateway",
  "of-host",
  "of-local",
  "of-metrics",

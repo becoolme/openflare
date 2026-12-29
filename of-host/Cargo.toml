@@ -76,6 +76,7 @@ tempfile = "3"
 # never pull dev-dependencies, so production artifacts stay clean.
 of-host = { path = ".", features = ["dev-stub"] }
 cell-controller = { path = "../cell-controller" }
+of-container-gateway = { path = "../of-container-gateway" }
 snapshot-protocol = { path = "../snapshot-protocol" }
 serde_json = "1"
 axum = "0.8"

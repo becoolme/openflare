@@ -74,6 +74,9 @@ impl ComputeDesired {
         // tenant has been seen (the owner may be listed later).
         let mut dead_letters: Vec<(&str, &str)> = Vec::new();
         let mut container_ids = HashSet::new();
+        // Inbound TCP: a public port names exactly one worker route on
+        // the cell (entry-level problems are the host's skip-and-report).
+        let mut tcp_ports = HashSet::new();
         // networkId -> owning tenant. The runner keys an `ofn-<hash>`
         // bridge by networkId alone, so an id reused by another tenant
         // would make it refuse the whole assignment (blocking every
@@ -130,6 +133,14 @@ impl ComputeDesired {
                 worker.validate_routes(&mut hostnames)?;
                 worker.validate_crons()?;
                 worker.quotas.validate()?;
+                if worker.tcp_routes.len() > MAX_WORKER_TCP_ROUTES {
+                    return Err(DesiredError::Capacity("tcpRoutes"));
+                }
+                for route in &worker.tcp_routes {
+                    if !tcp_ports.insert(route.port) {
+                        return Err(DesiredError::Duplicate("tcpRoutes.port"));
+                    }
+                }
             }
 
             // Queue ownership: a tenant owns every queue it binds as a
@@ -207,6 +218,7 @@ impl ComputeDesired {
                     || !worker.tail_consumers.is_empty()
                     || !worker.streaming_tail_consumers.is_empty()
                     || !worker.durable_object_classes.is_empty()
+                    || !worker.tcp_routes.is_empty()
                 {
                     return Err(DesiredError::PreviewSideEffects);
                 }

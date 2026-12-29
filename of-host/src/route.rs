@@ -884,6 +884,7 @@ mod tests {
                 workers: vec![
                     WorkerDesired {
                         network_id: None,
+                        tcp_routes: Vec::new(),
                         cache: None,
                         containers: vec![],
                         worker_id: "w1".into(),
@@ -907,6 +908,7 @@ mod tests {
                     },
                     WorkerDesired {
                         network_id: None,
+                        tcp_routes: Vec::new(),
                         cache: None,
                         containers: vec![],
                         worker_id: "w1.pv01234567".into(),
@@ -931,6 +933,7 @@ mod tests {
                     },
                     WorkerDesired {
                         network_id: None,
+                        tcp_routes: Vec::new(),
                         cache: None,
                         containers: vec![],
                         worker_id: "w2".into(),
@@ -1070,6 +1073,7 @@ mod tests {
                 workers: vec![
                     WorkerDesired {
                         network_id: None,
+                        tcp_routes: Vec::new(),
                         cache: None,
                         containers: vec![],
                         worker_id: "w1".into(),
@@ -1093,6 +1097,7 @@ mod tests {
                     },
                     WorkerDesired {
                         network_id: None,
+                        tcp_routes: Vec::new(),
                         cache: None,
                         containers: vec![],
                         worker_id: "w1.pv01234567".into(),
@@ -1144,6 +1149,7 @@ mod tests {
                 tenant_id: "t1".into(),
                 workers: vec![snapshot_protocol::compute_desired::WorkerDesired {
                     network_id: None,
+                    tcp_routes: Vec::new(),
                     cache: None,
                     containers: vec![],
                     worker_id: "w1".into(),

@@ -200,6 +200,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
     }
     let mut workers = vec![WorkerDesired {
         network_id: None,
+        tcp_routes: Vec::new(),
         cache: None,
         worker_id: worker_id.clone(),
         name: pkg.name.clone(),
@@ -243,6 +244,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         };
         workers.push(WorkerDesired {
             network_id: None,
+            tcp_routes: Vec::new(),
             cache: None,
             worker_id: reference_id.clone(),
             name: stub_name,

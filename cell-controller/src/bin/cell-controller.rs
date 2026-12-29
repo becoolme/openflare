@@ -503,6 +503,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Derived per-ACK from the hosts' readyz reports, never from this
         // controller's lookalike [objstore] section.
         do_placement_store: None,
+        // Derived per-ACK from the hosts' readyz reports as well.
+        tcp_ingress: false,
+        tcp_ingress_ports: None,
         // Shared external storage domain: an S3 `[objstore]` plus an external
         // Kvrocks; local silo/KV cells report omitted (can never share).
         storage_domain: cell_controller::storage_domain::from_config(&config),

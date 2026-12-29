@@ -64,6 +64,9 @@ impl CellController {
         state
             .do_placement_store_pods
             .insert(pod_id.to_string(), result.do_placement_store.clone());
+        state
+            .tcp_ingress_pods
+            .insert(pod_id.to_string(), result.tcp_ingress.clone());
         Ok(filter_probe_failures_for_assignment(result, assignment))
     }
 
@@ -73,9 +76,13 @@ impl CellController {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let edge_security_v2 = edge_security_v2(&mut state, &pods);
         let do_placement_store = do_placement_store(&mut state, &pods);
+        let tcp_ingress = tcp_ingress(&mut state, &pods);
         state.edge_security_v2_acked = edge_security_v2;
         state.do_placement_store_acked = do_placement_store.clone();
+        state.tcp_ingress_acked = tcp_ingress.clone();
         AckCapabilities {
+            tcp_ingress: tcp_ingress.is_some(),
+            tcp_ingress_ports: tcp_ingress,
             edge_security_v2,
             do_failover_fence: self.deps.capabilities.do_failover_fence
                 && do_placement_store.is_some(),
@@ -90,6 +97,7 @@ impl CellController {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if edge_security_v2(&mut state, pods) != state.edge_security_v2_acked
             || do_placement_store(&mut state, pods) != state.do_placement_store_acked
+            || tcp_ingress(&mut state, pods) != state.tcp_ingress_acked
         {
             re_ack(&mut state);
         }
@@ -103,6 +111,27 @@ fn edge_security_v2(state: &mut ControllerState, pods: &[String]) -> bool {
     let known = &mut state.edge_security_v2_pods;
     known.retain(|id, _| pods.contains(id));
     !pods.is_empty() && pods.iter().all(|id| known.get(id) == Some(&true))
+}
+
+/// The cell's inbound TCP range only when every live pod reports the very
+/// same range. Route ports are allocated cell-wide and a connection may land
+/// on any pod, so a pod without the listener, an older host or mixed ranges
+/// all omit the capability (fail closed: the control plane then publishes no
+/// TCP routes to this cell).
+fn tcp_ingress(
+    state: &mut ControllerState,
+    pods: &[String],
+) -> Option<snapshot_protocol::cell_capabilities::TcpIngressCapability> {
+    let known = &mut state.tcp_ingress_pods;
+    known.retain(|id, _| pods.contains(id));
+    let mut iter = pods.iter();
+    let first = known.get(iter.next()?).cloned().flatten()?;
+    for id in iter {
+        if known.get(id).cloned().flatten().as_ref() != Some(&first) {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 fn re_ack(state: &mut ControllerState) {

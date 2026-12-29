@@ -36,6 +36,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Hyperdrive | Partial | [bindings/hyperdrive.md](bindings/hyperdrive.md) |
 | Rate limiting | Partial | [bindings/rate-limiting.md](bindings/rate-limiting.md) |
 | Static assets | Partial | [bindings/static-assets.md](bindings/static-assets.md) |
+| Inbound TCP (`connect()` handler) | Partial | opt-in per node — [worker-tcp-ingress.md](worker-tcp-ingress.md) |
 | WebSockets | Partial | [bindings/websockets.md](bindings/websockets.md), [ingress-websocket.md](ingress-websocket.md) |
 | Vars / secrets | Partial | [bindings/vars-and-secrets.md](bindings/vars-and-secrets.md) |
 | Tail Workers | Partial | [bindings/tail-workers.md](bindings/tail-workers.md) |
@@ -99,6 +100,11 @@ These are not tied to one binding.
   ingress, 256 per tenant by default, `503`/`ws_capacity` on
   exhaustion. WebSocket hibernation is not emulated — an open socket
   keeps the tenant awake. [`docs/ingress-websocket.md`](ingress-websocket.md)
+- **Inbound TCP (`connect()` handler)** is opt-in per node (a
+  `tcpIngress` port range). `socket.opened.remoteAddress` is
+  `undefined`, bytes pass through with no edge TLS termination,
+  `startTls()` on inbound sockets is unsupported (as on Cloudflare) and
+  there is no UDP ingress. [`docs/worker-tcp-ingress.md`](worker-tcp-ingress.md)
 - **Durable Object `transferred_classes` rejected** at deploy
   (`OF_CONFIG_UNSUPPORTED_FIELD`) — deploy cannot infer safe lifecycle
   ordering. Standalone has no control-plane lineage and keeps storage pinned
@@ -239,6 +245,9 @@ Runtime failures visible at ingress carry platform codes documented in
 
 ## Changelog
 
+- 2026-12-29: inbound TCP for Workers (`connect()` handler) behind a
+  per-node `tcpIngress` port range; see
+  [worker-tcp-ingress.md](worker-tcp-ingress.md).
 - 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
   is embedded in `of`, so fresh installs and upgrades evaluate programmatic
   Cloudflare configs in that mode without a checkout or companion script.
