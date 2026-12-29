@@ -114,6 +114,9 @@ connection to it reaches the Worker's `connect` handler through the same
 
 - `protocol` must be `tcp`; there are at most 16 entries; each `port` is
   1024..65535 and appears once.
+- `address` may be given, but only as a loopback address (`127.0.0.1`,
+  `::1`, `localhost`). The port is still bound on the dev IP, and only
+  loopback peers are admitted.
 - Only the active Worker gets the routes. Preview versions get none.
 - The ports are fixed for the session. Changing `connect` needs an
   `of dev` restart; a redeploy keeps the ports it started with.

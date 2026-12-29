@@ -35,8 +35,22 @@ pub(crate) fn normalize_connect(value: &Value) -> Result<Vec<u16>, String> {
         let obj = entry
             .as_object()
             .ok_or_else(|| format!("[{i}] must be a table"))?;
-        if let Some(k) = obj.keys().find(|k| *k != "protocol" && *k != "port") {
+        if let Some(k) = obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "protocol" | "port" | "address"))
+        {
             return Err(format!("[{i}].{k} is not supported"));
+        }
+        // wrangler binds `address` (default 127.0.0.1). The dev listeners
+        // bind the session's listen address and admit loopback peers only,
+        // so a loopback `address` is accepted as-is and anything else fails.
+        if let Some(addr) = obj.get("address") {
+            let loopback = addr.as_str().is_some_and(|a| {
+                a == "localhost" || a.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+            });
+            if !loopback {
+                return Err(format!("[{i}].address must be a loopback address"));
+            }
         }
         match obj.get("protocol").and_then(Value::as_str) {
             Some("tcp") => {}
@@ -206,6 +220,10 @@ mod tests {
     fn normalizes_sorted_unique_tcp_ports() {
         let v = json!([{"protocol": "tcp", "port": 9000}, {"protocol": "tcp", "port": 8788}]);
         assert_eq!(normalize_connect(&v).unwrap(), vec![8788, 9000]);
+        for a in ["127.0.0.1", "127.0.0.2", "::1", "localhost"] {
+            let v = json!([{"protocol": "tcp", "port": 9000, "address": a}]);
+            assert_eq!(normalize_connect(&v).unwrap(), vec![9000], "{a}");
+        }
     }
 
     #[test]
@@ -218,6 +236,14 @@ mod tests {
             (
                 json!([{"protocol": "tcp", "port": 9000, "tls": true}]),
                 ".tls",
+            ),
+            (
+                json!([{"protocol": "tcp", "port": 9000, "address": "0.0.0.0"}]),
+                "loopback",
+            ),
+            (
+                json!([{"protocol": "tcp", "port": 9000, "address": 1}]),
+                "loopback",
             ),
             (
                 json!([{"protocol": "tcp", "port": 9000}, {"protocol": "tcp", "port": 9000}]),

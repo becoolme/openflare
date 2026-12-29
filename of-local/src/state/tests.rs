@@ -722,3 +722,43 @@ fn dev_tcp_ports_project_as_active_tcp_routes() {
         "a deploy without connect drops the routes"
     );
 }
+
+/// A Worker may bind itself through an entrypoint (the TCP service hand-off
+/// does). On its first deploy it has no record, so the self-target must
+/// resolve to the derived id instead of failing as a missing Worker; any
+/// other unknown target still fails closed.
+#[test]
+fn self_service_binding_resolves_on_first_deploy() {
+    use crate::worker_pkg::{pack_with_resolver, worker_id_for_name, DeployOverrides};
+    use snapshot_protocol::compute_desired::BindingDesired;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |target: &str| {
+        std::fs::write(
+            dir.path().join("of.toml"),
+            format!(
+                "name = \"me\"\nmainModule = \"m.js\"\ncompatibilityDate = \"2025-01-01\"\n\n\
+                 [bindings.service]\nS = {{ service = \"{target}\", entrypoint = \"Svc\" }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::write(dir.path().join("m.js"), "export default {}").unwrap();
+    let overrides = DeployOverrides::default();
+    write("me");
+    let pkg = pack_with_resolver(dir.path(), &overrides, "tenant", &|_| None).unwrap();
+    let svc = pkg
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            BindingDesired::Service(s) => Some(s),
+            _ => None,
+        })
+        .expect("service binding packed");
+    assert_eq!(svc.worker_id, worker_id_for_name("me"));
+    assert_eq!(svc.entrypoint.as_deref(), Some("Svc"));
+    write("other");
+    let err = pack_with_resolver(dir.path(), &overrides, "tenant", &|_| None)
+        .err()
+        .expect("unknown target fails closed");
+    assert!(format!("{err:?}").contains("service target"), "{err:?}");
+}

@@ -1944,8 +1944,12 @@ pub fn assemble(
             ));
         }
         for (binding, target) in &b.service {
-            let worker_id =
-                resolve_worker(target.service()).ok_or(LocalError::Worker("service target"))?;
+            // A Worker may bind itself (usually with an `entrypoint`).
+            // On its first deploy it has no state record yet, so the
+            // self-target resolves to the id this pack derives.
+            let worker_id = resolve_worker(target.service())
+                .or_else(|| (target.service() == name).then(|| worker_id.clone()))
+                .ok_or(LocalError::Worker("service target"))?;
             let entrypoint = target.entrypoint().map(str::to_string);
             if let Some(ep) = &entrypoint {
                 if !snapshot_protocol::compute_desired::valid_service_entrypoint(ep) {
