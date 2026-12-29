@@ -98,6 +98,28 @@ A connection never queues: when a limit is hit, it is closed at once.
 Half-close is preserved: EOF from one side shuts down the write half of the
 other.
 
+## Local development (`of dev`)
+
+`of dev` reads wrangler's local-only `connect` entries:
+
+```toml
+[[connect]]
+protocol = "tcp"
+port = 8788
+```
+
+Each port is bound on the dev IP (`[dev] ip`, loopback by default). A
+connection to it reaches the Worker's `connect` handler through the same
+`[tcpIngress]` path a node uses, with half-close preserved. The rules:
+
+- `protocol` must be `tcp`; there are at most 16 entries; each `port` is
+  1024..65535 and appears once.
+- Only the active Worker gets the routes. Preview versions get none.
+- The ports are fixed for the session. Changing `connect` needs an
+  `of dev` restart; a redeploy keeps the ports it started with.
+- `of deploy`, `of build` and `of check` drop the entries. Public ports
+  come from control-plane TCP routes, never from the project file.
+
 ## Known gaps
 
 - `socket.opened.remoteAddress` is `undefined`. Cloudflare documents that

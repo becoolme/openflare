@@ -19,6 +19,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) mod tcp;
+
 /// Default ingress bind — IPv4 loopback only; dev never listens
 /// publicly. The port-only and no-`[dev]` paths derive from the same
 /// (IP, PORT) pair so they cannot drift apart.
@@ -374,7 +376,16 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     } else {
         None
     };
-    write_dev_configs(&root, &key, &runtime, &ports, dev_cfg.as_ref())?;
+    let dev_tcp = tcp::DevTcp::for_session(&root, dev_cfg.as_ref(), &ports.listen)?;
+    let boot_tcp = dev_tcp.as_ref().map(tcp::DevTcp::ports).unwrap_or_default();
+    write_dev_configs(
+        &root,
+        &key,
+        &runtime,
+        &ports,
+        dev_cfg.as_ref(),
+        dev_tcp.as_ref(),
+    )?;
     // Framework adapters outside the vite-plugin family point `main`
     // into build output (opennext `.open-next/worker.js`, astro
     // `dist/_worker.js`) or at a source shim importing it (remix
@@ -510,6 +521,9 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     }
     drop(handoff);
     clock.mark("children ready");
+    if let Some(t) = dev_tcp {
+        t.spawn(stop_rx.clone());
+    }
     // Snapshot the watch baseline here, before `start` returns. Taken
     // later inside the loop task, an edit the caller makes right after
     // `start` would be folded into the baseline and never redeploy.
@@ -575,6 +589,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             log_guard,
             opts.verbose,
             &extra_vars,
+            &boot_tcp,
         )
         .await
     });
@@ -640,6 +655,7 @@ async fn run_loop(
     _log_guard: Option<crate::logtail::LogTailGuard>,
     verbose: bool,
     extra_vars: &BTreeMap<String, String>,
+    boot_tcp: &[u16],
 ) -> Result<(), LocalError> {
     // Dot roots are re-derived only when the signature moves (a config
     // edit is itself a trigger) — a `cloudflare.config.ts` load is too
@@ -738,6 +754,7 @@ async fn run_loop(
                             &worker_dir,
                             clock,
                             extra_vars,
+                            boot_tcp,
                         );
                     }
                 }
@@ -817,6 +834,7 @@ fn redeploy(
     devvars_dir: &Path,
     mut clock: PhaseClock,
     extra_vars: &BTreeMap<String, String>,
+    boot_tcp: &[u16],
 ) {
     let local = match crate::OfLocal::open(root) {
         Ok(l) => l,
@@ -833,13 +851,14 @@ fn redeploy(
             return;
         }
     };
-    let dev_cfg = match session_dev_table(worker_dir, env_name, &src, &meta) {
+    let mut dev_cfg = match session_dev_table(worker_dir, env_name, &src, &meta) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("dev: reload failed: {e}");
             return;
         }
     };
+    tcp::pin_ports(&mut dev_cfg, boot_tcp);
     clock.mark("reload config");
     let pre_digests = serving_digests(root);
     match deploy_once(
@@ -901,6 +920,7 @@ fn deploy_once(
     let mut overrides = crate::worker_pkg::DeployOverrides {
         env_name: env_name.map(str::to_owned),
         local_dev: true,
+        tcp_ports: dev.map(|d| d.tcp_ports.clone()).unwrap_or_default(),
         ..Default::default()
     };
     if let Some(host) = dev.and_then(|d| d.host.as_ref()) {
@@ -1860,6 +1880,7 @@ fn write_dev_configs(
     runtime: &DevRuntime,
     ports: &DevPorts,
     dev: Option<&crate::worker_pkg::DevToml>,
+    tcp: Option<&tcp::DevTcp>,
 ) -> Result<(), LocalError> {
     const HOST_T: &str = include_str!("../../examples/standalone-of-host.toml");
     const PROVIDER_T: &str = include_str!("../../examples/standalone-of-provider.toml");
@@ -1940,6 +1961,7 @@ fn write_dev_configs(
     // (and host-status.json refreshed) within ~250ms instead of up to 1s.
     // A no-op tick is a stat + compare, so the extra polling is cheap.
     host = host.replacen("reloadMs = 1000", "reloadMs = 250", 1);
+    host.push_str(&tcp.map(tcp::DevTcp::host_section).unwrap_or_default());
     let provider = PROVIDER_T
         .replace("__OF_LISTENERDIR__", &listener_s)
         .replace("__OF_ROOT__", &root_s)
@@ -2136,6 +2158,7 @@ mod tests {
             ip: None,
             port: None,
             host: Some("dev.example.test".into()),
+            tcp_ports: Vec::new(),
         };
         assert_eq!(
             dev_allowed_hosts(&ports, Some(&dev)),
@@ -2182,8 +2205,9 @@ mod tests {
             ip: None,
             port: None,
             host: Some("dev.example.test".into()),
+            tcp_ports: Vec::new(),
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports, Some(&dev)).unwrap();
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, Some(&dev), None).unwrap();
         let host = std::fs::read_to_string(root.join("config/of-host.toml")).unwrap();
         assert!(host.contains("devCatchAll = true"), "{host}");
         assert!(
@@ -2253,7 +2277,7 @@ mod tests {
             kind: WorkerdKind::Stub,
             pinned: false,
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports, None).unwrap();
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, None, None).unwrap();
         let tree = crate::sockroot::SockTree::paths(&root);
         let base = tree.runtime_base().unwrap().to_path_buf();
 
@@ -2764,6 +2788,7 @@ mod tests {
             ip: None,
             port: Some(8787),
             host: None,
+            tcp_ports: Vec::new(),
         };
         let (ports, _hold) =
             DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
@@ -2867,6 +2892,7 @@ mod tests {
                 ip: ip.map(str::to_string),
                 port,
                 host: None,
+                tcp_ports: Vec::new(),
             })
         };
         let opts = DevOptions::default();

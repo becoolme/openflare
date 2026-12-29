@@ -51,6 +51,13 @@ pub fn socket_cron_name(socket: &str) -> Option<&str> {
     socket.strip_prefix("sock-cron-")
 }
 
+/// `sock-tcp-<workerId>` — the raw TCP socket of a Worker with TCP
+/// routes (spliced by `worker_tcp`, never probed here). Classified
+/// before `sock-` so `tcp-<id>` never reads as a worker id.
+pub fn socket_tcp_name(socket: &str) -> Option<&str> {
+    socket.strip_prefix("sock-tcp-")
+}
+
 /// Resolved endpoints after a generation proves ready.
 #[derive(Debug)]
 pub struct ReadyEndpoints {
@@ -310,6 +317,14 @@ pub async fn wait_ready(
                         seen_c.insert(worker_id.to_string(), resolved);
                         continue;
                     }
+                    if let Some(worker_id) = socket_tcp_name(&event.socket) {
+                        // Bound only for declared workers; the splice
+                        // connects on demand, so nothing to record.
+                        if !expected.contains(worker_id) {
+                            return Err(ReadyError::UnexpectedSocket);
+                        }
+                        continue;
+                    }
                     let Some(worker_id) = socket_worker_name(&event.socket) else {
                         // Non-tenant sockets (e.g. a diagnostic listener)
                         // are ignored; only `sock-*` names carry meaning.
@@ -485,6 +500,16 @@ mod tests {
             let err = resolve_endpoint("w1", &unix_spec(), &ev(0, Some(bad))).unwrap_err();
             assert!(matches!(err, ReadyError::EndpointMismatch), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn tcp_socket_is_not_a_worker_name() {
+        // workerd reports the raw TCP socket of a Worker with TCP
+        // routes as `sock-tcp-<id>`; it must never read as worker
+        // `tcp-<id>` (that failed every launch as unexpected_socket).
+        assert_eq!(socket_tcp_name("sock-tcp-w1"), Some("w1"));
+        assert_eq!(socket_tcp_name("sock-w1"), None);
+        assert_eq!(socket_tcp_name("sock-cron-w1"), None);
     }
 
     fn seen_with(path: &std::path::Path) -> BTreeMap<String, WorkerEndpoint> {

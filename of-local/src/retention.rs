@@ -334,6 +334,7 @@ mod tests {
             quotas: snapshot_protocol::compute_desired::WorkerQuotas::platform_default(),
             first_deploy_id: "0123456789abcdef".into(),
             pending_assets: None,
+            tcp_ports: Vec::new(),
             tag: String::new(),
         }
     }

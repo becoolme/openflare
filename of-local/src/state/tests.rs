@@ -45,6 +45,7 @@ fn pkg() -> crate::worker_pkg::PackedWorker {
         quotas: WorkerQuotas::platform_default(),
         first_deploy_id: "0123456789abcdef".into(),
         pending_assets: None,
+        tcp_ports: Vec::new(),
         tag: String::new(),
     }
 }
@@ -681,5 +682,43 @@ fn legacy_state_normalizes_lifecycle() {
     assert_eq!(
         decoded.workers["svc"].active_version_id.as_deref(),
         Some(id.as_str())
+    );
+}
+
+/// `of dev` `connect` ports are worker-level: they project as TCP routes
+/// on the active instance, follow the latest activation, and never reach
+/// a preview instance.
+#[test]
+fn dev_tcp_ports_project_as_active_tcp_routes() {
+    let mut st = LocalState::new("local", "local");
+    st.revision = 1;
+    let mut active = pkg();
+    active.tcp_ports = vec![8788];
+    st.apply_deploy(&active, 1).unwrap();
+    let mut preview = pkg();
+    preview.compatibility_flags = vec!["nodejs_compat".into()];
+    preview.tcp_ports = vec![9000];
+    st.apply_preview(&preview, 2).unwrap();
+    let desired = st.to_desired().unwrap();
+    desired.validate().unwrap();
+    let workers = &desired.tenants[0].workers;
+    let prod = workers.iter().find(|w| w.preview.is_none()).unwrap();
+    assert_eq!(prod.tcp_routes.len(), 1);
+    assert_eq!(prod.tcp_routes[0].port, 8788);
+    let pv = workers.iter().find(|w| w.preview.is_some()).unwrap();
+    assert!(pv.tcp_routes.is_empty());
+
+    let mut redeploy = pkg();
+    redeploy.compatibility_flags = vec!["nodejs_compat_v2".into()];
+    st.apply_deploy(&redeploy, 3).unwrap();
+    let desired = st.to_desired().unwrap();
+    let prod = desired.tenants[0]
+        .workers
+        .iter()
+        .find(|w| w.preview.is_none())
+        .unwrap();
+    assert!(
+        prod.tcp_routes.is_empty(),
+        "a deploy without connect drops the routes"
     );
 }

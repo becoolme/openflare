@@ -340,6 +340,7 @@ means the documented strict subset.
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
 | `streaming_tail_consumers` | supported — Streaming Tail Workers; per-entry key `service` only; same same-tenant resolution as `tail_consumers`, rendered as workerd `streamingTails` designators so the consumer's `tailStream()` receives the event stream; one channel per consumer | `project_cfg.rs` `streaming_tail_consumers` |
 | `limits` | supported — see [Per-worker quotas](quotas.md); `cpu_ms` (1..300000) and `subrequests` (0..10000); other keys rejected | `project_cfg.rs:1393` |
+| `connect` | supported (dev-only) — `[{ protocol = "tcp", port }]`, at most 16 entries, `port` 1024..65535, no duplicates; any other protocol or key is rejected. `of dev` listens on each port at the dev IP and hands every connection to the Worker's `connect` handler (see [Worker TCP ingress](worker-tcp-ingress.md#local-development-of-dev)). The deploy-facing projection accepts and drops the array; public ports come from control-plane TCP routes | `project_cfg.rs` `load_dev_table_for_env`, `dev/tcp.rs` |
 | `dev` | supported (dev-only) — `ip` (loopback only; `localhost` normalizes to `127.0.0.1`, `::1` binds as `[::1]:port`), `port` (1..65535), `host` (extra route hostname registered for the session via `DeployOverrides.hostnames`; must satisfy the route hostname rule), `local_protocol = "http"` no-op. The deploy-facing projection accepts and drops the table, so dev-only keys never fail `of deploy`; `of dev` validates strictly at session start (`parse_dev_table`) where `inspector_*`, `remote`/`experimental_remote` and unknown keys are rejected, `upstream_protocol` must be `http`, and `enable_containers`, `container_engine` and `generate_types` are accepted as no-ops | `project_cfg.rs` `parse_dev_table`, `dev.rs` `DevPorts::alloc` |
 | `env` | supported — environment blocks resolved before normalization | `project_cfg.rs:1349`, env resolution earlier in the file |
 | `rules` | supported — ordered `{ type, globs, fallthrough? }` module-typing rules (wrangler `Rule` shape, `additionalProperties: false`). Types: `ESModule`, `CommonJS`, `CompiledWasm`, `Text`, `Data`; `PythonModule`/`PythonRequirement` fail closed (no Python runtime). At pack time every gathered file under the rule root evaluates rules in order — user rules first, then the wrangler built-ins (`Text: **/*.txt,html,sql`, `Data: **/*.bin`, `CompiledWasm: **/*.wasm[?module]`), then the extension fallback; a matched non-`fallthrough` rule prunes every LATER rule of the same type (wrangler `parseRules`). The entrypoint is never retyped by a rule | `project_cfg.rs` `normalize_module_rules`; `worker_pkg.rs` `effective_module_rules` |
@@ -527,6 +528,8 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-29: `connect` (wrangler's local-only TCP entries) is accepted.
+  `of dev` serves each entry on the dev IP; other commands drop it.
 - 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
   is embedded in `of`, content-addressed by exact bytes, and resolves
   `@cloudflare/config` upward from the project config. Fresh installs and

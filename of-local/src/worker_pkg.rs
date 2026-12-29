@@ -274,6 +274,9 @@ pub(crate) struct DevToml {
     /// Extra hostname registered for the dev session (CF `dev.host`).
     #[serde(default)]
     pub(crate) host: Option<String>,
+    /// wrangler `connect` TCP ports (wrangler configs only).
+    #[serde(skip)]
+    pub(crate) tcp_ports: Vec<u16>,
 }
 
 /// CF `[[secrets_store_secrets]]` target: the account store and the
@@ -887,6 +890,8 @@ pub struct DeployOverrides {
     /// with no local implementation (`[ai]`, Analytics Engine) are left
     /// out instead of failing the deploy. Never set for a real deploy.
     pub local_dev: bool,
+    /// `of dev`: loopback TCP ports from wrangler `connect`.
+    pub tcp_ports: Vec<u16>,
 }
 
 /// Fully packed worker ready for state application.
@@ -940,6 +945,8 @@ pub struct PackedWorker {
     pub tail_consumers: Vec<snapshot_protocol::compute_desired::TailConsumerDesired>,
     /// Declared hostnames (replaces state list when non-empty).
     pub hostnames: Vec<String>,
+    /// `of dev` TCP route ports (replaces the state list on activate).
+    pub tcp_ports: Vec<u16>,
     /// Quotas.
     pub quotas: WorkerQuotas,
     /// Deterministic first-deploy worker id material.
@@ -2593,6 +2600,7 @@ pub fn assemble(
         workflows,
         tail_consumers,
         hostnames,
+        tcp_ports: overrides.tcp_ports.clone(),
         quotas: normalize_quotas(meta.quotas)?,
         first_deploy_id: id_material[..16].to_string(),
         pending_assets,

@@ -830,3 +830,90 @@ async fn dev_test_cli_ready_line_fetch_sigterm() {
         "an explicit --root is caller-owned and must survive shutdown"
     );
 }
+
+/// wrangler `connect` on real workerd: `of dev` binds the declared port on
+/// loopback and hands each connection to the Worker's `connect` handler,
+/// half-close included. Gated like the redeploy test above.
+#[ignore = "requires OF_WORKERD_BIN and workspace binaries"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dev_real_workerd_serves_wrangler_connect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let workerd = match std::env::var("OF_WORKERD_BIN") {
+        Ok(p) if !p.is_empty() && std::path::Path::new(&p).is_file() => PathBuf::from(p),
+        _ => return eprintln!("SKIP: OF_WORKERD_BIN unset"),
+    };
+    let Some((host, provider, sql, _stub)) = require_stack() else {
+        return eprintln!("SKIP: workspace binaries not built");
+    };
+    let base = of_securefs::ShortRoot::new("ofdevtc").unwrap();
+    if !unix_bind_ok(base.path()) {
+        return eprintln!("SKIP: unix bind() denied in this sandbox");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dir = base.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        format!(
+            "name = \"tcp-worker\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n\
+             [[connect]]\nprotocol = \"tcp\"\nport = {port}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.js"),
+        "export default {\n  fetch() { return new Response('ok') },\n  \
+         async connect(socket) {\n    const text = await new Response(socket.readable).text();\n    \
+         const w = socket.writable.getWriter();\n    \
+         await w.write(new TextEncoder().encode('echo:' + text));\n    await w.close();\n  },\n};\n",
+    )
+    .unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let session = of_local::dev::start(of_local::dev::DevOptions {
+        worker_dir: dir,
+        env_name: None,
+        listen: Some(ephemeral_listen()),
+        no_watch: true,
+        workerd: Some(workerd),
+        stub: false,
+        allow_unpinned_workerd: true,
+        of_host_bin: Some(host),
+        of_provider_bin: Some(provider),
+        of_sql_bin: Some(sql),
+        facade_dist: Some(repo_facade()),
+        stop: Some(stop_rx),
+        print_logs: false,
+        no_color: true,
+        verbose: true,
+        test_mode: false,
+        state_root: None,
+        vars: Default::default(),
+    })
+    .await
+    .unwrap_or_else(|e| {
+        let _ = stop_tx.send(true);
+        panic!("dev start failed: {e}");
+    });
+    let mut got = String::new();
+    for _ in 0..200 {
+        got.clear();
+        if let Ok(mut c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            let _ = c.write_all(b"ping").await;
+            let _ = c.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_string(&mut got)).await;
+            if got == "echo:ping" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(got, "echo:ping", "connect handler must see EOF and reply");
+    session.shutdown();
+    let res = tokio::time::timeout(Duration::from_secs(30), session.wait()).await;
+    assert!(matches!(res, Ok(Ok(_))), "clean stop: {res:?}");
+}
