@@ -82,6 +82,13 @@ plane validates it with `apps/plane/src/cellReport.ts`).
   `complete` is `false` when that estimate missed a busy span. A host restart
   re-baselines the counters; a counter that goes backwards contributes its new
   value once, never a negative or wrapped spike.
+- `host`: one whole-machine sample (`cpuUsageRatio`, `cpuCount`,
+  `memTotalBytes`, `memAvailableBytes`, `load1`, `disks[]`). `cpuCount` is the
+  number of online logical CPUs of the machine (the `cpuN` lines of
+  `/proc/stat`), not a container CPU limit. Every field is absent when it could
+  not be read. A control plane that predates `cpuCount` answers 400 for the
+  unknown key; the controller then drops the field and retries once, so the
+  rest of the report is still accepted.
 
 R2 bucket stats are **not** in the desired (the physical bucket id is
 control-plane knowledge), so the control plane requests them on demand with a
