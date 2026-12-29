@@ -76,6 +76,10 @@ pub struct PodCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub do_placement_store:
         Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    /// Inbound TCP port range this host serves worker TCP routes in.
+    /// Absent when not configured; older hosts omit the field entirely.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_ingress: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// `/readyz` payload — the controller's probe contract
@@ -152,6 +156,8 @@ pub struct HostStatusInner {
     /// cross-cell S3 placement. Static for the process lifetime.
     pub do_placement_store:
         Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    /// Inbound TCP range, set once the worker TCP listener is running.
+    pub tcp_ingress: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// Shared handle — converge writes, readyz reads.
@@ -440,6 +446,7 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         capabilities: PodCapabilities {
             edge_security_v2: true,
             do_placement_store: inner.do_placement_store.clone(),
+            tcp_ingress: inner.tcp_ingress.clone(),
         },
     }
 }
@@ -634,5 +641,22 @@ mod tests {
         status.write().unwrap().do_placement_store = None;
         let wire = serde_json::to_value(readyz_view(&status, &registry)).unwrap();
         assert!(wire["capabilities"].get("doPlacementStore").is_none());
+    }
+
+    #[test]
+    fn readyz_reports_tcp_ingress_range_only_when_running() {
+        let registry = Arc::new(crate::supervisor::TenantRegistry::new());
+        let status = new_status();
+        let wire = serde_json::to_value(readyz_view(&status, &registry)).unwrap();
+        assert!(wire["capabilities"].get("tcpIngress").is_none());
+        status.write().unwrap().tcp_ingress =
+            Some(snapshot_protocol::cell_capabilities::TcpIngressCapability {
+                port_range: [20000, 20099],
+            });
+        let wire = serde_json::to_value(readyz_view(&status, &registry)).unwrap();
+        assert_eq!(
+            wire["capabilities"]["tcpIngress"],
+            serde_json::json!({"portRange": [20000, 20099]})
+        );
     }
 }

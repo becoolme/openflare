@@ -498,6 +498,16 @@ pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub do_placement_store:
         Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    /// `WorkerDesired.tcpRoutes` are served: every live host runs the
+    /// inbound TCP listener with the same configured range. Derived per ACK
+    /// from the hosts' readyz reports, together with `tcpIngressPorts`.
+    /// Omitted while false (rolling upgrade, nodes that did not opt in).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tcp_ingress: bool,
+    /// The inclusive public port range the control plane allocates worker
+    /// TCP route ports from. Present exactly when `tcpIngress` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ingress_ports: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

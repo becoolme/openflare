@@ -33,9 +33,49 @@ impl DoPlacementStoreCapability {
     }
 }
 
+/// Inbound TCP for workers: the inclusive public port range this host
+/// accepts worker TCP routes in. Present only when the operator configured
+/// the range and the host-side listener is running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TcpIngressCapability {
+    /// Inclusive `[from, to]`, both at least 1024.
+    pub port_range: [u16; 2],
+}
+
+impl TcpIngressCapability {
+    /// A non-empty, non-privileged range.
+    pub fn valid(&self) -> bool {
+        let [from, to] = self.port_range;
+        from >= 1024 && from <= to
+    }
+
+    /// `port` lies inside the range.
+    pub fn contains(&self, port: u16) -> bool {
+        let [from, to] = self.port_range;
+        (from..=to).contains(&port)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_ingress_range_shape_and_validation() {
+        let cap = TcpIngressCapability {
+            port_range: [20000, 20099],
+        };
+        assert_eq!(
+            serde_json::to_value(&cap).unwrap(),
+            serde_json::json!({"portRange": [20000, 20099]})
+        );
+        assert!(cap.valid());
+        assert!(cap.contains(20000) && cap.contains(20099) && !cap.contains(20100));
+        for range in [[80, 2000], [3000, 2000], [0, 0]] {
+            assert!(!TcpIngressCapability { port_range: range }.valid());
+        }
+    }
 
     #[test]
     fn camel_case_wire_shape_and_fingerprint_validation() {

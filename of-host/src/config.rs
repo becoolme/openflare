@@ -14,6 +14,8 @@ use std::time::Duration;
 
 mod limits;
 pub use limits::RssBurstConfig;
+pub mod tcp_ingress;
+pub use tcp_ingress::TcpIngressConfig;
 
 /// Top-level host configuration.
 #[derive(Clone, Debug, Deserialize)]
@@ -155,6 +157,9 @@ pub struct HostConfig {
     /// `<…>` request is a 404), and production routing is unchanged.
     #[serde(default)]
     pub preview: PreviewConfig,
+    /// `[tcpIngress]` — inbound TCP for Workers; absent ⇒ off.
+    #[serde(default)]
+    pub tcp_ingress: Option<TcpIngressConfig>,
 }
 
 /// `[preview]` — how this host exposes versioned preview deployments.
@@ -2758,6 +2763,7 @@ impl HostConfig {
                 cfg.cell_id = v;
             }
         }
+        tcp_ingress::apply_env(&mut cfg.tcp_ingress);
         // P3c-1-r1: normalize `doStorageDir` BEFORE validation —
         // create it (DO host root is host-owned, safe to mkdir) and
         // canonicalize so `..` segments / symlinks can't smuggle the
@@ -2894,6 +2900,7 @@ impl HostConfig {
         // PREVIEW: `[preview] domain` — fail closed on an unusable
         // suffix instead of quietly serving no previews.
         self.preview.validate()?;
+        tcp_ingress::validate(self.tcp_ingress.as_ref())?;
         // Process resource bounds — a nonsense value must fail closed
         // at startup, never produce a degenerate or unbounded child.
         self.limits.validate()?;

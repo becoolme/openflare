@@ -80,6 +80,8 @@ struct PodCapabilities {
     edge_security_v2: bool,
     #[serde(default)]
     do_placement_store: Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    #[serde(default)]
+    tcp_ingress: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// Raw tenant-failure entry off the wire — sanitized before it can
@@ -476,6 +478,7 @@ impl PodChannel for FileEnvelopePodChannel {
                     .capabilities
                     .do_placement_store
                     .filter(|store| store.valid()),
+                tcp_ingress: r.capabilities.tcp_ingress.filter(|range| range.valid()),
             }),
             Err(_) => Err(PodError::ProbeFailed),
         }

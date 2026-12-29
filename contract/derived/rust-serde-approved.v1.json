@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs, snapshot-protocol/src/compute_desired/bindings.rs, snapshot-protocol/src/compute_desired/worker_items.rs, snapshot-protocol/src/compute_desired/error.rs, snapshot-protocol/src/compute_desired/verify.rs, snapshot-protocol/src/compute_desired/validate_worker.rs, snapshot-protocol/src/compute_desired/validators.rs, snapshot-protocol/src/container_service_binding.rs, snapshot-protocol/src/mtls_binding.rs",
-  "sourceSha256": "161f4521098812727b9b01a22f67e837b01018024800b210e0e6c8bec001dba5",
+  "sourceSha256": "233d4bfda420d31e555f21eebd733d8b5fef5f19262313fed10b5326e3064628",
   "structs": [
     {
       "name": "AiBinding",
@@ -3270,6 +3270,21 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "tcp_routes",
+          "wireName": "tcpRoutes",
+          "type": "Vec<WorkerTcpRouteDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     },
@@ -3337,6 +3352,37 @@
           "name": "outbound_connections",
           "wireName": "outboundConnections",
           "type": "u32",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "WorkerTcpRouteDesired",
+      "fields": [
+        {
+          "name": "port",
+          "wireName": "port",
+          "type": "u16",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "allow_cidrs",
+          "wireName": "allowCidrs",
+          "type": "Vec<String>",
           "optional": false,
           "serde": {
             "renames": [],
@@ -3530,6 +3576,7 @@
           "Option::is_none",
           "Vec::is_empty",
           "Option::is_none",
+          "Vec::is_empty",
           "is_false",
           "Option::is_none",
           "is_true",

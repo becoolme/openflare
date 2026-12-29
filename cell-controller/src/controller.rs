@@ -244,6 +244,11 @@ struct ControllerState {
     /// The placement-store descriptor carried by the last ACK.
     do_placement_store_acked:
         Option<snapshot_protocol::cell_capabilities::DoPlacementStoreCapability>,
+    /// Latest inbound TCP range each live pod reported.
+    tcp_ingress_pods:
+        BTreeMap<String, Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>>,
+    /// The inbound TCP range carried by the last ACK.
+    tcp_ingress_acked: Option<snapshot_protocol::cell_capabilities::TcpIngressCapability>,
 }
 
 /// Result of one convergence pass over the pod set.

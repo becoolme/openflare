@@ -200,6 +200,25 @@ pub(super) fn emit_worker_sockets(
         )),
         capnp_text(&cron_facade_service_name(&worker.worker_id)),
     ));
+    // `<id>-tcp.sock` — raw TCP. of-host splices accepted public TCP
+    // connections (the worker's `tcpRoutes`) here and workerd hands each
+    // one to the worker's `connect(socket, env, ctx)` handler. Present iff
+    // the worker declares a route, so a worker without one renders
+    // byte-identically. Loopback unix only, in the private socket dir.
+    if !worker.tcp_routes.is_empty() {
+        out.push_str(&format!(
+            "    (name = {}, address = {}, tcp = (), service = {}),\n",
+            capnp_text(&format!("sock-tcp-{}", worker.worker_id)),
+            capnp_text(&format!(
+                "unix:{}",
+                unix_socket_addr(
+                    &input.params.socket_dir,
+                    &socket_file(&format!("{}-tcp", worker.worker_id))
+                )?
+            )),
+            capnp_text(&worker_service_name(&worker.worker_id)),
+        ));
+    }
     // IMG1: `<id>-images.sock` — the ingress intercepts `/cdn-cgi/image/`
     // on this worker's hostnames and POSTs multipart transform requests
     // here. Loopback unix only; present iff the worker declares an

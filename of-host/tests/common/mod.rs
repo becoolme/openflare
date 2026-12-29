@@ -410,6 +410,7 @@ pub async fn http_get(
 pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
     WorkerDesired {
         network_id: None,
+        tcp_routes: Vec::new(),
         cache: None,
         worker_id: worker_id.to_string(),
         name: worker_id.to_string(),

@@ -193,6 +193,7 @@ mod tests {
     fn worker(id: &str, preview: Option<PreviewDesired>) -> WorkerDesired {
         WorkerDesired {
             network_id: None,
+            tcp_routes: Vec::new(),
             cache: None,
             containers: vec![],
             worker_id: id.into(),

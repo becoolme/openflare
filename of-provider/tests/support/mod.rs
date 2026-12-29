@@ -135,6 +135,7 @@ pub fn worker(
 ) -> WorkerDesired {
     WorkerDesired {
         network_id: None,
+        tcp_routes: Vec::new(),
         cache: None,
         worker_id: id.to_string(),
         name: id.to_string(),

@@ -139,6 +139,8 @@ pub const MAX_STANDALONE_PUBLIC_TCP: usize = MAX_STANDALONE_PORTS;
 /// Standalone containers: maximum allow-list entries of one public TCP
 /// exposure.
 pub const MAX_PUBLIC_TCP_ALLOW_CIDRS: usize = 32;
+/// Inbound TCP: maximum TCP routes of one worker.
+pub const MAX_WORKER_TCP_ROUTES: usize = 16;
 /// Standalone containers: maximum bytes of a mount path / health path.
 pub const MAX_STANDALONE_PATH_BYTES: usize = 256;
 
@@ -829,6 +831,48 @@ pub struct WorkerDesired {
     /// snapshots stay byte-identical (old cells reject it — fail closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_id: Option<String>,
+
+    /// Inbound TCP routes (capability `tcpIngress`): each one opens a
+    /// public TCP port on the cell that hands accepted connections to the
+    /// worker's `connect(socket)` handler. Ports are unique across the
+    /// snapshot. Entry-level problems (port below 1024, bad allow-list) and
+    /// node-local ones (port outside the node's configured range) are NOT a
+    /// payload error: the host skips and reports that one route, the same
+    /// rule as standalone container `publicTcp`. Omitted while empty so
+    /// snapshots stay byte-identical; old cells reject the field
+    /// (`deny_unknown_fields`, fail closed), so the plane only renders it
+    /// onto cells claiming `tcpIngress`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tcp_routes: Vec<WorkerTcpRouteDesired>,
+}
+
+/// One inbound TCP route of a worker. See [`WorkerDesired::tcp_routes`].
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerTcpRouteDesired {
+    /// Public port on the cell, chosen by the plane inside the range the
+    /// cell reported in `tcpIngressPorts`.
+    pub port: u16,
+    /// Source allow-list, 1..=32 IPv4/IPv6 CIDRs.
+    pub allow_cidrs: Vec<String>,
+}
+
+impl WorkerTcpRouteDesired {
+    /// Entry-level validity: a non-privileged port and an allow-list of
+    /// 1..=32 well-formed CIDRs. Node-local checks (the configured port
+    /// range) live in the host, which knows the range.
+    pub fn entry_error(&self) -> Option<&'static str> {
+        if self.port < 1024 {
+            return Some("port below 1024");
+        }
+        if self.allow_cidrs.is_empty() || self.allow_cidrs.len() > MAX_PUBLIC_TCP_ALLOW_CIDRS {
+            return Some("allowCidrs must have 1..=32 entries");
+        }
+        if self.allow_cidrs.iter().any(|c| parse_cidr(c).is_none()) {
+            return Some("allowCidrs entry is not a CIDR");
+        }
+        None
+    }
 }
 
 /// PREVIEW: identity of the production worker a preview instance

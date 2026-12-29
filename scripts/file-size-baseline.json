@@ -99,10 +99,6 @@
       "lines": 4536
     },
     {
-      "file": "of-host/src/hibernate.rs",
-      "lines": 1630
-    },
-    {
       "file": "of-host/src/ingress.rs",
       "lines": 5786
     },
@@ -177,10 +173,6 @@
     {
       "file": "of-local/src/project_cfg.rs",
       "lines": 8408
-    },
-    {
-      "file": "of-local/src/state.rs",
-      "lines": 1653
     },
     {
       "file": "of-local/src/worker_pkg.rs",

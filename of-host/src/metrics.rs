@@ -168,6 +168,19 @@ fn declare_all(r: &Registry) {
         "Tenant HTTP ingress connections closed immediately because the listener was at its connection cap.",
     );
     // ---- network ingress (container -> Worker sockets) ----
+    // ---- worker TCP ingress (tcpRoutes) ----
+    r.declare_counter(
+        "of_host_worker_tcp_connections_total",
+        "Inbound Worker TCP connections by outcome (closed, idle_timeout, max_lifetime, switch, or the reason it was refused).",
+    );
+    r.declare_gauge(
+        "of_host_worker_tcp_routes",
+        "Worker TCP routes with a bound socket on this host.",
+    );
+    r.declare_gauge(
+        "of_host_worker_tcp_routes_rejected",
+        "Worker TCP routes in the snapshot this host skipped (out of range, malformed, preview, port taken).",
+    );
     r.declare_counter(
         "of_host_network_ingress_connection_rejected_total",
         "Container-network ingress connections closed immediately because the listener was at its connection cap.",

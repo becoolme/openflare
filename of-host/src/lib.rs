@@ -91,6 +91,7 @@ pub mod memory_headroom;
 pub mod metrics;
 pub mod monitor;
 pub mod network_ingress;
+pub mod placement_boot;
 pub mod placement_self_check;
 pub mod prewarm;
 pub mod queue_dispatch;
@@ -114,6 +115,7 @@ pub mod wc_shared;
 pub mod wf_delete;
 pub mod wfops;
 mod worker_classes;
+pub mod worker_tcp;
 
 pub use endpoint::WorkerEndpoint;
 pub use launch::{LaunchedWorkerd, ProcessWorkerdLauncher, WorkerdLauncher};
