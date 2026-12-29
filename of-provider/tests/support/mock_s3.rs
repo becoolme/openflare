@@ -354,6 +354,17 @@ pub fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockMp>>) {
                         None => respond(&mut stream, "404 Not Found", &[], &[]),
                     },
                     "PUT" => {
+                        if let Some(expected) = headers
+                            .iter()
+                            .find(|(k, _)| k == "if-match")
+                            .map(|(_, v)| v.trim_matches('"').to_string())
+                        {
+                            let current = g.objects.get(&key).map(|(_, etag, _)| etag.clone());
+                            if current.as_deref() != Some(expected.as_str()) {
+                                respond(&mut stream, "412 Precondition Failed", &[], &[]);
+                                return;
+                            }
+                        }
                         let meta = headers
                             .iter()
                             .filter(|(k, _)| k.starts_with("x-amz-meta-of-"))

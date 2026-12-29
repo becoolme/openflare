@@ -3,9 +3,10 @@
 //! Each upload attempt gets one small marker object under a reserved
 //! top-level prefix. Create saves the upload identity, Complete adds the
 //! expected composite etag, and only a matching HEAD can add metadata.
-//! Markers are keyed per exact upload id, carry their own expiry, and are
-//! garbage-collected on later writes (expired first, then oldest past the
-//! per-bucket cap).
+//! A definitively rejected Complete clears only that etag again so another
+//! replica can still retry the open upload. Markers are keyed per exact
+//! upload id, carry their own expiry, and are garbage-collected on later
+//! writes (expired first, then oldest past the per-bucket cap).
 
 use super::{now_ms, S3R2Provider, S3_MAX_ERROR_BODY_BYTES, S3_MAX_XML_BODY_BYTES};
 use crate::context::BindingContext;
@@ -149,16 +150,21 @@ impl S3R2Provider {
         &self,
         ctx: &BindingContext,
         marker: &CompletionMarker,
+        if_match: Option<&str>,
         deadline: Duration,
     ) -> Result<(), ProviderError> {
         let key = self.completion_marker_key(ctx, &marker.upload_id);
         let body =
             serde_json::to_vec(marker).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(etag) = if_match {
+            headers.push(("if-match".to_string(), etag.to_string()));
+        }
         let req = SignedRequest {
             method: Method::PUT,
             path: format!("/{}/{}", self.config.bucket, sigv4::uri_escape(&key, false)),
             query: Vec::new(),
-            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            headers,
             body,
         };
         let response = self.send(req, deadline).await?;
@@ -174,7 +180,7 @@ impl S3R2Provider {
         ctx: &BindingContext,
         upload_id: &str,
         deadline: Duration,
-    ) -> Result<Option<CompletionMarker>, ProviderError> {
+    ) -> Result<Option<(CompletionMarker, Option<String>)>, ProviderError> {
         let key = self.completion_marker_key(ctx, upload_id);
         let req = SignedRequest {
             method: Method::GET,
@@ -190,6 +196,11 @@ impl S3R2Provider {
         if !response.status().is_success() {
             return Err(self.s3_error(response, deadline).await);
         }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = tokio::time::timeout(
             deadline,
             read_body_capped(response, S3_MAX_ERROR_BODY_BYTES),
@@ -197,7 +208,9 @@ impl S3R2Provider {
         .await
         .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
         .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        Ok(serde_json::from_slice(&bytes).ok())
+        Ok(serde_json::from_slice(&bytes)
+            .ok()
+            .map(|marker| (marker, etag)))
     }
 
     async fn delete_marker_key(&self, key: &str, deadline: Duration) {
@@ -327,6 +340,7 @@ impl S3R2Provider {
                 let previous = self
                     .read_completion_marker(ctx, upload_id, ctx.remaining())
                     .await?
+                    .map(|(marker, _)| marker)
                     .filter(|m| m.upload_id == upload_id && m.key == key && m.expires_at_ms > now)
                     .ok_or(ProviderError::R2ResultUnknown(None))?;
                 previous
@@ -352,7 +366,7 @@ impl S3R2Provider {
             }
         }
         let _ = self
-            .write_completion_marker(ctx, &marker, ctx.remaining())
+            .write_completion_marker(ctx, &marker, None, ctx.remaining())
             .await;
         Ok(marker)
     }
@@ -431,7 +445,7 @@ impl S3R2Provider {
             metadata: Some(metadata.clone()),
         };
         let _ = self
-            .write_completion_marker(ctx, &marker, ctx.remaining())
+            .write_completion_marker(ctx, &marker, None, ctx.remaining())
             .await;
     }
 
@@ -455,7 +469,7 @@ impl S3R2Provider {
         ctx: &BindingContext,
         marker: &CompletionMarker,
     ) {
-        let Ok(Some(current)) = self
+        let Ok(Some((current, marker_etag))) = self
             .read_completion_marker(ctx, &marker.upload_id, ctx.remaining())
             .await
         else {
@@ -480,8 +494,14 @@ impl S3R2Provider {
             expected_uploaded: current.expected_uploaded,
             metadata: None,
         };
+        let if_match = if self.config.conditional_writes {
+            let Some(etag) = marker_etag else { return };
+            Some(etag)
+        } else {
+            None
+        };
         let _ = self
-            .write_completion_marker(ctx, &pending, ctx.remaining())
+            .write_completion_marker(ctx, &pending, if_match.as_deref(), ctx.remaining())
             .await;
     }
 
@@ -510,7 +530,7 @@ impl S3R2Provider {
             .read_completion_marker(ctx, upload_id, ctx.remaining())
             .await
         {
-            Ok(Some(marker)) => marker,
+            Ok(Some((marker, _))) => marker,
             Ok(None) => return Err(ProviderError::R2MultipartInvalid),
             Err(e) => return Err(ProviderError::R2ResultUnknown(e.upstream_detail().cloned())),
         };
