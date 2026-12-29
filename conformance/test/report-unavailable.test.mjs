@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -56,11 +56,12 @@ test("renderUnavailableMarkdown distinguishes configuration absence from parity 
   assert.match(markdown, /`CF_API_TOKEN`/);
   assert.match(markdown, /`cloudflare-conformance`/);
   assert.match(markdown, /restrict deployments to `main`/);
+  assert.match(markdown, /Do not add\s+same-named repository or organization secrets/);
   assert.match(markdown, /Do not require\s+manual environment approval/);
   assert.match(markdown, /complete field-by-field\s+comparison/);
 });
 
-test("CLI writes diff.json and diff.md in the report directory", () => {
+test("CLI writes distinct diagnostic files in the report directory", () => {
   const tmp = mkdtempSync(path.join(tmpdir(), "of-diff-unavailable-"));
   try {
     const out = path.join(tmp, "diff");
@@ -76,11 +77,12 @@ test("CLI writes diff.json and diff.md in the report directory", () => {
 
     assert.equal(code, 0);
     assert.equal(messages.length, 1);
-    const report = JSON.parse(readFileSync(path.join(out, "diff.json"), "utf8"));
-    const markdown = readFileSync(path.join(out, "diff.md"), "utf8");
+    const report = JSON.parse(readFileSync(path.join(out, "configuration-unavailable.json"), "utf8"));
+    const markdown = readFileSync(path.join(out, "configuration-unavailable.md"), "utf8");
     assert.equal(report.status, "configuration-unavailable");
     assert.equal(report.comparisonCompleted, false);
     assert.match(markdown, /No comparison ran/);
+    assert.equal(existsSync(path.join(out, "diff.json")), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

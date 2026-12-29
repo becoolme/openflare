@@ -146,6 +146,7 @@ export function renderDiffMarkdown(report) {
     "",
     `a: \`${report.a.url}\` (${report.a.stack})`,
     `b: \`${report.b.url}\` (${report.b.stack})`,
+    "status: `comparison-completed`",
     "",
     `**${s.identical ?? 0} identical, ${s.diverged ?? 0} diverged, ` +
       `${(s["missing-a"] ?? 0) + (s["missing-b"] ?? 0)} missing, ` +

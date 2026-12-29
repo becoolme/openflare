@@ -246,9 +246,11 @@ without being distinguishable in the run. Do not paste credential values
 into issues, pull requests or workflow logs.
 
 If either secret is absent, the workflow still fails, but first publishes
-`diff.json` and `diff.md` with status `configuration-unavailable`; that
-artifact means no comparison ran and is neither a parity pass nor a
-parity failure. A completed comparison instead carries status
+`configuration-unavailable.json` and `configuration-unavailable.md` with
+status `configuration-unavailable`; that artifact means no comparison ran
+and is neither a parity pass nor a parity failure. It deliberately does not
+use the `diff.json`/`diff.md` names, so it cannot be mistaken for a completed
+zero-divergence comparison. A completed comparison instead carries status
 `comparison-completed` and `comparisonCompleted: true` in `diff.json`,
 whether or not individual cases diverged. Once configuration is available,
 `diff.mjs` exits 1 on any `diverged`/`missing` case unless `--no-fail`;

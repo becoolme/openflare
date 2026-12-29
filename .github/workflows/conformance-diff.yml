@@ -9,8 +9,7 @@ name: Conformance diff vs Cloudflare
 # The Cloudflare pass provisions real account resources (workers, KV
 # namespaces, R2 buckets, D1 databases, queues - all conf-*-named) and
 # spends account quota. cf-deploy.mjs records everything it creates in a
-# ledger and cf-teardown.mjs deletes it in `if: always()`, even when the
-# run fails.
+# ledger and cf-teardown.mjs deletes it even when the comparison run fails.
 #
 # Secrets required: CF_API_TOKEN (Workers + KV/R2/D1/queues edit) and
 # CF_ACCOUNT_ID. The approved location is the `cloudflare-conformance`
@@ -150,7 +149,7 @@ jobs:
             --b conformance/results/cloudflare/latest.json \
             --out conformance/results/diff
       - name: Publish configuration-unavailable report
-        if: steps.cloudflare-config.outputs.configured != 'true'
+        if: steps.cloudflare-config.outputs.configured == 'false'
         run: |
           node conformance/report-unavailable.mjs \
             --out conformance/results/diff \
@@ -177,7 +176,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       - name: Fail when Cloudflare configuration is unavailable
-        if: steps.cloudflare-config.outputs.configured != 'true'
+        if: always() && steps.cloudflare-config.outputs.configured == 'false'
         run: |
-          echo "::error::Cloudflare configuration is unavailable; the artifact records configuration-unavailable, not a parity result. Configure CF_API_TOKEN and CF_ACCOUNT_ID on the cloudflare-conformance environment."
+          echo "::error::Cloudflare configuration is unavailable. Missing configuration is not a parity result; inspect the uploaded diagnostic artifact when present. Configure CF_API_TOKEN and CF_ACCOUNT_ID on the cloudflare-conformance environment."
           exit 1

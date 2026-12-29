@@ -141,7 +141,7 @@ test("comparison steps do not run when Cloudflare configuration is unavailable",
 
 test("missing configuration publishes an explicit diagnostic before failing the job", () => {
   const publish = stepBlock("Publish configuration-unavailable report");
-  assert.match(publish, /if: steps\.cloudflare-config\.outputs\.configured != 'true'/);
+  assert.match(publish, /if: steps\.cloudflare-config\.outputs\.configured == 'false'/);
   assert.match(publish, /node conformance\/report-unavailable\.mjs/);
   assert.match(publish, /--environment cloudflare-conformance/);
   assert.match(
@@ -150,7 +150,7 @@ test("missing configuration publishes an explicit diagnostic before failing the 
   );
 
   const fail = stepBlock("Fail when Cloudflare configuration is unavailable");
-  assert.match(fail, /if: steps\.cloudflare-config\.outputs\.configured != 'true'/);
+  assert.match(fail, /if: always\(\) && steps\.cloudflare-config\.outputs\.configured == 'false'/);
   assert.match(fail, /not a parity result/);
   assert.match(fail, /exit 1/);
 

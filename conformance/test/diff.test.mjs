@@ -72,6 +72,7 @@ test("renderDiffMarkdown lists only non-identical cases", () => {
     { id: "drift", status: "passed", steps: [step("s", "passed", { status: 200, body: 2 })] },
   ]);
   const md = renderDiffMarkdown(diffReports(a, b));
+  assert.match(md, /status: `comparison-completed`/);
   assert.match(md, /drift — diverged/);
   assert.doesNotMatch(md, /same — /);
 });

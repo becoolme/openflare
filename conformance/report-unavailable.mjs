@@ -4,8 +4,8 @@
  * the comparison cannot start because required external configuration is
  * absent.
  *
- * The output deliberately uses the same diff.json/diff.md file names as a real
- * comparison so the workflow always publishes one unambiguous result. The
+ * The output deliberately uses distinct configuration-unavailable file names
+ * so a consumer cannot mistake it for a completed zero-divergence diff. The
  * `configuration-unavailable` status means "no evidence either way": it is not
  * a parity pass and it is not a parity failure.
  */
@@ -76,25 +76,34 @@ export function renderUnavailableMarkdown(report) {
     "## Required maintainer action",
     "",
     `Add the missing secrets to the \`${report.configuration.environment}\` ` +
-      "GitHub environment and restrict deployments to `main`. Do not require " +
-      "manual environment approval for this job: the weekly run is unattended " +
+      "GitHub environment and restrict deployments to `main`. Do not add " +
+      "same-named repository or organization secrets: they are also visible " +
+      "to the job and bypass the environment boundary. Do not require manual " +
+      "environment approval for this job: the weekly run is unattended " +
       "and would wait instead of producing evidence. Then rerun the workflow. " +
-      "After configuration is available, the same artifact path contains the " +
-      "complete field-by-field comparison and any divergence is reported as a " +
-      "parity failure.",
+      "After configuration is available, the uploaded artifact contains " +
+      "diff.json and diff.md with the complete field-by-field comparison, " +
+      "and any divergence is reported as a parity failure.",
     "",
   ].join("\n");
 }
 
 export function writeUnavailableReport(report, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
-  fs.writeFileSync(path.join(outDir, "diff.json"), `${JSON.stringify(report, null, 2)}\n`);
-  fs.writeFileSync(path.join(outDir, "diff.md"), renderUnavailableMarkdown(report));
+  fs.writeFileSync(
+    path.join(outDir, "configuration-unavailable.json"),
+    `${JSON.stringify(report, null, 2)}\n`,
+  );
+  fs.writeFileSync(
+    path.join(outDir, "configuration-unavailable.md"),
+    renderUnavailableMarkdown(report),
+  );
 }
 
 const USAGE = `usage: node conformance/report-unavailable.mjs --out <dir> --environment <name> --missing <names>
 
-Write diff.json and diff.md for a conformance comparison that could not start.
+Write configuration-unavailable.json and configuration-unavailable.md for a
+conformance comparison that could not start.
 
   --out <dir>          output directory, normally conformance/results/diff
   --environment <name> GitHub environment expected to hold the configuration
@@ -120,7 +129,7 @@ export function main(argv, { log = console.log } = {}) {
     missing: args.missing,
   });
   writeUnavailableReport(report, args.out);
-  log(`wrote ${path.join(args.out, "diff.json")} + diff.md`);
+  log(`wrote ${path.join(args.out, "configuration-unavailable.json")} + configuration-unavailable.md`);
   return 0;
 }
 
