@@ -40,6 +40,8 @@ pub enum CompleteFault {
     EmptyEtag,
     /// 403 + `<Error><Code>AccessDenied</Code>…` — credential failure.
     AccessDenied,
+    /// 400 + `<Error><Code>InvalidPart</Code>…` — rejected part list.
+    InvalidPart,
 }
 type HashMapCompat = BTreeMap<String, (Vec<(String, String)>, String, Vec<u8>)>;
 
@@ -270,6 +272,12 @@ pub fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockMp>>) {
                                         "403 Forbidden",
                                         &[],
                                         b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+                                    ),
+                                    CompleteFault::InvalidPart => respond(
+                                        &mut stream,
+                                        "400 Bad Request",
+                                        &[],
+                                        b"<Error><Code>InvalidPart</Code><Message>bad part</Message></Error>",
                                     ),
                                 }
                                 return;

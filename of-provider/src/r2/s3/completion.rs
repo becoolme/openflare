@@ -445,6 +445,46 @@ impl S3R2Provider {
             .await;
     }
 
+    /// A Complete was definitively rejected before execution. Discard only
+    /// that attempt's completion evidence and keep the create-time identity
+    /// so another replica can retry the still-open upload until abort or
+    /// expiry. Skip the rewrite if a concurrent attempt already cleared,
+    /// replaced or committed the marker.
+    pub(super) async fn clear_rejected_completion(
+        &self,
+        ctx: &BindingContext,
+        marker: &CompletionMarker,
+    ) {
+        let Ok(Some(current)) = self
+            .read_completion_marker(ctx, &marker.upload_id, ctx.remaining())
+            .await
+        else {
+            return;
+        };
+        if current.upload_id != marker.upload_id
+            || current.key != marker.key
+            || current.expires_at_ms != marker.expires_at_ms
+            || current.expected_version != marker.expected_version
+            || current.expected_uploaded != marker.expected_uploaded
+            || current.metadata.is_some()
+            || !etag_matches(&current.expected_etag, &marker.expected_etag)
+        {
+            return;
+        }
+        let pending = CompletionMarker {
+            upload_id: current.upload_id,
+            key: current.key,
+            expected_etag: String::new(),
+            expires_at_ms: current.expires_at_ms,
+            expected_version: current.expected_version,
+            expected_uploaded: current.expected_uploaded,
+            metadata: None,
+        };
+        let _ = self
+            .write_completion_marker(ctx, &pending, ctx.remaining())
+            .await;
+    }
+
     /// Missing-upload retry check: only evidence for this exact upload id
     /// and this request's part etags can acknowledge the retry.
     pub(super) async fn confirm_completed_retry(
