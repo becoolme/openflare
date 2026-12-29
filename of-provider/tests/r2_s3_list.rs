@@ -1161,13 +1161,16 @@ async fn cancelled_list_stops_scheduling_and_releases_capacity() {
     let p = provider(addr);
     let c = ctx_for(TENANT, 30_000);
 
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(200),
-        p.list(&c, "", None, None, false, 200),
-    )
-    .await;
-    assert!(cancelled.is_err(), "list must still be in flight");
-    let arrived = wait_for_head_gate(&state, R2_LIST_METADATA_CONCURRENCY).await;
+    let arrived = {
+        let list = p.list(&c, "", None, None, false, 200);
+        tokio::pin!(list);
+        tokio::select! {
+            result = &mut list => panic!("list must still be in flight: {result:?}"),
+            arrived = wait_for_head_gate(&state, R2_LIST_METADATA_CONCURRENCY) => arrived,
+        }
+    };
+    // Dropping the future at the end of the block cancels the list while
+    // its metadata HEADs are still in flight.
     assert_eq!(
         arrived, R2_LIST_METADATA_CONCURRENCY,
         "cancellation must keep in-flight work bounded: {arrived}"
