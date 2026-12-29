@@ -2,54 +2,82 @@ name: Conformance diff vs Cloudflare
 
 # Differential conformance: run the binding cases against the standalone
 # openflare stack AND against real Cloudflare (workers.dev), then
-# deep-diff the observed responses field-by-field.
+# deep-diff the observed responses field-by-field. The weekly schedule is
+# the external parity record; manual dispatch produces the same artifact
+# on demand.
 #
-# Manual-only: the Cloudflare pass provisions real account resources
-# (workers, KV namespaces, R2 buckets, D1 databases, queues — all
-# conf-*-named) and spends account quota. cf-deploy.mjs records
-# everything it creates in a ledger and cf-teardown.mjs deletes it in
-# `if: always()`, even when the run fails.
+# The Cloudflare pass provisions real account resources (workers, KV
+# namespaces, R2 buckets, D1 databases, queues - all conf-*-named) and
+# spends account quota. cf-deploy.mjs records everything it creates in a
+# ledger and cf-teardown.mjs deletes it in `if: always()`, even when the
+# run fails.
 #
-# Secrets required: CF_API_TOKEN (Workers + KV/R2/D1/queues edit),
-# CF_ACCOUNT_ID. Add a `schedule:` trigger once the diff is trusted —
-# it is intentionally not scheduled yet.
+# Secrets required: CF_API_TOKEN (Workers + KV/R2/D1/queues edit) and
+# CF_ACCOUNT_ID. The approved location is the `cloudflare-conformance`
+# GitHub environment, so environment deployment rules can protect the real
+# account credentials. Repository secrets remain visible to the job as a
+# fallback for manual testing, but the scheduled credential should live on
+# the environment.
 
 on:
   workflow_dispatch:
   schedule:
-    # Weekly credential-dependent differential. The fail-fast step below makes
-    # missing CF_API_TOKEN/CF_ACCOUNT_ID an explicit red scheduled job rather
-    # than silently pretending external evidence exists.
+    # Weekly credential-dependent differential. Missing configuration must
+    # remain an explicit red scheduled job with a diagnostic artifact; it
+    # must not be reported as parity evidence.
     - cron: "17 5 * * 1"
 
 permissions:
   contents: read
+
+# The Cloudflare pass uses fixed conf-* resource names and teardown deletes
+# those shared resources. Serialize runs so a manual verification cannot race
+# the weekly job or another manual dispatch.
+concurrency:
+  group: conformance-diff-cloudflare
+  cancel-in-progress: false
 
 jobs:
   diff:
     name: openflare vs Cloudflare
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    environment: cloudflare-conformance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.1"
-      - name: Fail fast when Cloudflare credentials are not configured
+      - name: Check Cloudflare configuration
+        id: cloudflare-config
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
         run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::error::CF_API_TOKEN and CF_ACCOUNT_ID secrets are required for the Cloudflare pass"
-            exit 1
+          set -euo pipefail
+          missing=""
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            missing="CF_API_TOKEN"
+          fi
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            missing="${missing:+$missing,}CF_ACCOUNT_ID"
+          fi
+          if [ -n "$missing" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "missing=$missing" >> "$GITHUB_OUTPUT"
+            echo "::warning::Cloudflare configuration unavailable: missing $missing in the cloudflare-conformance environment"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "missing=" >> "$GITHUB_OUTPUT"
           fi
       - name: Install wrangler
+        if: steps.cloudflare-config.outputs.configured == 'true'
         # The committed lockfile pins the whole dependency tree. Install-time
         # code stays disabled, and this step deliberately receives no account
         # credentials.
         run: npm ci --prefix conformance/cf-tooling --ignore-scripts --no-audit --no-fund
       - name: Read the pinned workerd version and digest
+        if: steps.cloudflare-config.outputs.configured == 'true'
         id: lock
         run: |
           set -euo pipefail
@@ -58,22 +86,24 @@ jobs:
             const lock = JSON.parse(fs.readFileSync("deploy/docker/workerd.lock", "utf8"));
             const art = lock.artifacts && lock.artifacts["linux-x64"];
             if (!lock.version || !art || !art.binarySha256) {
-              console.error("workerd.lock has no linux-x64.binarySha256 — update the lock and retry");
+              console.error("workerd.lock has no linux-x64.binarySha256 - update the lock and retry");
               process.exit(1);
             }
             fs.appendFileSync(process.env.GITHUB_OUTPUT,
               `version=${lock.version}\nsha256=${art.binarySha256}\n`);
           '
       - name: Cache workerd binary
+        if: steps.cloudflare-config.outputs.configured == 'true'
         id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci/workerd
           key: workerd-linux-x64-${{ steps.lock.outputs.sha256 }}
       - name: Fetch the pinned workerd binary
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.cloudflare-config.outputs.configured == 'true' && steps.cache.outputs.cache-hit != 'true'
         run: scripts/fetch-workerd.sh --out .ci/workerd --platform linux-x64
       - name: Verify the binary and stage it for the compose build
+        if: steps.cloudflare-config.outputs.configured == 'true'
         run: |
           set -euo pipefail
           echo "${{ steps.lock.outputs.sha256 }}  .ci/workerd/workerd" | sha256sum -c -
@@ -81,11 +111,13 @@ jobs:
           cp .ci/workerd/workerd deploy/standalone/workerd
           chmod +x deploy/standalone/workerd
       - name: Build and start the standalone stack
+        if: steps.cloudflare-config.outputs.configured == 'true'
         env:
           WORKERD_SOURCE: file
           WORKERD_SHA256: ${{ steps.lock.outputs.sha256 }}
         run: docker compose -f deploy/standalone/docker-compose.yml up --build --wait
       - name: Record the openflare pass
+        if: steps.cloudflare-config.outputs.configured == 'true'
         run: |
           node conformance/run.mjs \
             --url http://127.0.0.1:8080 \
@@ -96,6 +128,7 @@ jobs:
       # each case's <worker>.<sub>.workers.dev Host via OF_CASE_HOSTNAME.
       # --no-restart: real Cloudflare cannot be restarted by the suite.
       - name: Record the Cloudflare pass
+        if: steps.cloudflare-config.outputs.configured == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -109,18 +142,26 @@ jobs:
             --record \
             --results conformance/results/cloudflare
       - name: Diff the recordings
+        if: steps.cloudflare-config.outputs.configured == 'true'
         run: |
           node conformance/diff.mjs \
             --a conformance/results/openflare/latest.json \
             --b conformance/results/cloudflare/latest.json \
             --out conformance/results/diff
+      - name: Publish configuration-unavailable report
+        if: steps.cloudflare-config.outputs.configured != 'true'
+        run: |
+          node conformance/report-unavailable.mjs \
+            --out conformance/results/diff \
+            --environment cloudflare-conformance \
+            --missing "${{ steps.cloudflare-config.outputs.missing }}"
       - name: Stack logs on failure
         if: failure()
         run: |
           docker compose -f deploy/standalone/docker-compose.yml logs \
             --no-color --tail 500
       - name: Tear down Cloudflare resources
-        if: always()
+        if: always() && steps.cloudflare-config.outputs.configured == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -134,3 +175,8 @@ jobs:
           path: conformance/results/
           if-no-files-found: warn
           retention-days: 30
+      - name: Fail when Cloudflare configuration is unavailable
+        if: steps.cloudflare-config.outputs.configured != 'true'
+        run: |
+          echo "::error::Cloudflare configuration is unavailable; the artifact records configuration-unavailable, not a parity result. Configure CF_API_TOKEN and CF_ACCOUNT_ID on the cloudflare-conformance environment."
+          exit 1

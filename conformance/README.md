@@ -233,10 +233,21 @@ How the Cloudflare pass works:
   `--no-restart` since real Cloudflare cannot be restarted by the suite.
 
 `.github/workflows/conformance-diff.yml` wires both passes +
-`diff.mjs` + teardown into one `workflow_dispatch` job (deliberately
-unscheduled — it spends real account quota). `diff.mjs` exits 1 on any
-`diverged`/`missing` case unless `--no-fail`; `not-recorded` verdicts
-mean one side ran without `--record`.
+`diff.mjs` + teardown into one weekly scheduled job, with manual dispatch
+for on-demand evidence. The job binds the `cloudflare-conformance` GitHub
+environment. A repository maintainer must create that environment, restrict
+deployments to `main`, and add `CF_API_TOKEN` and
+`CF_ACCOUNT_ID` there before the scheduled comparison can use the real
+account. Do not require manual environment approval for this job: the weekly
+run is unattended and would wait instead of producing evidence. Do not paste
+credential values into issues, pull requests or workflow logs.
+
+If either secret is absent, the workflow still fails, but first publishes
+`diff.json` and `diff.md` with status `configuration-unavailable`; that
+artifact means no comparison ran and is neither a parity pass nor a
+parity failure. Once configuration is available, `diff.mjs` exits 1 on
+any `diverged`/`missing` case unless `--no-fail`; `not-recorded`
+verdicts mean one side ran without `--record`.
 
 ## Running against workerd's bundled modules
 
