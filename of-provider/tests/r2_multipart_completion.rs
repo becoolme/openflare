@@ -375,6 +375,23 @@ async fn s3_rejected_completion_keeps_identity_for_fresh_provider() {
             assert!(matches!(err, ProviderError::R2MultipartInvalid), "{err:?}");
         }
 
+        let reset_written = state
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|(method, path, headers)| {
+                method == "PUT"
+                    && path.contains("of-mp-complete")
+                    && headers
+                        .iter()
+                        .any(|(k, v)| k == "if-match" && !v.is_empty())
+            });
+        assert!(
+            reset_written,
+            "rejection must clear completion evidence conditionally"
+        );
+
         // The upload is still open. A fresh provider (also a restart) must
         // recover the create-time identity and commit it.
         let committed = s3_provider(addr)
