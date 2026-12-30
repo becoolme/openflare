@@ -432,7 +432,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
         (name = "facade/facade-ratelimit.js", esModule = embed "sys/53c094769f9a3e67e86a2ca4b72399ee05c86a4bcdb1ab691262f1b71457fd7e"),
-        (name = "facade/ratelimit-core.js", esModule = embed "sys/3553c417246ebca24419c689ac0357e133c1ce15512a0205ae678cbe26c1bb6e"),
+        (name = "facade/ratelimit-core.js", esModule = embed "sys/97803d1acb9a088b5fafc86e2899dc05522658054a7f034910b684e768d64f20"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
         (name = "third_party/open-compute/facade/loader/shared.js", esModule = embed "sys/ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"),

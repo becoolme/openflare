@@ -329,8 +329,8 @@ pub const MAX_RATELIMIT_LIMIT: u64 = 1_000_000;
 
 /// `{"type":"ratelimit"}` — MIG-16 Workers Rate Limiting binding. The
 /// counter lives in the facade-ratelimit system worker (process local,
-/// approximate); scope is derived from tenant + worker + `namespaceId`
-/// at render time, never from tenant input. No permissions: it grants
+/// approximate); scope is derived from tenant + `namespaceId` + `period`
+/// from host-injected props, never from tenant input. No permissions: it grants
 /// access to no platform resource.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

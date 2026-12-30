@@ -3,8 +3,8 @@
 //! `RATELIMIT` bindings render as service bindings to the
 //! `facade-ratelimit` `RateLimiter` entrypoint with host-injected props.
 //! Proves on the real binary: fixed-window counting, per-key isolation,
-//! per-binding (namespace_id) isolation, key validation, and per-worker
-//! scope isolation for the same namespace_id.
+//! per-binding (namespace_id) isolation, key validation, counters shared
+//! by two Workers for the same namespace_id, and `delta` past the limit.
 //!
 //! Not exercised here: cross-tenant (`instanceId`) isolation — the render
 //! path takes one tenant per config; that part of the scope is covered by
@@ -187,7 +187,8 @@ const USER_MODULE: &str = r#"export default {
     if (mode === "o") key = { a: 1 };
     if (mode === "l") key = "x".repeat(Number(u.searchParams.get("len") || "2000"));
     try {
-      const r = await b.limit({ key });
+      const d = u.searchParams.get("d");
+      const r = await b.limit(d === null ? { key } : { key, delta: Number(d) });
       return Response.json({ success: r.success });
     } catch (e) {
       return Response.json({ error: String((e && e.name) || "Error"), msg: String(e && e.message) });
@@ -416,11 +417,18 @@ fn mig16_ratelimit_end_to_end() {
     }
     assert!(!success(&hit(pa, "RL_B", "k1")), "RL_B exhausts on its own");
 
-    // 4. Same namespace_id + same key on a DIFFERENT worker: isolated scope.
+    // 4. Same namespace_id + same key on a DIFFERENT worker: shared count.
+    assert!(!success(&hit(pb, "RL_A", "k1")), "k1 is spent for worker B");
     for i in 0..3 {
-        assert!(success(&hit(pb, "RL_A", "k1")), "worker B RL_A k1 hit {i}");
+        let port = if i % 2 == 0 { pa } else { pb };
+        assert!(success(&hit(port, "RL_A", "shared")), "shared hit {i}");
     }
-    assert!(!success(&hit(pb, "RL_A", "k1")));
+    assert!(!success(&hit(pa, "RL_A", "shared")));
+    assert!(!success(&hit(pb, "RL_A", "shared")));
+
+    // 4b. A delta may take the count past the limit; the next call fails.
+    assert!(success(&hit(pa, "RL_A", "heavy&d=10")), "delta past limit");
+    assert!(!success(&hit(pa, "RL_A", "heavy")), "count is past limit");
 
     // 5. Key validation: non-string and oversized keys throw to the tenant.
     for (m, extra) in [("n", ""), ("o", ""), ("l", "&len=2000"), ("l", "&len=1025")] {

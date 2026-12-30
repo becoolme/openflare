@@ -1,8 +1,9 @@
 // MIG-16: `ratelimits` binding facade. The tenant binding is a plain service
 // binding to this entrypoint; `env.X.limit({ key })` is a WorkerEntrypoint RPC.
 // Identity/limits come ONLY from host-injected ctx.props — a tenant can pass
-// nothing but `key`. Counter scope = tenant instance + worker + namespace_id,
-// so two tenants (or workers) never share a counter.
+// nothing but `key` and `delta`. Counter scope = tenant instance +
+// namespace_id + period: Workers of one tenant share a namespace's counters,
+// as on Cloudflare, and two tenants never do.
 import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   RateLimitStore,

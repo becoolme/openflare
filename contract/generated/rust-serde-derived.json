@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs, snapshot-protocol/src/compute_desired/bindings.rs, snapshot-protocol/src/compute_desired/worker_items.rs, snapshot-protocol/src/compute_desired/error.rs, snapshot-protocol/src/compute_desired/verify.rs, snapshot-protocol/src/compute_desired/validate_worker.rs, snapshot-protocol/src/compute_desired/validators.rs, snapshot-protocol/src/container_service_binding.rs, snapshot-protocol/src/mtls_binding.rs",
-  "sourceSha256": "233d4bfda420d31e555f21eebd733d8b5fef5f19262313fed10b5326e3064628",
+  "sourceSha256": "bc46f944dfd0987031d1f585b97eed05cd42707c44b10958b9332783a7a4b0d0",
   "structs": [
     {
       "name": "AiBinding",

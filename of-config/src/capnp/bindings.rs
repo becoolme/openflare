@@ -481,9 +481,9 @@ pub(super) fn egress_policy_json(input: &TenantRenderInput<'_>) -> Result<String
 
 /// MIG-16: emit a `ratelimit` binding as a plain service binding to the
 /// facade-ratelimit `RateLimiter` entrypoint. The counter scope is
-/// derived by the facade from `instanceId` (tenant) + `workerId` +
-/// `namespaceId`, all host-injected props - a tenant can supply only the
-/// `key` argument, so two tenants never share a counter.
+/// derived by the facade from `instanceId` (tenant) + `namespaceId` +
+/// `period`, all host-injected props - a tenant can supply only `key` and
+/// `delta`, so two tenants never share a counter.
 pub(super) fn emit_ratelimit_binding(
     out: &mut String,
     r: &snapshot_protocol::compute_desired::RatelimitBinding,

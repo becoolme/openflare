@@ -13,6 +13,19 @@ or minor releases and are called out explicitly.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** rate-limit bindings with the same `namespace_id` and period
+  now share counters across all Workers of a tenant, as on Cloudflare. Use
+  different `namespace_id` values to keep Workers separate.
+- `limit()` succeeds while the count is below the limit, even when `delta`
+  takes the count past it, as on Cloudflare.
+
+### Fixed
+
+- Rate-limit bindings that share a `namespace_id` but use different periods
+  no longer reset each other's counters, which let calls exceed the limit.
+
 ## [0.1.23] - 2026-12-28
 
 ### Added

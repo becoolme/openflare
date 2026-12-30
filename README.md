@@ -100,7 +100,7 @@ bindings) is in [`docs/bindings/README.md`](docs/bindings/README.md).
 | [Images](docs/bindings/images.md) | 🟡 Partial | `info()`/`transform()`, `/cdn-cgi/image/` and `cf.image` on a WASM engine (same-origin sources); `hosted.*` and animated output fail closed. |
 | [Vectorize](docs/bindings/vectorize.md) | 🟡 Partial | All v2 operations on per-index sqlite-vec files; exact KNN. |
 | [Workers AI](docs/bindings/ai.md) | 🟡 Partial | Chat + embeddings relayed to an operator-configured OpenAI-compatible upstream (AI Gateway/OpenRouter/…); streaming passes through unbuffered; vision/audio/raw-input surfaces fail closed. |
-| [Rate limiting](docs/bindings/rate-limiting.md) | 🟡 Partial | `[[ratelimits]]` fixed-window counter in the per-tenant process; not shared across hosts or Workers. |
+| [Rate limiting](docs/bindings/rate-limiting.md) | 🟡 Partial | `[[ratelimits]]` fixed-window counter in the per-tenant process; not shared across hosts. |
 | [Static assets](docs/bindings/static-assets.md) | 🟡 Partial | All four `html_handling` modes, `not_found_handling`, `run_worker_first`; content-addressed store; Cloudflare-aligned 20,000 files / 25 MiB each, plus a configurable total guard. |
 | [WebSockets](docs/bindings/websockets.md) | 🟡 Partial | HTTP/1.1 upgrades to workers and DOs; 300 s idle, 4 h max, 4096 per ingress, 256 per tenant. |
 | [Vars and secrets](docs/bindings/vars-and-secrets.md) | 🟡 Partial | String vars are `text` bindings; non-strings stay typed on control-plane deploys but arrive JSON-encoded in standalone; secrets are `of secret put` name→ref maps. |

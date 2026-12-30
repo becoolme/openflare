@@ -1,7 +1,7 @@
 import { bindingError } from "../third_party/open-compute/facade/loader/shared.js";
 export const RATELIMIT_KEY_MAX_BYTES = 1024;
 export const RATELIMIT_MAX_ENTRIES = 100_000;
-export const RATELIMIT_MAX_PER_SCOPE = 10_000;
+export const RATELIMIT_MAX_PER_SCOPE = 25_000;
 const SWEEP_BATCH = 64;
 export class RateLimitStore {
     now;
@@ -28,11 +28,10 @@ export class RateLimitStore {
         const { scope } = params;
         const cur = this.scopes.get(scope)?.get(key);
         if (cur !== undefined && cur.windowStart === windowStart) {
-            if (cur.count + delta > params.limit) return false;
+            if (cur.count >= params.limit) return false;
             cur.count += delta;
             return true;
         }
-        if (delta > params.limit) return false;
         if (cur !== undefined) this.remove(scope, key);
         else this.makeRoom(scope, t);
         let m = this.scopes.get(scope);
@@ -131,7 +130,7 @@ export function ratelimitParams(props) {
         throw bindingError("BINDING_PROTOCOL_ERROR");
     }
     return {
-        scope: `${p.instanceId}\u0001${p.workerId}\u0001${p.namespaceId}`,
+        scope: `${p.instanceId}\u0001${p.namespaceId}\u0001${p.period}`,
         limit: p.limit,
         periodSec: p.period
     };

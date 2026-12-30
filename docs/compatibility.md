@@ -130,8 +130,7 @@ These are not tied to one binding.
 - **Hyperdrive** is Postgres-only and requires the OpenFlare-only
   `database_tenant` key.
 - **Rate limiting** is a per-process fixed window, not shared across
-  hosts (Cloudflare's is approximate too, per location). Counters are
-  not shared between Workers, and `delta` handling is stricter; see
+  hosts (Cloudflare's is approximate too, per location); see
   [bindings/rate-limiting.md](bindings/rate-limiting.md).
 - **R2 `onlyIf`** depends on the backend (`s3.conditionalWrites`);
   `jurisdiction`/`storage_class` rejected. SSE-C works on the S3 backend
