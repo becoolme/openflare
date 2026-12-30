@@ -17,7 +17,8 @@ simple = { limit = 1500, period = 60 }
 - `name` — `env.<name>` binding name (required).
 - `namespace_id` — a decimal-digit string of 1–32 digits, kept a string
   on the wire like Cloudflare (required).
-- `simple.limit` — calls per period, 1–1,000,000 (required).
+- `simple.limit` — units per period; a call counts as its `delta`
+  (default 1), 1–1,000,000 (required).
 - `simple.period` — window length, 10 or 60 seconds only (required).
 - At most 16 `[[ratelimits]]` entries per worker.
 
@@ -41,12 +42,18 @@ LIMITER = { namespaceId = "1001", limit = 1500, period = 60 }
 ## Where it runs
 
 - The tenant binding is a plain service binding to `facade-ratelimit`'s
-  `RateLimiter` entrypoint; `env.LIMITER.limit({ key })` is a
+  `RateLimiter` entrypoint; `env.LIMITER.limit({ key, delta })` is a
   `WorkerEntrypoint` RPC (`facade/facade-ratelimit.ts`).
 - Identity and limits come only from host-injected `ctx.props` — a
-  tenant can pass nothing but `key`. The counter scope is tenant +
-  worker + `namespace_id`, so two tenants or workers never share a
-  counter.
+  tenant can pass nothing but `key` and `delta`. The counter scope is
+  tenant + `namespace_id` + `simple.period`, so two tenants never share
+  a counter.
+- As on Cloudflare, Workers of one tenant that use the same
+  `namespace_id` and period share counters for a given `key`, each
+  checked against its own `simple.limit`. Use a different `namespace_id`
+  to keep a binding separate.
+- A call succeeds while the count is below the limit, even if its
+  `delta` takes the count past it. A failed call adds nothing.
 
 ## Backends
 
@@ -60,12 +67,9 @@ None — counters live in the facade system worker's process memory
   within one tenant workerd process, but a restarted process resets the
   window, and with multiple cells each enforces the full limit on its
   own.
-- **Not shared between Workers.** On Cloudflare, bindings with the same
-  `namespace_id` share counters across Workers of the account. Here the
-  scope also includes the worker id.
-- **`delta` is stricter.** Cloudflare lets a call through while the count
-  is below the limit, even if its `delta` passes the limit. Here a call
-  whose `delta` would pass the limit returns `success: false`.
+- **Bounded memory.** A process keeps at most 25,000 live keys per
+  namespace and period and 100,000 in total. Past that the oldest key is
+  dropped and its count restarts.
 - `simple.period` accepts only 10 or 60 (the same rule Cloudflare
   documents); everything else fails at deploy.
 - `key` semantics: the limiter partitions on `key` inside the tenant's
@@ -91,4 +95,9 @@ None — counters live in the facade system worker's process memory
 
 ## Changelog
 
+- 2026-12-30: counters are shared by all Workers of a tenant that use the
+  same `namespace_id` and period; before, each Worker had its own. Give
+  bindings different `namespace_id` values to keep them separate. `delta`
+  may now take the count past the limit, as on Cloudflare. Bindings that
+  share a namespace but use different periods no longer reset each other.
 - 2026-11-20: Standalone Wrangler projection carries rate-limit settings into the signed desired state.

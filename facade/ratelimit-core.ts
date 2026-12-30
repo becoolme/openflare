@@ -4,7 +4,10 @@
 //
 // Semantics (Cloudflare Workers Rate Limiting compatible, approximate):
 //  - fixed windows aligned to `period` seconds since the epoch;
-//  - the first `limit` calls in a window succeed, later ones return false;
+//  - a call succeeds while the window's count is below `limit`, and only a
+//    successful call adds its `delta`, which may take the count past `limit`;
+//  - bindings of one tenant that share a namespace_id and period share
+//    counters across Workers, each checked against its own `limit`;
 //  - counters are local to this workerd process (CF itself is per-colo
 //    approximate) — with N replicas the effective cap is ~limit x N.
 //
@@ -13,14 +16,15 @@
 // examined; expired ones are dropped, else the oldest live counter is evicted
 // (that key's count resets: fail-open for that key only, never a throw).
 // A scope over its own cap only ever evicts its OWN entries, so one noisy
-// tenant/worker cannot reset another scope's counters.
+// namespace cannot reset another scope's counters.
 
 import { bindingError } from "../third_party/open-compute/facade/loader/shared.js";
 
 export const RATELIMIT_KEY_MAX_BYTES = 1024;
 export const RATELIMIT_MAX_ENTRIES = 100_000;
-/** Per-scope (tenant+worker+namespace) live-counter cap. */
-export const RATELIMIT_MAX_PER_SCOPE = 10_000;
+/** Per-scope (tenant+namespace+period) live-counter cap, shared by every
+ *  Worker of the tenant that uses the namespace. */
+export const RATELIMIT_MAX_PER_SCOPE = 25_000;
 /** Max entries EXAMINED per insert (keeps every call O(1)). */
 const SWEEP_BATCH = 64;
 
@@ -31,7 +35,7 @@ interface Counter {
 }
 
 export interface RateLimitParams {
-  /** Scope string; must already combine tenant + worker + namespace. */
+  /** Scope string; must already combine tenant + namespace + period. */
   readonly scope: string;
   readonly limit: number;
   readonly periodSec: number;
@@ -65,13 +69,12 @@ export class RateLimitStore {
     const { scope } = params;
     const cur = this.scopes.get(scope)?.get(key);
     if (cur !== undefined && cur.windowStart === windowStart) {
-      if (cur.count + delta > params.limit) return false;
+      if (cur.count >= params.limit) return false;
       cur.count += delta;
       return true;
     }
-    // New key or rolled-over window: (re)insert at the young end. A single
-    // call whose delta already exceeds the limit never creates a counter.
-    if (delta > params.limit) return false;
+    // New key or rolled-over window: (re)insert at the young end. The count
+    // is 0 and `limit` is at least 1, so the call always succeeds.
     if (cur !== undefined) this.remove(scope, key);
     else this.makeRoom(scope, t);
     let m = this.scopes.get(scope);
@@ -192,7 +195,10 @@ export function ratelimitParams(props: unknown): RateLimitParams {
     throw bindingError("BINDING_PROTOCOL_ERROR");
   }
   return {
-    scope: `${p.instanceId}\u0001${p.workerId}\u0001${p.namespaceId}`,
+    // No workerId: Cloudflare shares a namespace across Workers. The period
+    // must be part of the scope, or 10 s and 60 s windows on one namespace
+    // would keep resetting each other's counters.
+    scope: `${p.instanceId}\u0001${p.namespaceId}\u0001${p.period}`,
     limit: p.limit as number,
     periodSec: p.period as number,
   };

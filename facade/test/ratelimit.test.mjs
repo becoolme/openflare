@@ -102,6 +102,36 @@ test("entrypoint returns {success} and shares counters per scope only", async ()
   await assert.rejects(a.limit({ key: 5 }), TypeError);
 });
 
+test("delta: succeeds while the count is below the limit, failures add nothing", () => {
+  const s = new RateLimitStore(() => 0);
+  const p = { scope: "s", limit: 5, periodSec: 60 };
+  assert.equal(s.hit(p, "big", 10), true); // first call may exceed the limit alone
+  assert.equal(s.hit(p, "big", 1), false);
+  assert.deepEqual([4, 3, 1].map((d) => s.hit(p, "k", d)), [true, true, false]); // 0 -> 4 -> 7
+  // A rejected call added nothing: a higher limit on the same count still has room.
+  assert.equal(s.hit({ ...p, limit: 8 }, "k", 1), true); // 7 -> 8
+  assert.equal(s.hit({ ...p, limit: 8 }, "k", 1), false);
+});
+
+test("Workers of one tenant share a namespace, each with its own limit", async () => {
+  const a = new RateLimiter({ props: props({ namespaceId: "7772", workerId: "w-1", limit: 2 }) }, {});
+  const b = new RateLimiter({ props: props({ namespaceId: "7772", workerId: "w-2", limit: 3 }) }, {});
+  assert.deepEqual(await a.limit({ key: "k" }), { success: true });
+  assert.deepEqual(await b.limit({ key: "k" }), { success: true });
+  assert.deepEqual(await a.limit({ key: "k" }), { success: false });
+  assert.deepEqual(await b.limit({ key: "k" }), { success: true });
+  assert.deepEqual(await b.limit({ key: "k" }), { success: false });
+});
+
+test("different periods on one namespace never reset each other", () => {
+  const s = new RateLimitStore(() => 35_000); // 10 s and 60 s windows start apart
+  const long = ratelimitParams(props({ period: 60 }));
+  const short = ratelimitParams(props({ period: 10 }));
+  const seen = [];
+  for (let i = 0; i < 4; i++) seen.push(s.hit(long, "k"), s.hit(short, "k"));
+  assert.deepEqual(seen, [true, true, true, true, false, false, false, false]);
+});
+
 test("props fail closed", () => {
   for (const bad of [undefined, null, [], props({ limit: 0 }), props({ limit: 1_000_001 }), props({ limit: 1.5 }),
     props({ period: 30 }), props({ namespaceId: "abc" }), props({ namespaceId: "" }), props({ instanceId: "" }),

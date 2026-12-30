@@ -90,7 +90,7 @@ See [D1](bindings/d1.md) for the full comparison with `of-sql`.
 `ratelimit.js` is deliberately simple: in-memory counts per namespace,
 forgotten on restart, `TEST_CLOCK` for tests. Our `facade-ratelimit` has
 the same semantics — the difference is that the counter scope is derived
-from host-injected props (`instanceId + workerId + namespaceId`), which
+from host-injected props (`instanceId + namespaceId + period`), which
 the bundled module's `{namespace, limit, period}` props cannot express.
 See [Rate limiting](bindings/rate-limiting.md).
 
