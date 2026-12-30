@@ -642,11 +642,7 @@ fn load_of_toml(
             .unwrap_or_default();
         LocalError::WorkerOwned(format!("of.toml parse{where_}: {msg}"))
     })?;
-    if !meta.route_hostnames.is_empty() || !meta.custom_domains.is_empty() {
-        return Err(LocalError::WorkerOwned(
-            "[OF_CONFIG_UNSUPPORTED_FIELD] of.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
-        ));
-    }
+    meta.check_native_source()?;
     Ok((meta, MetaSource::OfToml))
 }
 
@@ -3264,6 +3260,13 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                         match k.as_str() {
                             "queue" | "max_batch_size" | "max_batch_timeout" | "max_retries"
                             | "dead_letter_queue" | "retry_delay" | "max_concurrency" => {}
+                            "type" if e.get("type") == Some(&Value::from("worker")) => {}
+                            "type" => {
+                                return Err(unsupported(
+                                    &format!("queues.consumers[{i}].type"),
+                                    Some("only \"worker\"; use `of queues consumer http` to pull"),
+                                ))
+                            }
                             _ => {
                                 return Err(unsupported(
                                     &format!("queues.consumers[{i}].{k}"),
@@ -4905,7 +4908,7 @@ fn load_wrangler_project_config_inner(
 ///   * service `entrypoint`/`props` → `{ service, entrypoint, props }`
 ///     table (validated);
 ///   * crons get deterministic `scheduleId`s (`cfg:{name}:{i}`);
-///   * non-string vars are JSON-encoded (of vars are string→string).
+///   * non-string vars are JSON-encoded in `vars` and typed in `json_vars`.
 fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectConfigError> {
     let obj = config.as_object().unwrap();
     let mut wire = Map::new();

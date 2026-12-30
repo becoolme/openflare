@@ -84,14 +84,11 @@ in either the upload input or the existing control-plane worker secrets.
 
 ## Known differences from Cloudflare
 
-- Standalone `vars` values arrive as **strings**. Cloudflare injects
-  non-string `vars` (numbers, booleans, objects) as typed JSON values;
-  standalone OpenFlare JSON-encodes them into text bindings, so `env.NUM` is
-  `"42"` not `42` — read with `JSON.parse` or coercion
-  (`of-local/src/project_cfg.rs` standalone var conversion). Control-plane
-  deploys preserve the typed values as version-scoped `jsonVars`, so
-  `env.NUM` is `42` there; `--var` overrides are still strings because that
-  is the CLI input shape.
+- Non-string `vars` (numbers, booleans, null, arrays, objects) keep their
+  JSON type, as on Cloudflare: `env.NUM` is `42`, not `"42"`. Each one is
+  limited to 16 KiB as JSON; pass larger values as a string. `--var` and
+  `.dev.vars` values are always strings, and replace a typed value of the
+  same name. Native `of.toml` `[vars]` accept strings only.
 - There is still no secret value in the wrangler file. Standalone uses
   `secretRef` names plus `of secret put`; control-plane mode manages secret
   binding keys directly with `of secret put|rm|ls --worker`.

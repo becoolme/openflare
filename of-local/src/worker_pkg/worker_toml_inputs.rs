@@ -1,9 +1,25 @@
 //! Client-side accessors on [`WorkerToml`] for control-plane deploy
 //! inputs that stay out of the signed wire `meta`.
 
-use super::WorkerToml;
+use super::{LocalError, WorkerToml};
 
 impl WorkerToml {
+    /// Reject keys that only wrangler normalization may fill, so a native
+    /// `of.toml` cannot author them.
+    pub(crate) fn check_native_source(&self) -> Result<(), LocalError> {
+        if !self.route_hostnames.is_empty() || !self.custom_domains.is_empty() {
+            return Err(LocalError::WorkerOwned(
+                "[OF_CONFIG_UNSUPPORTED_FIELD] of.toml does not support routeHostnames/customDomains; use hostnames for control-plane-claimable hostnames or a wrangler config for route provenance".into(),
+            ));
+        }
+        if !self.json_vars.is_empty() {
+            return Err(LocalError::WorkerOwned(
+                "[OF_CONFIG_UNSUPPORTED_FIELD] of.toml does not support jsonVars; use a wrangler config for vars that are not strings".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the project config set wrangler `keep_vars = true`.
     pub fn keep_vars_enabled(&self) -> bool {
         self.keep_vars

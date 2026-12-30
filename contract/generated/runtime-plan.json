@@ -5980,6 +5980,29 @@
       "status": "supported"
     },
     {
+      "id": "conformance.vars-basic.s02-non-string-variables-keep-their-json-types",
+      "kind": "conformance-step",
+      "layer": "runtime-conformance",
+      "binding": "vars",
+      "caseId": "vars-basic",
+      "stepId": "s02-non-string-variables-keep-their-json-types",
+      "name": "non-string variables keep their JSON types",
+      "defaultAssertions": [
+        "HTTP status is 2xx unless explicitly declared",
+        "JSON response has no top-level error unless explicitly declared"
+      ],
+      "basis": {
+        "kind": "golden-conformance",
+        "evidence": [
+          "https://developers.cloudflare.com/workers/configuration/environment-variables/",
+          "docs/wrangler-config.md",
+          "of-local/src/project_cfg.rs"
+        ]
+      },
+      "owner": "vars",
+      "status": "supported"
+    },
+    {
       "id": "queue.delay.send-over-binding.binding-inherited",
       "kind": "precedence",
       "layer": "runtime-conformance",
@@ -9054,5 +9077,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "d275958f17c43f2636ebf0d925b5a3b8be7266f81c6de3c0076ed868a34c8394"
+  "planDigest": "6cb8fca9c568c116f57075a392c40e3acd205212b563790cc84caaa85d077c28"
 }

@@ -522,9 +522,7 @@ fn build_artifact_bytes(
     // Logical plane-facing config: the same normalized WorkerToml deploy uses,
     // plus non-secret --var/--name overrides. Secret refs are not copied out.
     let mut logical_meta = g.meta.clone();
-    for (key, value) in &overrides.vars {
-        logical_meta.vars.insert(key.clone(), value.clone());
-    }
+    logical_meta.apply_var_overrides(&overrides.vars);
     if let Some(name) = &overrides.name {
         logical_meta.name = name.clone();
     }

@@ -1,6 +1,7 @@
 //! Control-plane workflow declaration validation and upsert helpers.
 
 use super::{id_segment, valid_plane_worker_name, validate_binding_name, PlaneClient};
+use crate::worker_pkg::workflow_inputs::{MAX_WORKFLOW_CONCURRENCY, MAX_WORKFLOW_RETENTION_MS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaneWorkflowDeclaration {
@@ -11,6 +12,9 @@ pub struct PlaneWorkflowDeclaration {
     pub limits_steps: Option<u32>,
     pub admission_mode: Option<String>,
     pub queue_depth_limit: Option<u32>,
+    pub concurrency_limit: Option<u32>,
+    pub success_retention_ms: Option<u64>,
+    pub error_retention_ms: Option<u64>,
 }
 
 pub fn valid_plane_workflow_name(name: &str) -> bool {
@@ -57,6 +61,9 @@ pub fn plane_workflow_declarations(
                     | "limitsSteps"
                     | "admissionMode"
                     | "queueDepthLimit"
+                    | "concurrencyLimit"
+                    | "successRetentionMs"
+                    | "errorRetentionMs"
             ) {
                 return Err(format!("workflows[{index}] has unknown field '{key}'"));
             }
@@ -133,6 +140,19 @@ pub fn plane_workflow_declarations(
                 Some(u32::try_from(limit).expect("bounded by validation"))
             }
         };
+        let bounded = |key: &str, min: u64, max: u64| match object.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => match value.as_u64() {
+                Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+                _ => Err(format!(
+                    "workflows[{index}].{key} must be an integer within {min}..={max}"
+                )),
+            },
+        };
+        let concurrency_limit = bounded("concurrencyLimit", 1, MAX_WORKFLOW_CONCURRENCY)?
+            .map(|n| u32::try_from(n).expect("bounded by validation"));
+        let success_retention_ms = bounded("successRetentionMs", 0, MAX_WORKFLOW_RETENTION_MS)?;
+        let error_retention_ms = bounded("errorRetentionMs", 0, MAX_WORKFLOW_RETENTION_MS)?;
         if !names.insert(name.to_string()) {
             return Err(format!("workflow name '{name}' is declared more than once"));
         }
@@ -149,6 +169,9 @@ pub fn plane_workflow_declarations(
             limits_steps,
             admission_mode,
             queue_depth_limit,
+            concurrency_limit,
+            success_retention_ms,
+            error_retention_ms,
         });
     }
     Ok(out)
@@ -167,28 +190,45 @@ pub async fn upsert_plane_workflows(
     let worker_segment = id_segment(worker)?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
     for declaration in declarations {
-        let mut body = serde_json::json!({
-            "name": declaration.name,
-            "className": declaration.class_name,
-            "binding": declaration.binding,
-        });
-        if let Some(steps) = declaration.limits_steps {
-            body["limitsSteps"] = serde_json::json!(steps);
-        }
-        if let Some(mode) = &declaration.admission_mode {
-            body["admissionMode"] = serde_json::json!(mode);
-        }
-        if let Some(limit) = declaration.queue_depth_limit {
-            body["queueDepthLimit"] = serde_json::json!(limit);
-        }
-        if let Some(script) = &declaration.script_name {
-            if script != worker {
-                body["scriptName"] = serde_json::json!(script);
-            }
-        }
-        client.post(&base, body).await?;
+        client.post(&base, upsert_body(worker, declaration)).await?;
     }
     Ok(declarations.len())
+}
+
+/// The plane's upsert body. A field the config leaves out stays absent.
+fn upsert_body(worker: &str, declaration: &PlaneWorkflowDeclaration) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "name": declaration.name,
+        "className": declaration.class_name,
+        "binding": declaration.binding,
+    });
+    if let Some(steps) = declaration.limits_steps {
+        body["limitsSteps"] = serde_json::json!(steps);
+    }
+    if let Some(mode) = &declaration.admission_mode {
+        body["admissionMode"] = serde_json::json!(mode);
+    }
+    if let Some(limit) = declaration.queue_depth_limit {
+        body["queueDepthLimit"] = serde_json::json!(limit);
+    }
+    if let Some(script) = &declaration.script_name {
+        if script != worker {
+            body["scriptName"] = serde_json::json!(script);
+        }
+    }
+    if let Some(limit) = declaration.concurrency_limit {
+        body["concurrencyLimit"] = serde_json::json!(limit);
+    }
+    // The plane reads a number as milliseconds.
+    for (key, ms) in [
+        ("successRetention", declaration.success_retention_ms),
+        ("errorRetention", declaration.error_retention_ms),
+    ] {
+        if let Some(ms) = ms {
+            body["defaultRetention"][key] = serde_json::json!(ms);
+        }
+    }
+    body
 }
 
 #[cfg(test)]
@@ -199,19 +239,32 @@ mod tests {
     fn workflow_declaration_validation_is_fail_closed() {
         assert!(plane_workflow_declarations(None).unwrap().is_empty());
         let valid = serde_json::json!([
-            {"name":"order-flow","binding":"WF","className":"OrderFlow","limitsSteps":10,"admissionMode":"queue","queueDepthLimit":250}
+            {"name":"order-flow","binding":"WF","className":"OrderFlow","limitsSteps":10,"admissionMode":"queue","queueDepthLimit":250,"concurrencyLimit":3,"successRetentionMs":0,"errorRetentionMs":86400000}
         ]);
         let parsed = plane_workflow_declarations(Some(&valid)).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].limits_steps, Some(10));
         assert_eq!(parsed[0].admission_mode.as_deref(), Some("queue"));
         assert_eq!(parsed[0].queue_depth_limit, Some(250));
+        let body = upsert_body("worker", &parsed[0]);
+        assert_eq!(body["concurrencyLimit"], 3);
+        assert_eq!(
+            body["defaultRetention"],
+            serde_json::json!({"successRetention": 0, "errorRetention": 86_400_000})
+        );
+        let bare = serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow"}]);
+        let bare_parsed = plane_workflow_declarations(Some(&bare)).unwrap();
+        assert_eq!(upsert_body("worker", &bare_parsed[0]), bare[0]);
         for value in [
             serde_json::json!([{"name":"bad space","binding":"WF","className":"OrderFlow"}]),
             serde_json::json!([{"name":"wf","binding":"1WF","className":"OrderFlow"}]),
             serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","limitsSteps":0}]),
             serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","admissionMode":"sometimes"}]),
             serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","queueDepthLimit":0}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","concurrencyLimit":0}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","concurrencyLimit":4501}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","successRetentionMs":2592000001u64}]),
+            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","errorRetentionMs":"1 day"}]),
             serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","extra":true}]),
             serde_json::json!([
                 {"name":"a","binding":"WF","className":"A"},

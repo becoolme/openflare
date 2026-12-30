@@ -25,7 +25,7 @@ export const content = {
     B('Cache API', 'lim', 'caches.default and caches.open; per-host and in-memory.'),
     B('Service bindings', 'lim', 'wrangler services, including named WorkerEntrypoint exports.'),
     B('WebSockets', 'lim', 'Passthrough to Workers and Durable Objects, with session caps.'),
-    B('Vars and secrets', 'lim', 'Non-string vars arrive as JSON strings in standalone; secrets via of secret put.')
+    B('Vars and secrets', 'lim', 'Non-string vars keep their JSON type, up to 16 KiB each; secrets via of secret put.')
   ],
   limits: [
     { k: 'WebSocket upgrades', v: 'HTTP/1.1 only' },

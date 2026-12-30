@@ -103,7 +103,7 @@ bindings) is in [`docs/bindings/README.md`](docs/bindings/README.md).
 | [Rate limiting](docs/bindings/rate-limiting.md) | 🟡 Partial | `[[ratelimits]]` fixed-window counter in the per-tenant process; not shared across hosts. |
 | [Static assets](docs/bindings/static-assets.md) | 🟡 Partial | All four `html_handling` modes, `not_found_handling`, `run_worker_first`; content-addressed store; Cloudflare-aligned 20,000 files / 25 MiB each, plus a configurable total guard. |
 | [WebSockets](docs/bindings/websockets.md) | 🟡 Partial | HTTP/1.1 upgrades to workers and DOs; 300 s idle, 4 h max, 4096 per ingress, 256 per tenant. |
-| [Vars and secrets](docs/bindings/vars-and-secrets.md) | 🟡 Partial | String vars are `text` bindings; non-strings stay typed on control-plane deploys but arrive JSON-encoded in standalone; secrets are `of secret put` name→ref maps. |
+| [Vars and secrets](docs/bindings/vars-and-secrets.md) | 🟡 Partial | String vars are `text` bindings and non-strings keep their JSON type (up to 16 KiB each); secrets are `of secret put` name→ref maps. |
 | [Tail Workers](docs/bindings/tail-workers.md) | 🟡 Partial | `tail_consumers` render as native workerd `tails`; `streaming_tail_consumers` as `streamingTails`; same-tenant, best effort. |
 | [Worker loaders](docs/bindings/worker-loaders.md) | 🟡 Partial | Native `WorkerLoader` (`get`/`load`, named caches, dynamic entrypoints, DO facets); quota-bounded per loader. |
 

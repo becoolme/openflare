@@ -138,9 +138,8 @@ These are not tied to one binding.
 - **Static assets** caps: 20,000 files and 25 MiB per file (Cloudflare's free-plan limits; overridable with `OF_ASSET_MAX_FILES` / `OF_ASSET_MAX_FILE_BYTES`), plus a 512 MiB total guard by default (Cloudflare documents no total; override with `OF_ASSET_MAX_TOTAL_BYTES`).
   all four `html_handling` modes, with Cloudflare's per-request-form
   candidate order and 307 canonical redirects.
-- **Standalone `vars` non-string values arrive as JSON-encoded strings**,
-  not typed JSON values. Control-plane deploys preserve them as typed
-  version-scoped `jsonVars`.
+- **Non-string `vars`** keep their JSON type but are limited to 16 KiB
+  each when encoded as JSON.
 - **Worker loaders** (`[[worker_loaders]]`): native `WorkerLoader`
   (`get`/`load`) on the pinned workerd fork. The loading worker
   supplies all dynamic code at runtime; `WorkerCode.limits` and

@@ -1056,9 +1056,8 @@ Control-plane deploy preserves wrangler typed `[vars]`: strings remain plane
 worker vars, while numbers, booleans, nulls, arrays and objects are submitted
 as typed JSON values and become version-scoped `jsonVars` plane-side. Each
 non-string value is limited to 16 KiB when JSON-encoded. `--var` overrides
-remain string values, matching their CLI input shape. Standalone deploys keep
-the legacy compatibility behavior of JSON-encoding non-string vars into text
-bindings.
+remain string values, matching their CLI input shape. Standalone deploys give
+the Worker the same typed values, with the same limit.
 
 Before uploading a control-plane deploy, `of` compares local vars and secret
 keys with the worker detail (`vars`, `jsonVars`, `secretKeys`) and prints a

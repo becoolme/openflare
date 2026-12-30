@@ -145,6 +145,9 @@ standalone `of serve` loop (1 s cadence).
   the transaction. One invalid item rejects the call and enqueues
   nothing, matching the single `sendBatch` promise (a resolved call has
   written the whole batch). See `conformance/cases/queues/queues-batch`.
+- `queues.consumers[].type` accepts only `"worker"`, as in wrangler; any
+  other value fails closed with `OF_CONFIG_UNSUPPORTED_FIELD`. Attach an HTTP
+  pull consumer with `of queues consumer http add` instead.
 - `queues.consumers[].max_concurrency` caps in-flight consumer batches
   per queue lane: the dispatcher stops claiming and dispatching while
   `inflight` equals the configured value, so `max_concurrency: 1`
