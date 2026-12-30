@@ -43,8 +43,10 @@ None — pure HTTP/1.1 upgrade passthrough to workers and DO actors.
   ingress or tenant cap answers `503` with platform code `ws_capacity`
   (`docs/log-codes.md`), before the worker is woken or contacted.
 - Open sessions hold the tenant's in-flight guard — a WebSocket keeps a
-  scale-to-zero tenant awake; Cloudflare-style WebSocket hibernation
-  (evicting the DO while sockets stay open) is not emulated.
+  scale-to-zero tenant's workerd process awake. Within that process,
+  Durable Objects that use `ctx.acceptWebSocket()` do hibernate while
+  their sockets stay open, through workerd's native mechanism
+  (`of-host/tests/do_native_ws_hibernation.rs`).
 - The per-tenant cap counts sessions on one ingress only — it is not
   shared across hosts.
 - See [`docs/ingress-websocket.md`](../ingress-websocket.md) for the

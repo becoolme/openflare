@@ -39,12 +39,13 @@ large), `delete` → `PURGE` (`200` → `true`, `404` → `false`).
 ## Known differences from Cloudflare
 
 - **Not persistent and not shared.** Entries live in the host process;
-  a restart or a different host starts cold. There is no global
-  Cloudflare-edge cache to inherit.
-- `match` options (`ignoreMethod`, `ignoreSearch`, `ignoreVary`,
-  `cacheName`) are unimplemented in the pinned workerd version — only
-  GET requests reach the service (`of-host/src/cache.rs` header
-  contract).
+  a restart or a different host starts cold. Cloudflare's Cache API is
+  likewise local to one data center and does not replicate.
+- Query options match Cloudflare: `match()` and `delete()` honour
+  `ignoreMethod`, implemented inside the pinned workerd, which treats
+  the request as a GET. Without it, a non-GET request misses before it
+  reaches the service. Cloudflare does not support `ignoreSearch` or
+  `ignoreVary` either. No conformance case covers `ignoreMethod` yet.
 - Capacity is bounded: per-entry, per-tenant and global byte caps plus
   in-flight PUT byte caps (`of-host.toml` `[cache]`); oversized
   entries are simply not stored.

@@ -46,12 +46,14 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Analytics Engine | Partial | [bindings/analytics-engine.md](bindings/analytics-engine.md) |
 | E-mail (`send_email`) | Partial | [bindings/send-email.md](bindings/send-email.md) |
 | K2 (durable event log) | Partial | [bindings/k2.md](bindings/k2.md) |
-| Secrets Store | Drop-in | [bindings/secrets-store.md](bindings/secrets-store.md) |
+| Secrets Store | Partial | [bindings/secrets-store.md](bindings/secrets-store.md) |
 | Images | Partial | [bindings/images.md](bindings/images.md) |
 | Browser Rendering | Partial | [bindings/browser.md](bindings/browser.md) |
 | Version metadata | Drop-in | [bindings/version-metadata.md](bindings/version-metadata.md) |
 | PG (of-native typed SQL) | of-native | [bindings/pg.md](bindings/pg.md) |
-| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch | Unsupported | [wrangler-config.md](wrangler-config.md) |
+| Workers AI | Partial | [bindings/ai.md](bindings/ai.md) |
+| mTLS certificates | Partial | [bindings/mtls-certificates.md](bindings/mtls-certificates.md) |
+| AI Search, Pipelines, Workers for Platforms/dispatch | Unsupported | [wrangler-config.md](wrangler-config.md) |
 
 ## Known platform differences
 
@@ -68,7 +70,9 @@ These are not tied to one binding.
   frozen (workerd process kept, suspended) rather than Cloudflare's
   "always warm" model — first request after an idle period pays a wake
   (`of-host/src/hibernate.rs`). Cron triggers and ingress wake a frozen
-  tenant; DO alarms cannot, so DO/workflow tenants never freeze.
+  tenant. DO tenants may freeze only while the cell controller supplies a
+  fresh safe alarm gate, and due alarms then wake them; without a gate
+  they stay resident. Workflow tenants never freeze.
 - **Tenancy.** Deployments, bindings and service targets are scoped to
   one tenant. There is no cross-account registry; `script_name` and
   `service` targets resolve inside the same tenant only.
@@ -98,8 +102,9 @@ These are not tied to one binding.
 - **WebSockets**: HTTP/1.1 upgrades only (no HTTP/2 extended CONNECT);
   300 s idle timeout, 4 h max session, 4096 concurrent sessions per
   ingress, 256 per tenant by default, `503`/`ws_capacity` on
-  exhaustion. WebSocket hibernation is not emulated — an open socket
-  keeps the tenant awake. [`docs/ingress-websocket.md`](ingress-websocket.md)
+  exhaustion. An open socket keeps the tenant's workerd process awake;
+  inside it, a Durable Object that uses `ctx.acceptWebSocket()` still
+  hibernates natively and keeps its connections. [`docs/ingress-websocket.md`](ingress-websocket.md)
 - **Inbound TCP (`connect()` handler)** is opt-in per node (a
   `tcpIngress` port range). `socket.opened.remoteAddress` is
   `undefined`, bytes pass through with no edge TLS termination,
@@ -113,19 +118,21 @@ These are not tied to one binding.
   rename/delete are likewise explicit `of durable-objects rename` / `delete`
   operations rather than deploy replay; rename/delete migrations are supported
   in standalone.
-- **DO/Workflow tenants never hibernate** — alarms cannot wake a frozen
-  workerd process.
+- **DO tenants sleep only behind a safe alarm gate** pushed by the cell
+  controller; without one they stay resident. Workflow tenants never
+  hibernate. See [do-hibernation.md](do-hibernation.md).
 - **Service binding `entrypoint`** (named entrypoints): a missing
   named export fails the publish (generation start) instead of the
   first call; `ctx.waitUntil()` inside named entrypoint classes is not
   tracked by the drain probe.
-- **Cache API** is per-host, in-memory, non-persistent; `match`
-  options (`ignoreMethod`, `ignoreSearch`, `ignoreVary`, `cacheName`)
-  are not implemented by the pinned workerd.
+- **Cache API** is per-host, in-memory, non-persistent. `ignoreMethod`
+  is the only `match`/`delete` option, as on Cloudflare.
 - **Hyperdrive** is Postgres-only and requires the OpenFlare-only
   `database_tenant` key.
-- **Rate limiting** is a per-process fixed window — approximate, not
-  shared across hosts.
+- **Rate limiting** is a per-process fixed window, not shared across
+  hosts (Cloudflare's is approximate too, per location). Counters are
+  not shared between Workers, and `delta` handling is stricter; see
+  [bindings/rate-limiting.md](bindings/rate-limiting.md).
 - **R2 `onlyIf`** depends on the backend (`s3.conditionalWrites`);
   `jurisdiction`/`storage_class` rejected. SSE-C works on the S3 backend
   only; the fs/memory backends fail closed with `R2_SSEC_INVALID`.
@@ -211,8 +218,7 @@ These are not tied to one binding.
 Any unrecognized wrangler key fails the deploy with
 `OF_CONFIG_UNSUPPORTED_FIELD` — see
 [`docs/wrangler-config.md`](wrangler-config.md) for the full table.
-Notable Cloudflare features with no OpenFlare counterpart: Workers AI
-(`ai`), AI Search (`ai_search`,
+Notable Cloudflare features with no OpenFlare counterpart: AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
 (`dispatch_namespaces`), and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
@@ -245,6 +251,9 @@ Runtime failures visible at ingress carry platform codes documented in
 
 ## Changelog
 
+- 2026-12-30: corrected stale entries for Workers AI, mTLS, Secrets Store,
+  Durable Object and WebSocket hibernation, Cache API options and rate
+  limiting. No runtime behavior changed.
 - 2026-12-29: inbound TCP for Workers (`connect()` handler) behind a
   per-node `tcpIngress` port range; see
   [worker-tcp-ingress.md](worker-tcp-ingress.md).

@@ -12,9 +12,9 @@
 //!   `Cache-Control: only-if-cached` (+ `CF-Cache-Namespace: <name>`).
 //!   Reply must carry `CF-Cache-Status`: `HIT` → workerd returns the
 //!   outer response verbatim; `MISS`/`EXPIRED`/`UPDATING`/absent →
-//!   `undefined`. (Non-GET requests never leave workerd — the
-//!   `ignoreMethod`/`ignoreSearch`/`ignoreVary`/`cacheName` options
-//!   are unimplemented in this workerd version.)
+//!   `undefined`. (Non-GET requests never leave workerd unless the
+//!   caller sets `ignoreMethod`, which sends them as GET; workerd has
+//!   no `ignoreSearch`/`ignoreVary`/`cacheName` options.)
 //! - `put`    → `PUT <path>?<query>`; body is a full serialized HTTP
 //!   response (status line + headers + body; `Content-Length` or,
 //!   for streamed bodies, `Transfer-Encoding: chunked` WITHOUT nested

@@ -623,9 +623,11 @@ commits live on that disk alone.
   `/v1/do-alarm/wake`; workerd delivers the persisted `_cf_ALARM` on startup.
   Without a gate (older controller, failed scan, unknown class) the tenant
   stays resident. Workflow-declaring tenants still never hibernate.
-- Cloudflare's WebSocket-hibernation eviction is not emulated: an open
-  Durable Object WebSocket session holds the tenant's in-flight guard,
-  keeping the tenant awake until it closes (see
+- WebSocket hibernation through `ctx.acceptWebSocket()` works natively:
+  workerd evicts the idle object and keeps its sockets
+  (`of-host/tests/do_native_ws_hibernation.rs`). The tenant's workerd
+  process itself does not sleep: an open session holds the in-flight
+  guard until it closes (see
   [`docs/ingress-websocket.md`](../ingress-websocket.md)). The one
   exception is a redeploy: on the serialized switch the session is
   force-closed with `1001` "going away" rather than holding the

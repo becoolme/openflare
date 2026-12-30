@@ -25,7 +25,7 @@ export const content = {
     B('Cache API', 'lim', 'caches.default and caches.open; per-host and in-memory.'),
     B('Service bindings', 'lim', 'wrangler services, including named WorkerEntrypoint exports.'),
     B('WebSockets', 'lim', 'Passthrough to Workers and Durable Objects, with session caps.'),
-    B('Vars and secrets', 'lim', 'vars arrive as strings; secrets via of secret put.')
+    B('Vars and secrets', 'lim', 'Non-string vars arrive as JSON strings in standalone; secrets via of secret put.')
   ],
   limits: [
     { k: 'WebSocket upgrades', v: 'HTTP/1.1 only' },
@@ -45,7 +45,7 @@ export const content = {
     { q: 'Is OpenFlare a fork of workerd?', a: 'No. It runs the open-source workerd binary unmodified, pinned by digest in deploy/docker/workerd.lock. OpenFlare is the platform around it: ingress, management plane, binding services and signed deployments.' },
     { q: 'Is it affiliated with Cloudflare?', a: 'No. It is an independent open-source project. “Workers” is used only to describe API compatibility, which comes from running workerd.' },
     { q: 'Does it download workerd for me?', a: 'No. You supply the binary, and the build checks it against the pinned SHA-256. For smoke tests without workerd, use WORKERD_SOURCE=stub.' },
-    { q: 'What happens to wrangler keys it doesn’t support?', a: 'account_id, placement and hosted resource IDs are accepted and ignored. Keys it can’t honour, such as ai or vectorize, fail the deploy with a typed error that names them.' },
+    { q: 'What happens to wrangler keys it doesn’t support?', a: 'account_id, placement and hosted resource IDs are accepted and ignored. Keys it can’t honour, such as ai_search or pipelines, fail the deploy with a typed error that names them.' },
     { q: 'Where does my data live?', a: 'In services you run: of-provider serves KV (filesystem or Kvrocks) and R2 (filesystem or S3-compatible); of-sql holds D1 and queue state; Durable Object storage is workerd localDisk under the host doStorageDir.' },
     { q: 'How are tenants isolated?', a: 'Each tenant gets its own workerd process with its own config, sockets and limits, supervised by of-host. Outbound traffic passes an egress filter.' },
     { q: 'Is it production-ready?', a: 'It is early and actively developed. Wire formats and the CLI may change between releases, so pin a commit and read the history before upgrading.' }

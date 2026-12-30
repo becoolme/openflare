@@ -3,12 +3,13 @@
 Status: alarm index + alarm wake implemented (opt-in via the cell controller).
 DO tenants without a fresh safe gate still stay resident.
 
-## Current blocker
+## Default behavior
 
-`of-host` scalps idle tenants to zero, but a worker declaring DO classes (or
-workflows) is marked `StructuralDurableObject` and never sleeps. A DO alarm
-cannot wake the host process, and an open WebSocket holds the in-flight guard.
-Keeping the tenant resident is the current fail-safe.
+`of-host` scales idle tenants to zero, but a worker declaring DO classes is
+blocked as `StructuralDurableObject` unless a fresh safe alarm gate is present,
+and a worker declaring workflows is always blocked as `StructuralWorkflow`. An
+open WebSocket also holds the in-flight guard. Keeping the tenant resident is
+the fail-safe.
 
 ## Goal
 

@@ -55,10 +55,17 @@ None — counters live in the facade system worker's process memory
 
 ## Known differences from Cloudflare
 
-- **Approximate and process-local.** On Cloudflare the counter is
-  globally distributed and strongly consistent; here it is per tenant
-  workerd process — a restarted process resets the window, and multiple
-  cells each enforce their own share of the limit.
+- **Process-local.** Cloudflare's counters are approximate, eventually
+  consistent and separate per Cloudflare location. Here they are exact
+  within one tenant workerd process, but a restarted process resets the
+  window, and with multiple cells each enforces the full limit on its
+  own.
+- **Not shared between Workers.** On Cloudflare, bindings with the same
+  `namespace_id` share counters across Workers of the account. Here the
+  scope also includes the worker id.
+- **`delta` is stricter.** Cloudflare lets a call through while the count
+  is below the limit, even if its `delta` passes the limit. Here a call
+  whose `delta` would pass the limit returns `success: false`.
 - `simple.period` accepts only 10 or 60 (the same rule Cloudflare
   documents); everything else fails at deploy.
 - `key` semantics: the limiter partitions on `key` inside the tenant's
