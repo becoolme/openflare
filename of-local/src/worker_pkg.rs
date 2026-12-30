@@ -64,6 +64,8 @@ pub(crate) const ASSETS_ONLY_SOURCE: &str =
 pub(crate) mod bundle_files;
 mod resource_ids;
 mod worker_toml_inputs;
+mod worker_vars;
+pub(crate) mod workflow_inputs;
 pub use resource_ids::{derive_index_id, derive_queue_id, derive_stream_id};
 
 use crate::module_path::{
@@ -75,7 +77,7 @@ use sha2::Digest;
 use snapshot_protocol::compute_desired::{
     AssetsBinding, BindingDesired, BindingPermissions, CronDesired, DoBindingDesired,
     DoClassDesired, HyperdriveBinding, KvBinding, PgBinding, R2Binding, RatelimitBinding,
-    RunWorkerFirst, SecretBinding, ServiceBinding, VarBinding, WorkerQuotas,
+    RunWorkerFirst, SecretBinding, ServiceBinding, WorkerQuotas,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -120,14 +122,10 @@ pub struct WorkerToml {
     pub(crate) base_dir: Option<String>,
     #[serde(default)]
     pub(crate) vars: BTreeMap<String, String>,
-    /// Control-plane-only typed var sidecar populated by wrangler normalization.
-    /// Native `of.toml` cannot author it (`skip_deserializing`); the legacy
-    /// stringified `vars` map remains the standalone compatibility shape.
-    #[serde(
-        default,
-        skip_deserializing,
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    /// Typed value of every non-string `vars` entry, filled by wrangler
+    /// normalization and carried by uploads. Native `of.toml` cannot
+    /// author it (see `check_native_source`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) json_vars: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub(crate) secrets: BTreeMap<String, String>,
@@ -730,6 +728,15 @@ pub(crate) struct WorkflowToml {
     pub(crate) limits_steps: Option<u32>,
     pub(crate) admission_mode: Option<String>,
     pub(crate) queue_depth_limit: Option<u32>,
+    /// wrangler `concurrency.limit` (1..=4_500).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) concurrency_limit: Option<u32>,
+    /// wrangler `default_retention.success_retention`, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) success_retention_ms: Option<u64>,
+    /// wrangler `default_retention.error_retention`, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_retention_ms: Option<u64>,
 }
 
 /// One `[[tailConsumers]]` entry (wrangler `tail_consumers`). The
@@ -1691,9 +1698,7 @@ pub fn assemble(
         ..
     } = g;
     // Caller-side non-secret var overrides (`--var`, `.dev.vars`).
-    for (k, v) in &overrides.vars {
-        meta.vars.insert(k.clone(), v.clone());
-    }
+    meta.apply_var_overrides(&overrides.vars);
     let name = overrides.name.clone().unwrap_or_else(|| meta.name.clone());
     let worker_id = worker_id_for_name(&name);
 
@@ -1712,24 +1717,7 @@ pub fn assemble(
         read: true,
         write: false,
     };
-    let mut bindings: Vec<BindingDesired> = Vec::new();
-    let mut var_values = BTreeMap::new();
-    // F2: var values are version-scoped — the ref embeds a content
-    // hash of this deploy's var set so vars.json can hold every
-    // version's entries as a disjoint union (rollback resolves the
-    // old version's refs; a var-only edit still yields a new ref set).
-    let vars_hash = {
-        let canonical = serde_json::to_vec(&meta.vars).unwrap_or_default();
-        hex::encode(sha2::Sha256::digest(&canonical))
-    };
-    for (binding, value) in &meta.vars {
-        let var_ref = format!("var:{name}:{}:{binding}", &vars_hash[..8]);
-        var_values.insert(var_ref.clone(), value.clone());
-        bindings.push(BindingDesired::Var(VarBinding {
-            name: binding.clone(),
-            var_ref,
-        }));
-    }
+    let (mut bindings, var_values) = meta.var_bindings(&name)?;
     for (binding, secret_ref) in &meta.secrets {
         bindings.push(BindingDesired::Secret(SecretBinding {
             name: binding.clone(),
@@ -2442,23 +2430,7 @@ pub fn assemble(
                     (target != worker_id).then_some(target)
                 }
             };
-            if let Some(steps) = w.limits_steps {
-                if steps == 0 || steps > 100_000 {
-                    return Err(LocalError::Worker("workflow limits.steps bounds"));
-                }
-            }
-            if let Some(mode) = &w.admission_mode {
-                if mode != "reject" && mode != "queue" {
-                    return Err(LocalError::Worker(
-                        "workflow admissionMode must be reject or queue",
-                    ));
-                }
-            }
-            if let Some(limit) = w.queue_depth_limit {
-                if !(1..=100_000).contains(&limit) {
-                    return Err(LocalError::Worker("workflow queueDepthLimit bounds"));
-                }
-            }
+            w.check_options(service_worker_id.is_some())?;
             // the uniqueKey derivation domain includes the DEFINING worker -- engine storage belongs to
             // the script_name target; target-side fields are validated separately at the desired layer.
             let defining = service_worker_id.clone().unwrap_or(worker_id.clone());
@@ -2501,9 +2473,9 @@ pub fn assemble(
                 service_worker_id,
                 unique_key: derive_wf_unique_key(&ctx.pepper, tenant_id, &defining, &w.name),
                 limits_steps: w.limits_steps,
-                success_retention_ms: None,
-                error_retention_ms: None,
-                concurrency_limit: None,
+                success_retention_ms: w.success_retention_ms,
+                error_retention_ms: w.error_retention_ms,
+                concurrency_limit: w.concurrency_limit,
                 admission_mode: w.admission_mode.clone(),
                 queue_depth_limit: w.queue_depth_limit,
             });
@@ -3112,9 +3084,7 @@ pub struct DeploySummary {
 /// a dry run fails on exactly what a real deploy would.
 pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySummary, LocalError> {
     let mut meta = g.meta.clone();
-    for (k, v) in &overrides.vars {
-        meta.vars.insert(k.clone(), v.clone());
-    }
+    meta.apply_var_overrides(&overrides.vars);
     let (pack, _esm) = build_pack_json(&meta, &g.files)?;
     let bundle = of_config::VersionBundle::from_pack(&pack)?;
     let mut bindings: Vec<String> = Vec::new();

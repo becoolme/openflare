@@ -133,6 +133,9 @@ fn deploy_rejects_bad_workflow_decls() {
         // admission mode and queued-depth bounds
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nadmissionMode = \"sometimes\"", "admissionMode"),
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nqueueDepthLimit = 0", "queueDepthLimit"),
+        // concurrency and retention bounds
+        ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nconcurrencyLimit = 4501", "concurrencyLimit"),
+        ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nsuccessRetentionMs = 2592000001", "successRetentionMs"),
         // cross-worker script_name (W1 fail-closed)
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nscriptName = \"other-worker\"", "script_name"),
     ];
@@ -231,11 +234,14 @@ fn wrangler_workflows_normalize_snake_case_fields() {
     let root = root();
     let local = init(&root);
     // Covers class_name, script_name (same-worker), limits.steps,
-    // admission_mode and queue_depth_limit.
+    // admission_mode, queue_depth_limit, concurrency and default_retention.
     let toml = "[[workflows]]\nname = \"order-flow\"\nbinding = \"WF\"\n\
                 class_name = \"OrderFlow\"\nscript_name = \"wf-demo\"\n\
                 admission_mode = \"queue\"\nqueue_depth_limit = 250\n\
-                [workflows.limits]\nsteps = 50\n";
+                [workflows.limits]\nsteps = 50\n\
+                [workflows.concurrency]\nlimit = 3\n\
+                [workflows.default_retention]\nsuccess_retention = \"3 days\"\n\
+                error_retention = 60000\n";
     local
         .deploy(
             &wrangler_worker_dir(&root, "wf-demo", toml),
@@ -249,7 +255,70 @@ fn wrangler_workflows_normalize_snake_case_fields() {
     assert_eq!(wf.limits_steps, Some(50));
     assert_eq!(wf.admission_mode.as_deref(), Some("queue"));
     assert_eq!(wf.queue_depth_limit, Some(250));
+    assert_eq!(wf.concurrency_limit, Some(3));
+    assert_eq!(wf.success_retention_ms, Some(259_200_000));
+    assert_eq!(wf.error_retention_ms, Some(60_000));
     assert_eq!(wf.unique_key.len(), 64);
+}
+
+#[test]
+fn wrangler_workflows_reject_bad_concurrency_and_retention() {
+    let root = root();
+    let local = init(&root);
+    for (options, field) in [
+        ("[workflows.concurrency]\nlimit = 0", "concurrency.limit"),
+        ("[workflows.concurrency]\nlimit = 4501", "concurrency.limit"),
+        ("[workflows.concurrency]\nmax = 1", "concurrency.max"),
+        (
+            "[workflows.default_retention]\nsuccess_retention = \"31 days\"",
+            "default_retention.success_retention",
+        ),
+        (
+            "[workflows.default_retention]\nretention = 1",
+            "default_retention.retention",
+        ),
+    ] {
+        let toml = format!(
+            "[[workflows]]\nname = \"f\"\nbinding = \"WF\"\nclass_name = \"OrderFlow\"\n{options}\n"
+        );
+        let error = local
+            .deploy(
+                &wrangler_worker_dir(&root, "wf-bad", &toml),
+                &DeployOverrides::default(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(field), "{options}: {error}");
+    }
+}
+
+/// The Worker that defines a Workflow owns its instances, so another
+/// Worker's declaration cannot set their retention.
+#[test]
+fn default_retention_needs_the_defining_worker() {
+    let root = root();
+    let local = init(&root);
+    local
+        .deploy(
+            &wf_worker_dir(&root, "definer", ""),
+            &DeployOverrides::default(),
+        )
+        .unwrap();
+    let caller = format!("{WF}\nscriptName = \"definer\"");
+    local
+        .deploy(
+            &wf_worker_dir(&root, "caller", &caller),
+            &DeployOverrides::default(),
+        )
+        .unwrap();
+    let error = local
+        .deploy(
+            &wf_worker_dir(&root, "caller", &format!("{caller}\nerrorRetentionMs = 1")),
+            &DeployOverrides::default(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("default_retention"), "{error}");
 }
 
 #[test]

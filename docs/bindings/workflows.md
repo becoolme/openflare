@@ -19,6 +19,22 @@ class_name = "OrderFlow"
 # queue_depth_limit = 10000
 ```
 
+Cloudflare's per-Workflow options work too:
+
+```toml
+[workflows.concurrency]
+limit = 5                       # 1 to 4500
+
+[workflows.default_retention]
+success_retention = "3 days"    # or milliseconds
+error_retention = "1 week"
+```
+
+A retention string is a whole number and a unit from `ms` to `week`; the
+maximum is 30 days. In a native `of.toml` the same options are
+`concurrencyLimit`, `successRetentionMs` and `errorRetentionMs`, with
+retention in milliseconds.
+
 ## Where it runs
 
 - `env.WF` is a workerd `wrapped` binding that forwards to an internal
@@ -95,7 +111,8 @@ never reported as success.
 
 - **Per-Workflow concurrency limit and opt-in queued admission.** A
   per-Workflow coordinator DO caps active instances (default 4,500;
-  `concurrencyLimit` in the signed workflow declaration can lower it to 1).
+  `concurrency.limit` lowers it, down to 1). Cloudflare queues instances
+  over the limit; OpenFlare does so only with `admission_mode = "queue"`.
   With the default `admission_mode = "reject"` behavior, `create()` over the
   cap fails with `workflow.concurrency_limit`; existing deployments keep this
   behavior when the field is absent. With `admission_mode = "queue"`
@@ -163,14 +180,20 @@ never reported as success.
   engine is a DO and its alarms cannot wake the host
   (`of-host/src/hibernate.rs`, `StructuralWorkflow`).
 - `[[workflows]]` entries accept only `name`, `binding`, `class_name`,
-  `script_name`, `limits.steps`, `admission_mode` and `queue_depth_limit` -
-  anything else fails closed.
+  `script_name`, `limits.steps`, `concurrency.limit`,
+  `default_retention.success_retention`, `default_retention.error_retention`,
+  `admission_mode` and `queue_depth_limit` - anything else, including
+  Cloudflare's `schedules` and `jurisdiction`, fails closed.
+- `default_retention` cannot be set on an entry whose `script_name` is
+  another Worker; set it in the Worker that defines the Workflow.
 
 ## Unsupported keys and error shape
 
 - Unknown `workflows[]` keys → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`workflows[0].<key>`), including `limits.<other>` than `steps`.
 - `limits.steps` outside 1–100,000 → `OF_CONFIG_INVALID`.
+- `concurrency.limit` outside 1-4,500, or a retention that is not whole
+  milliseconds or a duration of at most 30 days → `OF_CONFIG_INVALID`.
 - `admission_mode` must be `reject` or `queue`; `queue_depth_limit` is
   1..=100,000. Invalid values fail closed with `OF_CONFIG_INVALID`.
 - A `class_name` that is not an exported `WorkflowEntrypoint` subclass

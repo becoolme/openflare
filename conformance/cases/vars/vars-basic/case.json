@@ -22,6 +22,26 @@
         }
       },
       "id": "s01-configured-variable-is-available"
+    },
+    {
+      "name": "non-string variables keep their JSON types",
+      "request": {
+        "path": "/typed"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "number": 42,
+          "boolean": false,
+          "object": {
+            "nested": [
+              1,
+              "two"
+            ]
+          }
+        }
+      },
+      "id": "s02-non-string-variables-keep-their-json-types"
     }
   ]
 }

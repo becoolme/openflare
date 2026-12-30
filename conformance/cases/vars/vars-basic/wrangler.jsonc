@@ -2,8 +2,18 @@
   "name": "conf-vars-basic",
   "main": "worker.js",
   "compatibility_date": "2025-01-01",
-  "routes": ["conf-vars-basic.of.local/*"],
+  "routes": [
+    "conf-vars-basic.of.local/*"
+  ],
   "vars": {
-    "CONFORMANCE_VALUE": "vars-conformance-ok"
+    "CONFORMANCE_VALUE": "vars-conformance-ok",
+    "CONFORMANCE_NUMBER": 42,
+    "CONFORMANCE_BOOLEAN": false,
+    "CONFORMANCE_OBJECT": {
+      "nested": [
+        1,
+        "two"
+      ]
+    }
   }
 }

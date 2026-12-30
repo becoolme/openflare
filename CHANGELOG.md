@@ -13,8 +13,17 @@ or minor releases and are called out explicitly.
 
 ## [Unreleased]
 
+### Added
+
+- `queues.consumers[].type = "worker"` is accepted in wrangler configs.
+- Workflow `concurrency.limit` and `default_retention` in wrangler configs
+  now take effect on standalone and control-plane deploys.
+
 ### Changed
 
+- **Breaking:** non-string `vars` keep their JSON type on standalone deploys,
+  as on Cloudflare: `env.NUM` is `42`, not `"42"`. Remove `JSON.parse` around
+  such vars. A non-string var larger than 16 KiB as JSON is now rejected.
 - **Breaking:** rate-limit bindings with the same `namespace_id` and period
   now share counters across all Workers of a tenant, as on Cloudflare. Use
   different `namespace_id` values to keep Workers separate.
@@ -23,6 +32,8 @@ or minor releases and are called out explicitly.
 
 ### Fixed
 
+- `of deploy --url` no longer fails when the wrangler config has non-string
+  `vars`.
 - Rate-limit bindings that share a `namespace_id` but use different periods
   no longer reset each other's counters, which let calls exceed the limit.
 

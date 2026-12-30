@@ -9,7 +9,7 @@
   "routes": ["wrangler.of.local/*"],
   "vars": {
     "GREETING": "hello from wrangler.jsonc",
-    "LIMIT": 42, // non-string vars JSON-encode ("42")
+    "LIMIT": 42, // non-string vars keep their JSON type
   },
   "kv_namespaces": [
     // no `id` — standalone derives the namespace from the binding name
