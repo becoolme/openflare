@@ -320,10 +320,9 @@ resource-identifying keys besides `binding`.
   `/cdn-cgi/` `draw=((text=...,font=(url=...)))` work end to end —
   the font fetches like an overlay (egress policy / same-origin),
   `size` defaults 12, `color` `#000000`, text ≤ 1000 chars, raster
-  ≤ 4096². The binding's `.text()` still needs the workerd-fork
-  `images-api` shim patched to fetch `font.url` into a `text_font`
-  field (upstream fetches shim-side too); until then a binding text
-  source fails `err=9423` for its missing font field.
+  ≤ 4096². The binding's `.text()` works too: the egress relay fetches
+  `font.url` under the tenant's egress policy and attaches the font
+  bytes (`facade/egress/images-binding.ts`).
 - **Gravity**: named gravity (`top`/`left`/`center`/…/`auto`) and
   `{x,y}` coordinate gravity work; face/entropy segment gravity
   (`gravity: "auto"` uses entropy-centre, not CF's ML saliency) is an
